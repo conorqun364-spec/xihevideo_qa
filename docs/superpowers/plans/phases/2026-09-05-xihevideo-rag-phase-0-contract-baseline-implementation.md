@@ -38,6 +38,7 @@
 | 检索 port | `src\xihevideo_causal_qa\services\embedding_retrieval_service.py`、`src\xihevideo_causal_qa\retrieval\contracts.py` | `src\xihevideo_causal_qa\services\__init__.py` | `tests\retrieval\test_retrieval_contracts.py`、`test_query_seed_contract.py` |
 | 版本/存储契约 | `src\xihevideo_causal_qa\services\index_manifest_contracts.py`、`services\migrations.py`、`migrations\0001_contract_baseline.sql` | 无 | `tests\indexing\test_storage_contract.py`、`test_migrations.py` |
 | Trace/错误 | `src\xihevideo_causal_qa\runtime\trace_contracts.py`、`runtime\errors.py` | `src\xihevideo_causal_qa\runtime\__init__.py` | `tests\runtime\test_trace_contracts.py` |
+| Artifact 共享边界 | `src\xihevideo_causal_qa\storage\artifact_contracts.py` | `src\xihevideo_causal_qa\storage\__init__.py` | `tests\storage\test_artifact_contracts.py` |
 | Fixture/兼容 | `tests\fixtures\phase0_contract_fixtures.py`、`schema_compatibility.json` | 无 | `tests\contract\test_phase0_compatibility.py` |
 
 ## Interfaces and data contracts
@@ -179,6 +180,7 @@ build_query_snapshot(request: QueryRequest, policy: PolicySnapshot) -> QuerySnap
 - [ ] replay envelope 不依赖 provider；技术失败不会被表达为 `event_absent`。
 - [ ] `0001_contract_baseline.sql` 在干净数据库、重复执行、历史 checksum mismatch 和未知版本场景均通过。
 - [ ] Phase 0 测试报告、schema digest 和评审记录已归档。
+- [ ] `uv run pytest tests/media tests/causal tests/retrieval tests/indexing tests/runtime tests/storage tests/contract -q` 全部通过且 JUnit artifact 与报告 SHA-256 一致。
 
 ## 主计划对应关系
 

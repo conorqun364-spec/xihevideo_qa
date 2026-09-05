@@ -17,10 +17,12 @@
 - 取消状态必须经过 `cancel_requested → cancelling → cancelled`，资源释放完成前不能报告完成。
 - 并发只由 resource class、phase dependency 和 cancellation tree 决定；共享 context reducer 串行提交。
 - ledger append-only；修正通过新 revision/event，不原地覆盖历史事实。
+- Phase 4A must not modify `runtime\errors.py`; runtime、replay、resource-release 错误码由已评审 Phase 0 基线提供。
+- Phase 4A imports `ArtifactRef/ArtifactLease/ArtifactStorePort/CleanupReport` from `storage\artifact_contracts.py` and does not own artifact byte deletion or GC.
 
 ## 前置依赖与非目标
 
-**前置依赖：** Phase 0；Phase 1/2 的 tool/phase contract 可并行接入。主计划 §4、§7.5、§7.17、§9.5。
+**前置依赖：** Phase 0；Phase 1/2 的 tool/phase contract 使用 fixture/port 并行接入，真实跨阶段集成在合并后执行。主计划 §4、§7.5、§7.17、§9.5。
 
 **非目标：** 不实现跨视频调度、媒体预处理、向量索引、causal 工具内部模型；4B 和 3A–3D 负责这些能力。
 
@@ -41,6 +43,7 @@
 
 ```text
 start_agent_run(request, definition, snapshot) -> AgentRun
+reserve_run_identity(request_id) -> RunIdentity
 append_action(run_id, action) -> LedgerEntry
 begin_tool_call(run_id, spec, input_digest) -> ToolCallHandle
 finish_tool_call(handle, outcome) -> ToolCallTerminal
@@ -49,6 +52,10 @@ replay_run(run_id, mode="read_only") -> ReplayResult
 reexecute_run(run_id, overrides) -> AgentRun
 supervisor_reconcile(now) -> list[RecoveryAction]
 ```
+
+创建顺序固定为 `reserve_run_identity → QueryRequest → QuerySnapshot → AgentRun`。`run_id` 在构建 snapshot 前预留，AgentRun 必须复用该 ID；reexecute 预留新 ID 并重建 snapshot，禁止反向修改旧 snapshot。
+
+`runtime\tool_executor.py` 只拥有 Phase 4A runtime lifecycle：pending/running/terminal ledger、attempt、timeout、retry、deadline、cancellation 和 lease。每次 attempt 通过 `FacadeInvoker` port 调用 Phase 1 单次 facade executor，不复制 alias/schema/provider 适配逻辑。
 
 ## 实施任务
 
@@ -87,13 +94,14 @@ validate_child_definition(parent, child) -> DefinitionDecision
 **Interfaces:**
 
 ```text
-create_run(snapshot, definition) -> AgentRun
+reserve_run_identity(request_id) -> RunIdentity
+create_run(snapshot, definition, reserved_identity) -> AgentRun
 append_ledger(entry) -> LedgerEntry
 begin_attempt(tool_call) -> ToolAttempt
 finish_attempt(attempt_id, terminal) -> ToolAttempt
 ```
 
-- [ ] Step 1: 写 pending/running/succeeded/failed_retryable/failed_terminal/cancelled/orphaned 的生命周期测试。
+- [ ] Step 1: 写 run identity 预留、snapshot/run ID 一致性，以及 pending/running/succeeded/failed_retryable/failed_terminal/cancelled/orphaned 生命周期测试。
 - [ ] Step 2: 实现早期 permission/phase/schema 拒绝也先写 pending，再在 finally 写唯一终态。
 - [ ] Step 3: 用 input/output digest、schema version、budget before/after、retry_count、lease_id 形成 append-only entry。
 - [ ] Step 4: 测试重复 finish、并发 finish、进程崩溃后 orphan attempt 和幂等重试。
@@ -112,17 +120,17 @@ finish_attempt(attempt_id, terminal) -> ToolAttempt
 
 ```text
 append_decision(trace_id, decision) -> TranscriptEntry
-store_observation(observation) -> ArtifactRef
+store_observation(observation, artifact_store: ArtifactStorePort) -> ArtifactRef
 project_for_model(artifact_ref, projection_version, budget) -> ModelObservation
 ```
 
-- [ ] Step 1: 测试完整多模态 payload 不进入 transcript，只保存 artifact ref、digest 和 provenance。
-- [ ] Step 2: 实现有界投影、schema/projection version、分页、TTL/GC 和脱敏。
+- [ ] Step 1: 测试完整多模态 payload 不进入 transcript，只保存 Phase 0 ArtifactRef、digest、lease 和 provenance。
+- [ ] Step 2: 实现有界投影、schema/projection version、分页和脱敏；通过 injected ArtifactStorePort 读写，不实现对象删除或 GC。
 - [ ] Step 3: 确保压缩保留未完成 phase、snapshot、tool refs、coverage gap 和错误码。
 - [ ] Step 4: 测试大结果、分页顺序、投影版本不兼容、artifact 缺失和脱敏失败。
 - [ ] Step 5: 验证 projection 只影响模型可见视图，不改变 canonical evidence。
 
-失败/降级/回滚：artifact 读取失败返回 `projection_pending` 或 unresolved；不能用 summary 伪造完整证据；GC 必须受 lineage/refcount 保护。
+失败/降级/回滚：artifact 读取失败返回 `projection_pending` 或 unresolved；不能用 summary 伪造完整证据；Phase 4A 只释放 lease 并记录 retention reference，byte deletion/GC 由 Phase 3A owner 执行。
 
 ### Task 4A.4：实现预算、deadline、取消树和 provider abort
 
@@ -193,6 +201,8 @@ QueryEngine.execute_step(...) -> LedgerEntry + ModelObservation
 
 失败/降级/回滚：runtime 接入失败时 feature flag 保持关闭，旧 AgentService 继续服务；不得在半接入状态下启用新 causal path。
 
+分支门禁只运行 Phase 0 + runtime fixtures；Phase 1/2 真实 registry/controller 集成是合并后门禁。Phase 4A worktree 中带 `0001,0003` 的测试数据库必须是一次性的，不能保留或升级；合并后从空库按 `0001,0002,0003` 重跑。
+
 ## 阶段退出门禁
 
 - [ ] 每个 run/tool attempt 有唯一、可审计、不可重复的终态；orphan 不算成功。
@@ -202,6 +212,7 @@ QueryEngine.execute_step(...) -> LedgerEntry + ModelObservation
 - [ ] 预算、deadline、权限、scope、投影和 artifact lineage 有自动化安全测试。
 - [ ] QueryEngine 接入不绕过 Phase 2 controller；运行时指标和恢复报告归档。
 - [ ] Git diff 只新增 `0003_agent_runtime.sql`，未修改 `0001`、`0002`、media repository 或 migration runner。
+- [ ] Git diff 未修改 `runtime/errors.py`、`storage/artifact_contracts.py`、`storage/object_store.py` 或 `storage/artifact_gc.py`。
 
 ## 主计划对应关系
 

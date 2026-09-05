@@ -3,6 +3,11 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any, Mapping
 
+from xihevideo_causal_qa.contracts import sha256_digest
+
+
+ERROR_SCHEMA_VERSION = "1.1.0"
+
 
 class ErrorCode(str, Enum):
     CONTRACT_INVALID = "contract_invalid"
@@ -21,6 +26,15 @@ class ErrorCode(str, Enum):
     INDEX_NOT_READY = "index_not_ready"
     MANIFEST_INVALID = "manifest_invalid"
     CAS_CONFLICT = "cas_conflict"
+    PROBE_FAILED = "probe_failed"
+    MEDIA_INVALID = "media_invalid"
+    MAPPING_INVALID = "mapping_invalid"
+    REVISION_NOT_READY = "revision_not_ready"
+    CLEANUP_FAILED = "cleanup_failed"
+    DEFINITION_INVALID = "definition_invalid"
+    DUPLICATE_TERMINAL = "duplicate_terminal"
+    REPLAY_INCOMPLETE = "replay_incomplete"
+    RESOURCE_RELEASE_INCOMPLETE = "resource_release_incomplete"
     MIGRATION_CHECKSUM_MISMATCH = "migration_checksum_mismatch"
     UNKNOWN_MIGRATION = "unknown_migration"
     MIGRATION_FAILED = "migration_failed"
@@ -55,6 +69,15 @@ class ExecutionStatus(str, Enum):
     ORPHANED = "orphaned"
 
 
+ERROR_SCHEMA_DIGEST = sha256_digest(
+    {
+        "version": ERROR_SCHEMA_VERSION,
+        "error_codes": tuple(code.value for code in ErrorCode),
+        "execution_statuses": tuple(status.value for status in ExecutionStatus),
+    }
+)
+
+
 class CausalQAError(Exception):
     def __init__(
         self,
@@ -72,4 +95,11 @@ class ContractError(CausalQAError, ValueError):
     pass
 
 
-__all__ = ["CausalQAError", "ContractError", "ErrorCode", "ExecutionStatus"]
+__all__ = [
+    "CausalQAError",
+    "ContractError",
+    "ERROR_SCHEMA_DIGEST",
+    "ERROR_SCHEMA_VERSION",
+    "ErrorCode",
+    "ExecutionStatus",
+]

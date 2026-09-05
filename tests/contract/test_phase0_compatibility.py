@@ -32,6 +32,7 @@ def test_compatibility_matrix_matches_frozen_contract_manifest() -> None:
     assert compatibility["fixture_digests"] == fixture_digests()
     assert compatibility["readable_versions"] == ["1.0.0", "1.1.0"]
     assert compatibility["writable_version"] == "1.1.0"
+    assert {"artifact", "errors"}.issubset(compatibility["contracts"])
 
 
 def test_cross_phase_fixture_vocabulary_is_stable() -> None:
@@ -68,7 +69,7 @@ def test_machine_readable_phase0_report_archives_versions_and_digests() -> None:
     verification = report["verification"]
     assert verification["command"] == (
         "uv run pytest tests/media tests/causal tests/retrieval "
-        "tests/indexing tests/runtime tests/contract -q "
+        "tests/indexing tests/runtime tests/storage tests/contract -q "
         "--junitxml=reports/phase0-pytest-results.xml"
     )
     assert verification["passed"] > 0

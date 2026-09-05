@@ -4,9 +4,9 @@
 >
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 建立不可变的 `OriginalVideoRevision`、策略快照、对象存储引用、`PhysicalSegment` 生命周期和可验证的全局 PTS 映射，为 Phase 3B–3D 提供唯一媒体时间轴。
+**Goal:** 在 Phase 0 不可变 `OriginalVideoRevision` 身份之上建立 `MediaRevisionRecord`、对象存储引用、`PhysicalSegment` 生命周期和可验证的全局 PTS 映射，为 Phase 3B–3D 提供唯一媒体时间轴。
 
-**Architecture:** `OriginalVideo` 只保存稳定业务身份和 active pointer；媒体内容、checksum、fingerprint、timebase 和 `timeline_version` 保存在不可变 `OriginalVideoRevision`。所有 provider 的局部时间必须经 `OriginalPtsMapping` 转成原视频全局半开区间 `[start_ms, end_ms)`；revision 与派生 artifact 通过 PostgreSQL metadata/CAS 管理，媒体字节只进入对象存储。
+**Architecture:** `OriginalVideo` 只保存稳定业务身份和 active pointer；Phase 0 `OriginalVideoRevision` 保存 checksum/fingerprint/timeline 身份，Phase 3A `MediaRevisionRecord` 绑定 storage、duration、timebase 和 lifecycle metadata。所有 provider 的局部时间必须经 `OriginalPtsMapping` 转成原视频全局半开区间 `[start_ms, end_ms)`；revision 与派生 artifact 通过 PostgreSQL metadata/CAS 管理，媒体字节只进入对象存储。
 
 **Tech Stack:** Python、FFmpeg/ffprobe、PostgreSQL metadata repository、对象存储（S3/MinIO 兼容接口）、现有 XiheVideo repository/service、pytest。
 
@@ -20,6 +20,8 @@
 - checksum、media fingerprint、timebase、PTS mapping 或 storage lease 不一致时失败关闭，不能静默使用旧值。
 - 本阶段不实现轻量扫描、智能切分、正式抽帧、EventOccurrence 或 Milvus ANN。
 - 本阶段所有新文件只作为后续实施目标；执行本计划时不得修改 Phase 3B–3D 的业务语义。
+- Phase 3A must not modify `runtime\errors.py`; required media/mapping/cleanup codes are frozen in Phase 0.
+- Artifact DTO/lease/report signatures come from Phase 0 `storage\artifact_contracts.py`; Phase 3A owns their object-store implementation and byte deletion.
 
 ---
 
@@ -43,7 +45,7 @@
 
 ### 前置依赖
 
-- Phase 0 已冻结 `OriginalVideoRevision`、`ProcessingPolicySnapshot`、`PhysicalSegment`、`OriginalPtsMapping` 字段和错误码。
+- Phase 0 已冻结 `OriginalVideoRevision`、`ProcessingPolicySnapshot`、`ScopeContext`、`GlobalTimeSpan`、artifact port 和错误码。Phase 3A 独占 `MediaRevisionRecord`、`PhysicalSegment`、`OriginalPtsMapping`、`AnalysisWindowMapping` 与 local-time mapping 类型。
 - 现有 XiheVideo 的 repository、migration、media fingerprint 和 storage security 模块可被调用，但旧的隐式“按 video_id 取最新媒体”路径必须由本阶段显式封装。
 - 测试环境可执行 `ffprobe`；无媒体二进制时使用固定 JSON fixture 驱动纯映射测试，不能跳过契约测试。
 
@@ -70,30 +72,28 @@
 
 **Files:**
 - Create: `E:\code\my\_code\xihevideo_causal_qa\src\xihevideo_causal_qa\media\timeline.py`
-- Create: `E:\code\my\_code\xihevideo_causal_qa\src\xihevideo_causal_qa\media\__init__.py`
+- Modify: `E:\code\my\_code\xihevideo_causal_qa\src\xihevideo_causal_qa\media\__init__.py`
 - Consumes: `E:\code\my\_code\xihevideo_causal_qa\src\xihevideo_causal_qa\services\revision_contracts.py`
 - Test: `E:\code\my\_code\xihevideo_causal_qa\tests\media\test_timeline_contracts.py`
 
 **Interfaces:**
-- `OriginalVideoRevision.create(video_id: str, source_checksum: str, media_fingerprint: str, storage_key: str, duration_ms: int, source_timebase: str, timeline_version: str) -> OriginalVideoRevision`
+- `MediaRevisionRecord.bind(revision: OriginalVideoRevision, storage_key: str, duration_ms: int, source_timebase: str, created_at: datetime) -> MediaRevisionRecord`
 - `ProcessingPolicySnapshot.freeze(raw_policy: Mapping[str, Any]) -> ProcessingPolicySnapshot`
 - `ProcessingPolicySnapshot.digest() -> str`
-- `TimelineRange(start_ms: int, end_ms: int)` rejects `start_ms < 0` or `end_ms <= start_ms`.
+- `LocalTimeSpan(start_ms: int, end_ms: int, time_basis: TimeBasis)` accepts only physical-segment or analysis-window local basis and rejects empty ranges.
 - `TimelineContext.require(revision_id: str, source_checksum: str, timeline_version: str) -> None` raises `RevisionMismatchError` on any mismatch.
 
 **Data contract:**
 
 ```text
-OriginalVideoRevision:
-  original_video_revision_id: str
-  video_id: str
-  source_checksum: str
-  media_fingerprint: str
+MediaRevisionRecord:
+  revision: Phase0 OriginalVideoRevision
   storage_key: str
   duration_ms: int
   source_timebase: str
-  timeline_version: str
-  immutable_status: active|stale|invalid
+  created_at: datetime
+
+MediaRevisionStatus (repository metadata only): staged|active|stale|invalid
 
 ProcessingPolicySnapshot:
   policy_snapshot_id: str
@@ -113,14 +113,14 @@ ProcessingPolicySnapshot:
 
 - `test_policy_snapshot_rejects_xiherag_auto_and_hybrid`：传入 `auto`/`hybrid`，期望 `contract_invalid`。
 - `test_policy_snapshot_digest_is_stable_after_key_reordering`：同一字段不同输入顺序得到同一 `config_hash`。
-- `test_timeline_range_is_half_open_and_non_empty`：`[100,100)` 与负起点均拒绝。
+- `test_local_time_span_is_half_open_non_empty_and_not_global`：`[100,100)`、负起点和 original-global basis 均拒绝。
 - `test_timeline_context_rejects_mismatched_revision_or_timeline`：三种 mismatch 均产生稳定错误码。
 
 **Steps:**
 
 - [ ] **Step 1: Write the failing tests** named above and assert exact exception/error code, not just a truthy result.
 - [ ] **Step 2: Run** `pytest tests/media/test_timeline_contracts.py -q`; expected: FAIL because contracts are absent.
-- [ ] **Step 3: Add the immutable dataclasses/enums and canonical JSON digest implementation** with explicit enum validation.
+- [ ] **Step 3: Import Phase 0 revision/policy types and add only MediaRevisionRecord, repository lifecycle enum, local-time/mapping dataclasses and canonical digest validation.**
 - [ ] **Step 4: Run** `pytest tests/media/test_timeline_contracts.py -q`; expected: PASS with four tests.
 - [ ] **Step 5: Commit** `git add src/xihevideo_causal_qa/media tests/media/test_timeline_contracts.py && git commit -m "feat: freeze media revision and timeline contracts"`.
 
@@ -169,12 +169,12 @@ ProcessingPolicySnapshot:
 - Test: `E:\code\my\_code\xihevideo_causal_qa\tests\storage\test_media_migration.py`
 
 **Interfaces:**
-- `create_or_get_source_revision(video_id: str, source_path: str, storage_key: str) -> OriginalVideoRevision`
-- `get_revision(video_id: str, revision_id: str, source_checksum: str, timeline_version: str) -> OriginalVideoRevision`
+- `create_or_get_source_revision(key: MediaRevisionKey, source_path: str, storage_key: str) -> MediaRevisionRecord`
+- `get_revision(scope: ScopeContext) -> MediaRevisionRecord`
 - `publish_revision(revision_id: str, expected_active_revision_id: str | None, readiness: RevisionReadiness) -> PublishResult`
 - `mark_revision_stale(revision_id: str, reason_code: str) -> None`
 
-**Data contract:** Add `original_video_revisions` with unique `(video_id, source_checksum)`, immutable source fields, `status`, `created_at`, and an active-pointer record carrying `expected_previous_revision_id`. `publish_revision` is the only write path for active pointers; it returns `cas_conflict` without changing either pointer when predecessor mismatches.
+**Data contract:** `MediaRevisionKey` contains `tenant_id/organization_id/video_id/source_checksum`. Add `original_video_revisions` with unique `(tenant_id, organization_id, video_id, source_checksum)`, immutable Phase 0 revision fields, separate lifecycle `status`, `created_at`, and an active-pointer record keyed by tenant/organization/video and carrying `expected_previous_revision_id`. `publish_revision` is the only write path for active pointers; it returns `cas_conflict` without changing either pointer when predecessor mismatches.
 
 **Failure/degrade/retry/rollback:** Duplicate source checksum returns the existing immutable row after revalidating storage checksum. Concurrent publish uses transaction/CAS and one winner; loser reloads current active pointer and reports `cas_conflict`. Required stage incomplete returns `revision_not_ready`; no partial active pointer. Rollback points to the previous active revision and marks the failed candidate `stale`, preserving all lineage.
 
@@ -240,11 +240,11 @@ ProcessingPolicySnapshot:
 
 **Interfaces:**
 - `get_or_create_physical_segment(key: PhysicalSegmentKey, producer: Callable[[], ProducedArtifact]) -> PhysicalSegment`
-- `acquire_artifact_lease(artifact_id: str, owner: str, ttl_seconds: int) -> Lease`
-- `release_artifact_lease(lease_id: str) -> None`
+- `acquire_artifact_lease(lease: ArtifactLease) -> ArtifactLease`
+- `release_artifact_lease(lease: ArtifactLease) -> ArtifactLease`
 - `collect_expired_artifacts(now: datetime) -> CleanupReport`
 
-**Data contract:** `PhysicalSegment` stores `storage_key`, requested and actual ranges, `timeline_origin_ms`, `source_timebase`, `timestamp_mapping_version`, `content_hash`, `ref_count`, `expires_at`, `cache_status`, and provenance. Suggested keys are `derived/{video_id}/{source_checksum}/{plan_version}/{physical_segment_id}`. Artifact deletion never removes `ActionObservation`, `EventOccurrence`, or lineage rows.
+**Data contract:** `PhysicalSegment` stores a Phase 0 `ArtifactRef`, requested and actual ranges, `timeline_origin_ms`, `source_timebase`, `timestamp_mapping_version`, `content_hash`, `ref_count`, `expires_at`, `cache_status`, and provenance. Suggested keys are `derived/{tenant_id}/{organization_id}/{video_id}/{source_checksum}/{plan_version}/{physical_segment_id}`. Artifact deletion never removes `ActionObservation`, `EventOccurrence`, runtime ledger, or lineage rows. `ArtifactLease` and `CleanupReport` are imported unchanged from `storage\artifact_contracts.py`.
 
 **Failure/degrade/retry/rollback:** Cache hit must revalidate source checksum, policy hash, mapping version and content hash. Producer failure leaves `failed_retryable` metadata without a dangling “ready” reference. Cleanup skips active leases, audit freezes, answer references and nonzero refcount. Object delete failure marks `cleanup_failed` and is retryable; metadata is not deleted before object deletion is acknowledged. Rollback is metadata-only: a failed artifact can be marked stale and regenerated from the immutable source.
 
@@ -311,6 +311,7 @@ Phase 3A 完成必须同时满足：
 - [ ] PostgreSQL 无视频 BLOB、音频 BLOB 或实际浮点向量；对象存储引用可重建。
 - [ ] `pytest tests/media tests/storage -q` 全部通过，且 migration 在干净数据库与重复执行下均幂等。
 - [ ] Git diff 只新增 `0002_media_timeline.sql`，未改动 `0001` 和 migration runner。
+- [ ] Git diff 未修改 `runtime/errors.py` 或 `storage/artifact_contracts.py`；对象删除和 GC 只有 Phase 3A 实现。
 
 Phase 3B 必须把本阶段的 `OriginalVideoRevision`、`TimelineContext` 和 `AnalysisWindowMapping` 作为唯一输入；不得直接读取 provider 的局部时间或按 `video_id` 取最新媒体。Phase 3C/3D 只有在本阶段的 mapping/readiness gate 通过后才能写入观察、向量或索引清单。
 

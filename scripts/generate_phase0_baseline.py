@@ -18,7 +18,7 @@ from xihevideo_causal_qa.services.migrations import discover_migrations
 
 DEFAULT_COMMAND = (
     "uv run pytest tests/media tests/causal tests/retrieval "
-    "tests/indexing tests/runtime tests/contract -q "
+    "tests/indexing tests/runtime tests/storage tests/contract -q "
     "--junitxml=reports/phase0-pytest-results.xml"
 )
 

@@ -18,6 +18,8 @@
 - 定位工具输出 `LocalizationObservation + RetrievalSeedSpan`，不是 confirmed anchor；检索工具只能输出 CandidateSpan。
 - handler 不得接受模型提交的 tenant、revision、generation、任意 top_k、absolute floor 或最终答案字段；可信上下文注入这些值。
 - provider unavailable、not indexed、partial、timeout 只能形成技术/覆盖缺口，不得形成 `event_absent`。
+- Phase 1 must not modify `runtime\errors.py`; Batch 2 错误码和 artifact 类型由已评审 Phase 0 基线提供。
+- `tools\causal\facade_executor.py` 每次只执行一次 facade 调用；timeout、retry、cancellation、attempt ledger 和唯一终态属于 Phase 4A。
 
 ## 前置依赖与非目标
 
@@ -31,11 +33,11 @@
 
 | 责任 | Create | Modify | Test |
 |---|---|---|---|
-| ToolSpec/角色 | `src\xihevideo_causal_qa\tools\base.py`、`tools\causal\tool_specs.py` | 无 | `tests\causal\test_tool_specs.py` |
-| Facade | `src\xihevideo_causal_qa\tools\causal\localization_facade.py`、`embedding_facade.py`、`verification_facade.py`、`evidence_facade.py`、`adapters\*.py` | 无 | `tests\causal\test_causal_facades.py`、`test_localization_facade.py`、`test_verification_evidence_facades.py` |
+| ToolSpec/角色 | `src\xihevideo_causal_qa\tools\base.py`、`tools\causal\tool_specs.py`、`tools\causal\contracts.py` | 无 | `tests\causal\test_tool_specs.py` |
+| Facade | `src\xihevideo_causal_qa\tools\causal\localization_facade.py`、`embedding_facade.py`、`verification_facade.py`、`evidence_facade.py`、`facade_executor.py`、`adapters\*.py` | 无 | `tests\causal\test_causal_facades.py`、`test_localization_facade.py`、`test_verification_evidence_facades.py` |
 | Registry | `src\xihevideo_causal_qa\tools\registry.py` | 无 | `tests\causal\test_production_registry.py` |
-| 能力过滤 | `src\xihevideo_causal_qa\query\causal\capability_filter.py` | `src\xihevideo_causal_qa\query\intent_router.py` | `tests\causal\test_capability_filter.py` |
-| 结果校验 | `src\xihevideo_causal_qa\query\causal\observation_validator.py`、`src\xihevideo_causal_qa\tools\executor.py` | 无 | `tests\causal\test_observation_validation.py` |
+| 能力过滤 | `src\xihevideo_causal_qa\query\causal\capability_filter.py`、`src\xihevideo_causal_qa\query\intent_router.py` | 无 | `tests\causal\test_capability_filter.py` |
+| 结果校验 | `src\xihevideo_causal_qa\query\causal\observation_validator.py`、`src\xihevideo_causal_qa\tools\causal\facade_executor.py` | 无 | `tests\causal\test_observation_validation.py` |
 | health/降级 | `src\xihevideo_causal_qa\services\causal_capability_health.py` | 无 | `tests\causal\test_capability_health.py` |
 
 ## Interfaces
@@ -48,6 +50,8 @@ execute_causal_facade(call: ToolCall, context: TrustedQueryContext) -> ToolResul
 validate_causal_observation(tool: CanonicalToolRef, result: ToolResult) -> ObservationValidation
 ```
 
+`execute_causal_facade` 是单次 invocation boundary：解析并校验一个调用、执行 handler 一次、返回 typed outcome。它不拥有 retry/deadline/cancellation/ledger。共享边界以 `..\2026-09-05-xihevideo-causal-qa-batch2-interface-ownership.md` 为准。
+
 每个 ToolSpec 必须声明 `canonical_name`、`aliases`、`role`、`allowed_phases`、`input_schema_version`、`output_schema_version`、`timeout_ms`、`resource_class`、`idempotency_key_fields`、`retry_policy`、`evidence_kind`、`revision_policy` 和 `projection_version`。
 
 ## 实施任务
@@ -58,6 +62,7 @@ validate_causal_observation(tool: CanonicalToolRef, result: ToolResult) -> Obser
 
 - Create: `E:\code\my\_code\xihevideo_causal_qa\src\xihevideo_causal_qa\tools\causal\tool_specs.py`
 - Create: `E:\code\my\_code\xihevideo_causal_qa\src\xihevideo_causal_qa\tools\base.py`
+- Create: `E:\code\my\_code\xihevideo_causal_qa\src\xihevideo_causal_qa\tools\causal\contracts.py`
 - Test: `E:\code\my\_code\xihevideo_causal_qa\tests\causal\test_tool_specs.py`
 
 **Interfaces:**
@@ -136,6 +141,7 @@ expand_similar_occurrences(request: ExpansionRequest, context: TrustedQueryConte
 verify_video_candidate(request: CandidateVerificationRequest, context: TrustedQueryContext) -> VerificationAggregate
 refine_span_boundary(request: BoundaryRequest, context: TrustedQueryContext) -> BoundaryRefinementResult
 retrieve_causal_evidence(request: CausalEvidenceRequest, context: TrustedQueryContext) -> CausalEvidencePacket
+search_temporal_evidence(request: TemporalEvidenceRequest, context: TrustedQueryContext) -> TemporalEvidenceResult
 check_causal_sufficiency(packet: CausalEvidencePacket, context: TrustedQueryContext) -> SufficiencyDecision
 ```
 
@@ -155,6 +161,7 @@ check_causal_sufficiency(packet: CausalEvidencePacket, context: TrustedQueryCont
 
 - Create: `E:\code\my\_code\xihevideo_causal_qa\src\xihevideo_causal_qa\tools\registry.py`
 - Create: `E:\code\my\_code\xihevideo_causal_qa\src\xihevideo_causal_qa\query\causal\capability_filter.py`
+- Create: `src\xihevideo_causal_qa\query\intent_router.py`
 - Test: `E:\code\my\_code\xihevideo_causal_qa\tests\causal\test_production_registry.py`、`test_capability_filter.py`
 
 **Interfaces:**
@@ -178,7 +185,7 @@ filter_tools_for_intent(intent, tools) -> CapabilityReport
 
 - Create: `E:\code\my\_code\xihevideo_causal_qa\src\xihevideo_causal_qa\query\causal\observation_validator.py`
 - Create: `E:\code\my\_code\xihevideo_causal_qa\src\xihevideo_causal_qa\services\causal_capability_health.py`
-- Create: `E:\code\my\_code\xihevideo_causal_qa\src\xihevideo_causal_qa\tools\executor.py`
+- Create: `E:\code\my\_code\xihevideo_causal_qa\src\xihevideo_causal_qa\tools\causal\facade_executor.py`
 - Test: `E:\code\my\_code\xihevideo_causal_qa\tests\causal\test_observation_validation.py`、`test_capability_health.py`
 
 **Interfaces:**
@@ -189,12 +196,12 @@ preflight_causal_capabilities(context) -> CapabilityHealthReport
 ```
 
 - [ ] Step 1: 测试 `status=succeeded` 但缺 required field、coverage、seed、anchor 或 source ref 时拒绝推进。
-- [ ] Step 2: 在执行层把 pre-hook、permission、timeout、provider failure 和 output validation 都写入统一终态。
+- [ ] Step 2: 在单次 facade invocation 中执行 alias、permission、phase、input schema、trusted-context 注入和 output validation；handler 最多调用一次并返回 typed outcome。
 - [ ] Step 3: 实现 health TTL、provider version、index readiness 和 role availability 快照。
-- [ ] Step 4: 测试健康快照过期、单 provider 故障、重试成功和 retry exhaustion。
-- [ ] Step 5: 将 capability report 和 observation validation 写入 QueryTrace，供 Phase 2 重放。
+- [ ] Step 4: 测试健康快照过期、单 provider 故障和 handler exception；retry/retry exhaustion 只在 Phase 4A runtime fixture 中验证。
+- [ ] Step 5: 将 capability report 和 observation validation 交给调用方写入 QueryTrace；facade executor 自身不写 durable ledger 终态。
 
-失败/降级/回滚：早期拒绝必须产生可审计的 tool call 终态；缺 schema 不得推进 phase；health snapshot 不一致时重新 preflight，不能静默继续。
+失败/降级/回滚：早期拒绝必须返回可持久化的 typed outcome，Phase 4A 负责唯一 durable terminal；缺 schema 不得推进 phase；health snapshot 不一致时重新 preflight，不能静默继续。
 
 ## 阶段退出门禁
 
@@ -206,6 +213,7 @@ preflight_causal_capabilities(context) -> CapabilityHealthReport
 - [ ] verifier/refiner/evidence 字段越权整批失败关闭；provider 技术失败保留 coverage gap。
 - [ ] registry snapshot、health report、契约测试报告和故障回归结果已归档。
 - [ ] Git diff 中不存在 Phase 1 对 `src/xihevideo_causal_qa/migrations/` 或 migration runner 的修改。
+- [ ] Git diff 中不存在 Phase 1 对 `runtime/errors.py`、`runtime/tool_executor.py` 或 `storage/artifact_contracts.py` 的修改。
 
 ## 主计划对应关系
 

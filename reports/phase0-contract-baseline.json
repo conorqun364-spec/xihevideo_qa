@@ -3,9 +3,17 @@
   "generated_on": "2026-09-05",
   "schema_version": "1.1.0",
   "contracts": {
+    "artifact": {
+      "version": "1.0.0",
+      "digest": "sha256:d43cdcc4b8955bfea86deccc27a0ccbe18c5a928a7f8dcadcb74bba065937c24"
+    },
     "causal": {
       "version": "1.1.0",
       "digest": "sha256:5653f057d5a1508c4a04c65ae0eab3a17932b79b404846a57a538f79cec1f28c"
+    },
+    "errors": {
+      "version": "1.1.0",
+      "digest": "sha256:94705af9b76aa0c56ff2cac5b8a521c7ae05e215535d8665d9768b6003622cd4"
     },
     "index": {
       "version": "1.1.0",
@@ -42,14 +50,14 @@
     }
   ],
   "verification": {
-    "passed": 117,
+    "passed": 124,
     "failed": 0,
     "errors": 0,
     "skipped": 0,
     "exit_code": 0,
-    "command": "uv run pytest tests/media tests/causal tests/retrieval tests/indexing tests/runtime tests/contract -q --junitxml=reports/phase0-pytest-results.xml",
+    "command": "uv run pytest tests/media tests/causal tests/retrieval tests/indexing tests/runtime tests/storage tests/contract -q --junitxml=reports/phase0-pytest-results.xml",
     "artifact": "reports/phase0-pytest-results.xml",
-    "artifact_sha256": "sha256:065e52e937b9f75ef0120fb0c8b35f7380926a6f535a9537b8bb7277603fd1b7",
+    "artifact_sha256": "sha256:8246f35d13d118f84e3d5e740f4948d62b3c74cdce9c04418116888244f5d65d",
     "verified_on": "2026-09-05"
   },
   "storage_authorities": {

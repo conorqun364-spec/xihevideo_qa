@@ -63,6 +63,10 @@ def freeze_value(value: Any) -> Any:
 
 
 def contract_manifest() -> dict[str, dict[str, str]]:
+    from xihevideo_causal_qa.runtime.errors import (
+        ERROR_SCHEMA_DIGEST,
+        ERROR_SCHEMA_VERSION,
+    )
     from xihevideo_causal_qa.query.causal.contracts import (
         CAUSAL_SCHEMA_DIGEST,
         CAUSAL_SCHEMA_VERSION,
@@ -83,9 +87,18 @@ def contract_manifest() -> dict[str, dict[str, str]]:
         REVISION_SCHEMA_DIGEST,
         REVISION_SCHEMA_VERSION,
     )
+    from xihevideo_causal_qa.storage.artifact_contracts import (
+        ARTIFACT_SCHEMA_DIGEST,
+        ARTIFACT_SCHEMA_VERSION,
+    )
 
     return {
+        "artifact": {
+            "version": ARTIFACT_SCHEMA_VERSION,
+            "digest": ARTIFACT_SCHEMA_DIGEST,
+        },
         "causal": {"version": CAUSAL_SCHEMA_VERSION, "digest": CAUSAL_SCHEMA_DIGEST},
+        "errors": {"version": ERROR_SCHEMA_VERSION, "digest": ERROR_SCHEMA_DIGEST},
         "index": {"version": INDEX_SCHEMA_VERSION, "digest": INDEX_SCHEMA_DIGEST},
         "retrieval": {
             "version": RETRIEVAL_SCHEMA_VERSION,

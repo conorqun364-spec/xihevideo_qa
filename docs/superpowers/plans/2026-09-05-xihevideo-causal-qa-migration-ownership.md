@@ -7,6 +7,8 @@
 This document overrides migration file references in the imported phased plans.
 The imported architecture remains authoritative for behavior, while this file is
 authoritative for standalone package paths and database-change ownership.
+Shared non-SQL interfaces are assigned by
+`2026-09-05-xihevideo-causal-qa-batch2-interface-ownership.md`.
 
 ## Rules
 
@@ -47,4 +49,5 @@ authoritative for standalone package paths and database-change ownership.
 - Batch 2 Phase 1 must not add or modify SQL migrations.
 - Batch 2 Phase 3A may add only `0002_media_timeline.sql`.
 - Batch 2 Phase 4A may add only `0003_agent_runtime.sql`.
-
+- A Phase 4A worktree database is disposable while `0002` is absent. The merged
+  clean-database gate must apply `0001`, `0002`, and `0003` in lexical order.

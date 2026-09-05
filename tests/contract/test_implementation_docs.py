@@ -60,6 +60,36 @@ def test_batch_two_parallel_phases_have_disjoint_write_ownership() -> None:
     assert "storage\\media_repository.py`、`0002_media_timeline.sql`" in phase4a
 
 
+def test_batch_two_shared_interfaces_and_execution_ownership_are_frozen() -> None:
+    ownership = _read(
+        PLANS / "2026-09-05-xihevideo-causal-qa-batch2-interface-ownership.md"
+    )
+    phase1 = _read(_phase_file("phase-1"))
+    phase3a = _read(_phase_file("phase-3a"))
+    phase4a = _read(_phase_file("phase-4a"))
+
+    assert "storage\\artifact_contracts.py" in ownership
+    assert "Phase 1 facade invocation" in ownership
+    assert "Phase 4A runtime lifecycle" in ownership
+    assert "reserve_run_identity → QueryRequest → QuerySnapshot → AgentRun" in ownership
+
+    assert "tools\\causal\\facade_executor.py" in phase1
+    assert "tools\\executor.py" not in phase1
+    assert "search_temporal_evidence" in phase1
+    assert "Create: `src\\xihevideo_causal_qa\\query\\intent_router.py`" in phase1
+
+    assert "MediaRevisionRecord" in phase3a
+    assert "immutable_status" not in phase3a
+    assert "(tenant_id, organization_id, video_id, source_checksum)" in phase3a
+    assert "Modify: `E:\\code\\my\\_code\\xihevideo_causal_qa\\src\\xihevideo_causal_qa\\media\\__init__.py`" in phase3a
+
+    assert "runtime\\tool_executor.py" in phase4a
+    assert "reserve_run_identity" in phase4a
+    assert "does not own artifact byte deletion or GC" in phase4a
+    for plan in (phase1, phase3a, phase4a):
+        assert "must not modify `runtime\\errors.py`" in plan
+
+
 def test_phase_plans_do_not_target_reference_repository_for_writes() -> None:
     for path in PHASES.glob("*.md"):
         text = _read(path)

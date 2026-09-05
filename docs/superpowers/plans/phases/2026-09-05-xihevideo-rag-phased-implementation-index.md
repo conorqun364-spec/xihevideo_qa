@@ -15,6 +15,7 @@
 - `E:\code\my_code\XiheVideo` 与 `E:\code\my_code\XiHeRAG` 仅作只读参考；所有实现、测试、文档和 migration 只写入本仓库。
 - 包路径统一为 `src\xihevideo_causal_qa\...`；测试路径统一为 `tests\...`。
 - migration 所有权以 `..\2026-09-05-xihevideo-causal-qa-migration-ownership.md` 为准；阶段不得共同修改单体 migration 注册表。
+- Batch 2 共享接口与非 SQL 所有权以 `..\2026-09-05-xihevideo-causal-qa-batch2-interface-ownership.md` 为准；三个并行阶段不得自行重定义共享类型。
 - XiheVideo 是唯一生产 Agent 和答案出口；XiHeRAG 只以 provider/port/strategy/adapter 接入。
 - 生产实际浮点向量只保存于 Milvus；PostgreSQL 保存 `EmbeddingRecord`、manifest、revision、状态和血缘；对象存储保存媒体和证据文件。
 - 因果与动作查询必须 localization-first；工具初定位后，`expand_similar_occurrences` 才能使用冻结的原始 Query + 合格 Retrieval Seed 分别召回。
