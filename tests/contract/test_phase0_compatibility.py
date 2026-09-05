@@ -1,0 +1,54 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from xihevideo_causal_qa.contracts import contract_manifest
+from xihevideo_causal_qa.query.causal.contracts import validate_phase_transition
+from xihevideo_causal_qa.runtime.errors import ErrorCode
+
+from tests.fixtures.phase0_contract_fixtures import (
+    CAUSAL_MISSING_ROLE,
+    EMBEDDING_BEFORE_LOCALIZATION,
+    HAPPY_PATH,
+    MILVUS_PROJECTION_PENDING,
+    STALE_REVISION,
+)
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_compatibility_matrix_matches_frozen_contract_manifest() -> None:
+    compatibility = json.loads(
+        (ROOT / "tests" / "fixtures" / "schema_compatibility.json").read_text(encoding="utf-8")
+    )
+
+    assert compatibility["schema_version"] == "1.0.0"
+    assert compatibility["contracts"] == contract_manifest()
+    assert compatibility["readable_versions"] == ["1.0.0"]
+    assert compatibility["writable_version"] == "1.0.0"
+
+
+def test_cross_phase_fixture_vocabulary_is_stable() -> None:
+    assert HAPPY_PATH["expected_error"] is None
+    assert STALE_REVISION["expected_error"] is ErrorCode.REVISION_MISMATCH
+    assert MILVUS_PROJECTION_PENDING["expected_error"] is ErrorCode.INDEX_NOT_READY
+    assert CAUSAL_MISSING_ROLE["expected_error"] is ErrorCode.CAUSAL_CAPABILITY_UNAVAILABLE
+
+    decision = validate_phase_transition(
+        EMBEDDING_BEFORE_LOCALIZATION["phase"],
+        EMBEDDING_BEFORE_LOCALIZATION["action"],
+    )
+    assert decision.error_code is EMBEDDING_BEFORE_LOCALIZATION["expected_error"]
+
+
+def test_machine_readable_phase0_report_archives_versions_and_digests() -> None:
+    report = json.loads(
+        (ROOT / "reports" / "phase0-contract-baseline.json").read_text(encoding="utf-8")
+    )
+
+    assert report["phase"] == "0"
+    assert report["schema_version"] == "1.0.0"
+    assert report["contracts"] == contract_manifest()
+    assert report["migration_versions"] == ["0001"]

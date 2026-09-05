@@ -1,0 +1,27 @@
+{
+  "schema_version": "1.0.0",
+  "contracts": {
+    "causal": {
+      "version": "1.0.0",
+      "digest": "sha256:04a249680b48d1c90537b8f4b3ff6d8ab3913c7390d118e69bc39436e82002a9"
+    },
+    "index": {
+      "version": "1.0.0",
+      "digest": "sha256:06c600764f639741b2dbfc03a720e93101110011be6a9aca1d1f303a54d9d15f"
+    },
+    "retrieval": {
+      "version": "1.0.0",
+      "digest": "sha256:6ffeab1e7f60af6a027147008b777a5e38bce9148ef139665125d096f8870788"
+    },
+    "revision": {
+      "version": "1.0.0",
+      "digest": "sha256:5a82f611ce38b39b36f9c048f9e338b32523940f1ced56fe21c89e5cd03474e5"
+    },
+    "trace": {
+      "version": "1.0.0",
+      "digest": "sha256:8805cb0ded83ebf07ee71e6889051319c4f9232fa42de071a565b3e4e98027b5"
+    }
+  },
+  "readable_versions": ["1.0.0"],
+  "writable_version": "1.0.0"
+}
