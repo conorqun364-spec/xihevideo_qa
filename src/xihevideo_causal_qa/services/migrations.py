@@ -87,11 +87,14 @@ class MigrationRunner:
 
     def apply(self, connection: sqlite3.Connection) -> MigrationReport:
         self._ensure_history_table(connection)
-        applied = {
-            row[0]: {"name": row[1], "checksum": row[2]}
-            for row in connection.execute(
+        history = tuple(
+            connection.execute(
                 "SELECT version, name, checksum FROM schema_migrations ORDER BY version"
             )
+        )
+        applied = {
+            row[0]: {"name": row[1], "checksum": row[2]}
+            for row in history
         }
         known = {migration.version: migration for migration in self._migrations}
         unknown = tuple(sorted(set(applied).difference(known)))
@@ -100,6 +103,19 @@ class MigrationRunner:
                 ErrorCode.UNKNOWN_MIGRATION,
                 "database contains migration versions unavailable to this build",
                 details={"versions": unknown},
+            )
+        actual_history = tuple(row[0] for row in history)
+        expected_prefix = tuple(
+            migration.version for migration in self._migrations[: len(actual_history)]
+        )
+        if actual_history != expected_prefix:
+            raise MigrationError(
+                ErrorCode.UNKNOWN_MIGRATION,
+                "applied migrations must be an exact lexical prefix of this build",
+                details={
+                    "expected_prefix": expected_prefix,
+                    "actual_history": actual_history,
+                },
             )
         already_applied: list[str] = []
         pending: list[Migration] = []

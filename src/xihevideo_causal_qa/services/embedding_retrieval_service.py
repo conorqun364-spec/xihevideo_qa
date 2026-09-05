@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Protocol, Sequence
 
+from xihevideo_causal_qa.contracts import sha256_digest
 from xihevideo_causal_qa.query.causal.contracts import QuerySnapshot
 from xihevideo_causal_qa.retrieval.contracts import (
     AdaptiveCandidatePolicy,
@@ -10,12 +11,18 @@ from xihevideo_causal_qa.retrieval.contracts import (
     CandidateSpan,
     EffectiveEmbeddingPolicy,
     EmbeddingDecision,
+    ProviderRetrievalHit,
     RequestedEmbeddingPolicy,
+    RetrievalContractMismatch,
     RetrievalHit,
     RetrievalSeedSpan,
     select_eligible_hits,
 )
-from xihevideo_causal_qa.services.revision_contracts import RevisionMismatchError, validate_revision_scope
+from xihevideo_causal_qa.runtime.errors import CausalQAError, ErrorCode
+from xihevideo_causal_qa.services.revision_contracts import (
+    RevisionMismatchError,
+    validate_revision_scope,
+)
 
 
 class EmbeddingSearchPort(Protocol):
@@ -23,14 +30,14 @@ class EmbeddingSearchPort(Protocol):
         self,
         snapshot: QuerySnapshot,
         policy: AdaptiveCandidatePolicy,
-    ) -> Sequence[RetrievalHit]: ...
+    ) -> Sequence[ProviderRetrievalHit]: ...
 
     def search_seed(
         self,
         snapshot: QuerySnapshot,
         seed: RetrievalSeedSpan,
         policy: AdaptiveCandidatePolicy,
-    ) -> Sequence[RetrievalHit]: ...
+    ) -> Sequence[ProviderRetrievalHit]: ...
 
 
 class EmbeddingRetrievalService:
@@ -66,25 +73,34 @@ class EmbeddingRetrievalService:
             )
 
         gap_reasons: list[str] = []
-        branch_hits: dict[str, tuple[RetrievalHit, ...]] = {}
+        branch_hits: dict[str, list[RetrievalHit]] = defaultdict(list)
         try:
-            query_hits = tuple(self._port.search_query(snapshot, policy))
-            branch_hits["query"] = query_hits
+            query_hits = self._bind_query_hits(
+                snapshot,
+                tuple(self._port.search_query(snapshot, policy)),
+            )
+            self._append_hits(branch_hits, query_hits)
             query_status = "succeeded"
         except Exception as exc:
             query_status = "failed"
-            gap_reasons.append(f"query_branch:{type(exc).__name__}")
+            gap_reasons.append(self._failure_reason("query_branch", exc))
 
         seed_failures = 0
         for seed in qualified:
             try:
-                branch_hits[f"seed:{seed.retrieval_seed_id}"] = tuple(
-                    self._port.search_seed(snapshot, seed, policy)
+                seed_hits = self._bind_seed_hits(
+                    snapshot,
+                    seed,
+                    tuple(self._port.search_seed(snapshot, seed, policy)),
                 )
+                self._append_hits(branch_hits, seed_hits)
             except Exception as exc:
                 seed_failures += 1
                 gap_reasons.append(
-                    f"seed_branch:{seed.retrieval_seed_id}:{type(exc).__name__}"
+                    self._failure_reason(
+                        f"seed_branch:{seed.retrieval_seed_id}",
+                        exc,
+                    )
                 )
         if seed_failures == 0:
             seed_status = "succeeded"
@@ -93,7 +109,7 @@ class EmbeddingRetrievalService:
         else:
             seed_status = "partial"
 
-        candidates = self._fuse_candidates(branch_hits, policy)
+        candidates = self._fuse_candidates(snapshot, branch_hits, policy)
         return CandidateSearchResult(
             decision=self._decision(
                 snapshot,
@@ -113,6 +129,13 @@ class EmbeddingRetrievalService:
         if seed.query_snapshot_id != snapshot.query_snapshot_id:
             return False
         if seed.index_generation not in snapshot.index_generations:
+            return False
+        if seed.base_index_revision != snapshot.base_index_revision:
+            return False
+        if not EmbeddingRetrievalService._span_within(
+            snapshot.search_span,
+            seed.span,
+        ):
             return False
         try:
             validate_revision_scope(snapshot.scope, seed.scope)
@@ -134,13 +157,142 @@ class EmbeddingRetrievalService:
             reason_code=reason_code,
             query_snapshot_id=snapshot.query_snapshot_id,
             original_query_digest=snapshot.original_user_query_digest,
+            scope=snapshot.scope,
+            span=snapshot.search_span,
+            base_index_revision=snapshot.base_index_revision,
+            index_generations=snapshot.index_generations,
             retrieval_seed_ids=tuple(seed.retrieval_seed_id for seed in seeds),
             adaptive_candidate_policy_id=policy.policy_id,
+            provenance=(
+                "embedding_retrieval_service:v1",
+                f"query_snapshot:{snapshot.query_snapshot_id}",
+            ),
         )
 
     @staticmethod
+    def _span_within(container: object, candidate: object) -> bool:
+        return (
+            type(container) is type(candidate)
+            and candidate.start_ms >= container.start_ms
+            and candidate.end_ms <= container.end_ms
+        )
+
+    @staticmethod
+    def _failure_reason(prefix: str, exc: Exception) -> str:
+        if isinstance(exc, CausalQAError):
+            return f"{prefix}:{exc.code.value}"
+        return f"{prefix}:{type(exc).__name__}"
+
+    @staticmethod
+    def _append_hits(
+        branches: dict[str, list[RetrievalHit]],
+        hits: Sequence[RetrievalHit],
+    ) -> None:
+        for hit in hits:
+            branches[hit.branch_id].append(hit)
+
+    @classmethod
+    def _bind_query_hits(
+        cls,
+        snapshot: QuerySnapshot,
+        provider_hits: Sequence[object],
+    ) -> tuple[RetrievalHit, ...]:
+        bound: list[RetrievalHit] = []
+        contracts_by_channel: dict[str, tuple[object, ...]] = {}
+        for provider_hit in provider_hits:
+            hit = cls._validate_provider_hit(snapshot, provider_hit)
+            signature = cls._hit_contract_signature(hit)
+            previous = contracts_by_channel.setdefault(hit.channel, signature)
+            if previous != signature:
+                raise RetrievalContractMismatch(
+                    ErrorCode.RETRIEVAL_CONTRACT_MISMATCH,
+                    "one query channel cannot mix embedding contracts",
+                    details={"channel": hit.channel},
+                )
+            bound.append(hit.assign_branch(f"query:original:{hit.channel}"))
+        return tuple(bound)
+
+    @staticmethod
+    def _hit_contract_signature(hit: ProviderRetrievalHit) -> tuple[object, ...]:
+        return (
+            hit.model_id,
+            hit.model_version,
+            hit.dimension,
+            hit.normalization,
+            hit.metric,
+            hit.similarity_contract_id,
+            hit.index_generation,
+            hit.base_index_revision,
+        )
+
+    @classmethod
+    def _bind_seed_hits(
+        cls,
+        snapshot: QuerySnapshot,
+        seed: RetrievalSeedSpan,
+        provider_hits: Sequence[object],
+    ) -> tuple[RetrievalHit, ...]:
+        bound: list[RetrievalHit] = []
+        for provider_hit in provider_hits:
+            hit = cls._validate_provider_hit(snapshot, provider_hit, seed=seed)
+            bound.append(
+                hit.assign_branch(f"seed:{seed.retrieval_seed_id}:{hit.channel}")
+            )
+        return tuple(bound)
+
+    @staticmethod
+    def _validate_provider_hit(
+        snapshot: QuerySnapshot,
+        provider_hit: object,
+        *,
+        seed: RetrievalSeedSpan | None = None,
+    ) -> ProviderRetrievalHit:
+        if not isinstance(provider_hit, ProviderRetrievalHit):
+            raise RetrievalContractMismatch(
+                ErrorCode.RETRIEVAL_CONTRACT_MISMATCH,
+                "embedding providers must return ProviderRetrievalHit objects",
+                details={"actual_type": type(provider_hit).__name__},
+            )
+        mismatches: list[str] = []
+        try:
+            validate_revision_scope(snapshot.scope, provider_hit.scope)
+        except RevisionMismatchError as exc:
+            mismatches.extend(exc.details.get("mismatched_fields", ("scope",)))
+        if not EmbeddingRetrievalService._span_within(
+            snapshot.search_span,
+            provider_hit.span,
+        ):
+            mismatches.append("span")
+        if provider_hit.index_generation not in snapshot.index_generations:
+            mismatches.append("index_generation")
+        if provider_hit.base_index_revision != snapshot.base_index_revision:
+            mismatches.append("base_index_revision")
+        if seed is not None:
+            for field in (
+                "channel",
+                "model_id",
+                "model_version",
+                "dimension",
+                "normalization",
+                "metric",
+                "similarity_contract_id",
+                "index_generation",
+                "base_index_revision",
+            ):
+                if getattr(provider_hit, field) != getattr(seed, field):
+                    mismatches.append(field)
+        if mismatches:
+            raise RetrievalContractMismatch(
+                ErrorCode.RETRIEVAL_CONTRACT_MISMATCH,
+                "provider hit is incompatible with the frozen query branch",
+                details={"mismatched_fields": tuple(sorted(set(mismatches)))},
+            )
+        return provider_hit
+
+    @staticmethod
     def _fuse_candidates(
-        branches: dict[str, tuple[RetrievalHit, ...]],
+        snapshot: QuerySnapshot,
+        branches: dict[str, list[RetrievalHit]],
         policy: AdaptiveCandidatePolicy,
     ) -> tuple[CandidateSpan, ...]:
         selected_by_candidate: dict[str, list[RetrievalHit]] = defaultdict(list)
@@ -161,6 +313,13 @@ class EmbeddingRetrievalService:
 
         candidates: list[CandidateSpan] = []
         for candidate_id, hits in selected_by_candidate.items():
+            candidate_span = hits[0].span
+            if any(hit.span != candidate_span for hit in hits[1:]):
+                raise RetrievalContractMismatch(
+                    ErrorCode.RETRIEVAL_CONTRACT_MISMATCH,
+                    "one candidate_id cannot identify multiple global PTS spans",
+                    details={"candidate_id": candidate_id},
+                )
             query_hits = [hit for hit in hits if hit.branch_id.startswith("query:")]
             seed_hits = [hit for hit in hits if not hit.branch_id.startswith("query:")]
             query_fusion = sum(1.0 / (60 + hit.rank) for hit in query_hits)
@@ -171,6 +330,26 @@ class EmbeddingRetrievalService:
             candidates.append(
                 CandidateSpan(
                     candidate_id=candidate_id,
+                    scope=snapshot.scope,
+                    span=candidate_span,
+                    base_index_revision=snapshot.base_index_revision,
+                    index_generations=snapshot.index_generations,
+                    branch_contract_digests={
+                        hit.branch_id: sha256_digest(
+                            {
+                                "channel": hit.channel,
+                                "model_id": hit.model_id,
+                                "model_version": hit.model_version,
+                                "dimension": hit.dimension,
+                                "normalization": hit.normalization,
+                                "metric": hit.metric,
+                                "similarity_contract_id": hit.similarity_contract_id,
+                                "index_generation": hit.index_generation,
+                                "base_index_revision": hit.base_index_revision,
+                            }
+                        )
+                        for hit in hits
+                    },
                     query_raw_scores={hit.branch_id: hit.raw_score for hit in query_hits},
                     query_calibrated_scores={
                         hit.branch_id: hit.calibrated_score for hit in query_hits
@@ -191,7 +370,14 @@ class EmbeddingRetrievalService:
                     qualified_count=len(hits),
                     truncation_status="qualified_range_incomplete" if truncated else "complete",
                     coverage_complete=not truncated,
-                    provenance=("embedding_retrieval_service:v1",),
+                    provenance=tuple(
+                        sorted(
+                            {
+                                "embedding_retrieval_service:v1",
+                                *(ref for hit in hits for ref in hit.provenance),
+                            }
+                        )
+                    ),
                 )
             )
         return tuple(

@@ -5,5 +5,4 @@ from xihevideo_causal_qa.runtime.errors import (
     ErrorCode,
     ExecutionStatus,
 )
-
 __all__ = ["CausalQAError", "ContractError", "ErrorCode", "ExecutionStatus"]

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from dataclasses import FrozenInstanceError, fields, replace
 from datetime import datetime, timezone
 
 import pytest
 
 from xihevideo_causal_qa.runtime.errors import ErrorCode
+from xihevideo_causal_qa.services import index_manifest_contracts as index_contracts
 from xihevideo_causal_qa.services.index_manifest_contracts import (
     BaseIndexRevision,
     BaseIndexStatus,
@@ -12,6 +14,7 @@ from xihevideo_causal_qa.services.index_manifest_contracts import (
     IndexManifestStatus,
     IndexPublishStatus,
     IndexVisibilityError,
+    ManifestValidationReceipt,
     MilvusGenerationSnapshot,
     VectorIndexEntry,
     compare_and_swap_active_index,
@@ -19,12 +22,15 @@ from xihevideo_causal_qa.services.index_manifest_contracts import (
     validate_manifest_integrity,
 )
 
+from tests.media.test_revision_scope_contract import make_scope
 from tests.retrieval.test_retrieval_contracts import make_record
 
 
 def make_manifest(**overrides: object) -> IndexManifest:
     values: dict[str, object] = {
         "manifest_id": "manifest-1",
+        "scope": make_scope(),
+        "base_index_revision": "base-1",
         "channel": "frame_visual",
         "index_generation": "generation-1",
         "milvus_database": "xihe",
@@ -47,8 +53,10 @@ def make_manifest(**overrides: object) -> IndexManifest:
         "status": IndexManifestStatus.READY,
         "load_status": "loaded",
         "publish_status": IndexPublishStatus.STAGED,
+        "provenance": ("index-builder:manifest-1",),
         "created_at": datetime(2026, 9, 5, 1, 0, tzinfo=timezone.utc),
         "validated_at": datetime(2026, 9, 5, 1, 1, tzinfo=timezone.utc),
+        "published_at": None,
     }
     values.update(overrides)
     return IndexManifest(**values)
@@ -58,6 +66,8 @@ def make_entry(**overrides: object) -> VectorIndexEntry:
     values: dict[str, object] = {
         "vector_index_entry_id": "entry-1",
         "embedding_record_id": "embedding-1",
+        "scope": make_scope(),
+        "base_index_revision": "base-1",
         "milvus_database": "xihe",
         "collection_name": "video_embeddings",
         "partition_name": "tenant-1",
@@ -65,9 +75,10 @@ def make_entry(**overrides: object) -> VectorIndexEntry:
         "index_generation": "generation-1",
         "schema_version": "1",
         "vector_field_name": "embedding",
-        "filter_scope_digest": "sha256:scope",
+        "filter_scope_digest": make_scope().digest(),
         "vector_checksum": "sha256:vector",
         "write_status": "ready",
+        "provenance": ("milvus-writer:entry-1",),
         "written_at": datetime(2026, 9, 5, 1, 0, tzinfo=timezone.utc),
     }
     values.update(overrides)
@@ -76,6 +87,8 @@ def make_entry(**overrides: object) -> VectorIndexEntry:
 
 def make_snapshot(**overrides: object) -> MilvusGenerationSnapshot:
     values: dict[str, object] = {
+        "scope": make_scope(),
+        "base_index_revision": "base-1",
         "milvus_database": "xihe",
         "collection_name": "video_embeddings",
         "partition_names": ("tenant-1",),
@@ -94,13 +107,20 @@ def make_snapshot(**overrides: object) -> MilvusGenerationSnapshot:
         "row_count": 1,
         "content_digest": "sha256:content",
         "queryable": True,
+        "provenance": ("milvus-snapshot:generation-1",),
     }
     values.update(overrides)
     return MilvusGenerationSnapshot(**values)
 
 
 def test_ready_record_requires_ready_matching_manifest() -> None:
-    validate_index_visibility(make_record(), make_manifest())
+    validate_index_visibility(
+        make_record(),
+        make_manifest(
+            publish_status=IndexPublishStatus.ACTIVE,
+            published_at=datetime(2026, 9, 5, 1, 2, tzinfo=timezone.utc),
+        ),
+    )
 
     with pytest.raises(IndexVisibilityError) as exc_info:
         validate_index_visibility(
@@ -109,6 +129,54 @@ def test_ready_record_requires_ready_matching_manifest() -> None:
         )
 
     assert exc_info.value.code is ErrorCode.INDEX_NOT_READY
+
+
+def test_online_visibility_requires_an_actively_published_manifest() -> None:
+    with pytest.raises(IndexVisibilityError) as exc_info:
+        validate_index_visibility(make_record(), make_manifest())
+
+    assert exc_info.value.code is ErrorCode.INDEX_NOT_READY
+    assert "manifest_not_active" in exc_info.value.details["issues"]
+
+
+def test_index_objects_bind_scope_revision_generation_and_provenance() -> None:
+    required = {"scope", "base_index_revision", "provenance"}
+
+    assert required.issubset({field.name for field in fields(VectorIndexEntry)})
+    assert required.issubset({field.name for field in fields(IndexManifest)})
+    assert required.issubset({field.name for field in fields(MilvusGenerationSnapshot)})
+    assert {
+        "scope",
+        "index_generations",
+        "provenance",
+    }.issubset({field.name for field in fields(BaseIndexRevision)})
+
+
+def test_manifest_validation_uses_an_immutable_receipt_contract() -> None:
+    assert hasattr(index_contracts, "ManifestValidationReceipt")
+    receipt = validate_manifest_integrity(
+        make_manifest(status=IndexManifestStatus.VALIDATING),
+        (make_record(),),
+        (make_entry(),),
+        make_snapshot(),
+    )
+
+    assert isinstance(receipt, ManifestValidationReceipt)
+    assert receipt.ready
+    with pytest.raises(FrozenInstanceError):
+        receipt.ready = False  # type: ignore[misc]
+    with pytest.raises(ValueError) as tampered:
+        replace(receipt, ready=False, issues=("tampered",))
+    assert getattr(tampered.value, "code", None) is ErrorCode.CONTRACT_INVALID
+
+    invalid_state = validate_manifest_integrity(
+        make_manifest(status=IndexManifestStatus.READY),
+        (make_record(),),
+        (make_entry(),),
+        make_snapshot(),
+    )
+    assert not invalid_state.ready
+    assert "manifest_not_validating" in invalid_state.issues
 
 
 def test_manifest_rejects_duplicate_primary_keys_and_orphans() -> None:
@@ -122,7 +190,11 @@ def test_manifest_rejects_duplicate_primary_keys_and_orphans() -> None:
     )
 
     validation = validate_manifest_integrity(
-        make_manifest(actual_row_count=2, expected_row_count=2),
+        make_manifest(
+            actual_row_count=2,
+            expected_row_count=2,
+            status=IndexManifestStatus.VALIDATING,
+        ),
         records,
         entries,
         make_snapshot(row_count=2),
@@ -135,7 +207,7 @@ def test_manifest_rejects_duplicate_primary_keys_and_orphans() -> None:
 
 def test_manifest_requires_full_generation_health_match() -> None:
     validation = validate_manifest_integrity(
-        make_manifest(),
+        make_manifest(status=IndexManifestStatus.VALIDATING),
         (make_record(),),
         (make_entry(),),
         make_snapshot(queryable=False, dimension=512),
@@ -146,26 +218,122 @@ def test_manifest_requires_full_generation_health_match() -> None:
     assert "dimension_mismatch" in validation.issues
 
 
+def test_manifest_validation_rejects_entry_location_scope_and_status_mismatch() -> None:
+    validation = validate_manifest_integrity(
+        make_manifest(status=IndexManifestStatus.VALIDATING),
+        (make_record(),),
+        (
+            make_entry(
+                collection_name="other_collection",
+                partition_name="other_partition",
+                write_status="pending",
+                scope=make_scope(revision_id="revision-2"),
+            ),
+        ),
+        make_snapshot(),
+    )
+
+    assert not validation.ready
+    assert "entry_collection_name_mismatch:entry-1" in validation.issues
+    assert "entry_partition_mismatch:entry-1" in validation.issues
+    assert "entry_scope_mismatch:entry-1" in validation.issues
+    assert "entry_not_ready:entry-1" in validation.issues
+
+
+def make_receipt(**overrides: object) -> ManifestValidationReceipt:
+    values: dict[str, object] = {
+        "manifest_id": "manifest-2",
+        "scope": make_scope(),
+        "base_index_revision": "base-2",
+        "index_generation": "generation-2",
+        "manifest_digest": "sha256:manifest-2",
+        "snapshot_digest": "sha256:snapshot-2",
+        "ready": True,
+        "issues": (),
+        "validated_at": datetime(2026, 9, 5, 1, 1, tzinfo=timezone.utc),
+        "provenance": ("manifest-validator:v1",),
+    }
+    values.update(overrides)
+    return ManifestValidationReceipt.create(**values)
+
+
 def test_base_index_cas_conflict_preserves_previous_pointer() -> None:
     current = BaseIndexRevision(
         base_index_revision="base-1",
+        scope=make_scope(),
         required_manifest_ids=("manifest-1",),
+        index_generations=("generation-1",),
         canonical_evidence_revision="evidence-revision-1",
         coverage_digest="sha256:coverage-1",
         status=BaseIndexStatus.ACTIVE,
         predecessor=None,
+        provenance=("publisher:base-1",),
     )
     candidate = BaseIndexRevision(
         base_index_revision="base-2",
+        scope=make_scope(),
         required_manifest_ids=("manifest-2",),
+        index_generations=("generation-2",),
         canonical_evidence_revision="evidence-revision-2",
         coverage_digest="sha256:coverage-2",
         status=BaseIndexStatus.STAGED,
         predecessor="base-0",
+        provenance=("publisher:base-2",),
     )
 
-    result = compare_and_swap_active_index(current, "base-0", candidate)
+    result = compare_and_swap_active_index(current, "base-0", candidate, ())
 
     assert not result.published
     assert result.active_revision is current
     assert result.error_code is ErrorCode.CAS_CONFLICT
+
+
+def test_base_index_cas_requires_success_receipts_for_every_manifest() -> None:
+    current = BaseIndexRevision(
+        base_index_revision="base-1",
+        scope=make_scope(),
+        required_manifest_ids=("manifest-1",),
+        index_generations=("generation-1",),
+        canonical_evidence_revision="evidence-revision-1",
+        coverage_digest="sha256:coverage-1",
+        status=BaseIndexStatus.ACTIVE,
+        predecessor=None,
+        provenance=("publisher:base-1",),
+    )
+    candidate = BaseIndexRevision(
+        base_index_revision="base-2",
+        scope=make_scope(),
+        required_manifest_ids=("manifest-2", "manifest-3"),
+        index_generations=("generation-2", "generation-3"),
+        canonical_evidence_revision="evidence-revision-2",
+        coverage_digest="sha256:coverage-2",
+        status=BaseIndexStatus.STAGED,
+        predecessor="base-1",
+        provenance=("publisher:base-2",),
+    )
+
+    missing = compare_and_swap_active_index(
+        current,
+        "base-1",
+        candidate,
+        (make_receipt(),),
+    )
+    complete = compare_and_swap_active_index(
+        current,
+        "base-1",
+        candidate,
+        (
+            make_receipt(),
+            make_receipt(
+                manifest_id="manifest-3",
+                index_generation="generation-3",
+            ),
+        ),
+    )
+
+    assert not missing.published
+    assert missing.active_revision is current
+    assert missing.error_code is ErrorCode.INDEX_NOT_READY
+    assert complete.published
+    assert complete.active_revision is not None
+    assert complete.active_revision.status is BaseIndexStatus.ACTIVE

@@ -6,6 +6,7 @@ from pathlib import Path
 from xihevideo_causal_qa.contracts import contract_manifest
 from xihevideo_causal_qa.query.causal.contracts import validate_phase_transition
 from xihevideo_causal_qa.runtime.errors import ErrorCode
+from xihevideo_causal_qa.services.migrations import discover_migrations
 
 from tests.fixtures.phase0_contract_fixtures import (
     CAUSAL_MISSING_ROLE,
@@ -13,6 +14,7 @@ from tests.fixtures.phase0_contract_fixtures import (
     HAPPY_PATH,
     MILVUS_PROJECTION_PENDING,
     STALE_REVISION,
+    fixture_digests,
 )
 
 
@@ -26,6 +28,7 @@ def test_compatibility_matrix_matches_frozen_contract_manifest() -> None:
 
     assert compatibility["schema_version"] == "1.0.0"
     assert compatibility["contracts"] == contract_manifest()
+    assert compatibility["fixture_digests"] == fixture_digests()
     assert compatibility["readable_versions"] == ["1.0.0"]
     assert compatibility["writable_version"] == "1.0.0"
 
@@ -52,3 +55,22 @@ def test_machine_readable_phase0_report_archives_versions_and_digests() -> None:
     assert report["schema_version"] == "1.0.0"
     assert report["contracts"] == contract_manifest()
     assert report["migration_versions"] == ["0001"]
+    assert report["fixture_digests"] == fixture_digests()
+    assert report["migrations"] == [
+        {
+            "version": migration.version,
+            "name": migration.name,
+            "checksum": migration.checksum,
+        }
+        for migration in discover_migrations()
+    ]
+    assert report["verification"] == {
+        "command": (
+            "uv run pytest tests/media tests/causal tests/retrieval "
+            "tests/indexing tests/runtime tests/contract -q"
+        ),
+        "passed": 86,
+        "failed": 0,
+        "exit_code": 0,
+        "verified_on": "2026-09-05",
+    }

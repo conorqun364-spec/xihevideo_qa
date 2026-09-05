@@ -3,11 +3,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
+from types import MappingProxyType
 from typing import Any, Mapping
 
 from xihevideo_causal_qa.contracts import freeze_value, sha256_digest
-from xihevideo_causal_qa.runtime.errors import ContractError, ErrorCode
-from xihevideo_causal_qa.services.revision_contracts import ScopeContext
+from xihevideo_causal_qa.runtime.errors import ContractError, ErrorCode, ExecutionStatus
+from xihevideo_causal_qa.services.revision_contracts import GlobalTimeSpan, ScopeContext
 
 
 CAUSAL_SCHEMA_VERSION = "1.0.0"
@@ -22,6 +23,26 @@ def _require_text(name: str, value: str) -> None:
         )
 
 
+def _freeze_refs(
+    name: str,
+    values: tuple[str, ...],
+    *,
+    required: bool = False,
+) -> tuple[str, ...]:
+    frozen = tuple(values)
+    if required and not frozen:
+        raise ContractError(
+            ErrorCode.CONTRACT_INVALID,
+            f"{name} must contain at least one reference",
+        )
+    if any(not isinstance(value, str) or not value.strip() for value in frozen):
+        raise ContractError(
+            ErrorCode.CONTRACT_INVALID,
+            f"{name} must contain only non-empty references",
+        )
+    return frozen
+
+
 class CausalRole(str, Enum):
     LOCALIZATION = "localization"
     RETRIEVAL = "retrieval"
@@ -29,6 +50,35 @@ class CausalRole(str, Enum):
     BOUNDARY_REFINEMENT = "boundary_refinement"
     CAUSAL_EVIDENCE = "causal_evidence"
     SUFFICIENCY = "sufficiency"
+
+
+CANONICAL_TOOL_ALIASES: Mapping[str, str] = MappingProxyType(
+    {
+        "locate_video_candidates": "locate_video_candidates",
+        "locate_with_small_model": "locate_video_candidates",
+        "locate_candidate": "locate_video_candidates",
+        "search_video_embeddings": "search_video_embeddings",
+        "expand_similar_occurrences": "expand_similar_occurrences",
+        "verify_video_candidate": "verify_video_candidate",
+        "verify_candidate": "verify_video_candidate",
+        "refine_span_boundary": "refine_span_boundary",
+        "retrieve_causal_evidence": "retrieve_causal_evidence",
+        "search_temporal_evidence": "search_temporal_evidence",
+        "check_causal_sufficiency": "check_causal_sufficiency",
+    }
+)
+
+
+def resolve_canonical_tool_name(name_or_alias: str) -> str:
+    _require_text("name_or_alias", name_or_alias)
+    canonical = CANONICAL_TOOL_ALIASES.get(name_or_alias)
+    if canonical is None:
+        raise ContractError(
+            ErrorCode.UNKNOWN_TOOL_ALIAS,
+            "tool name or alias is not present in the frozen causal registry",
+            details={"name_or_alias": name_or_alias},
+        )
+    return canonical
 
 
 class CausalPhase(str, Enum):
@@ -50,6 +100,37 @@ class CausalPhase(str, Enum):
     SUFFICIENCY_DECISION_ONCE = "sufficiency_decision_once"
     ANSWER_COMPOSE = "answer_compose"
     UNRESOLVED = "unresolved"
+
+
+class TransitionActor(str, Enum):
+    MODEL = "model"
+    CONTROLLER = "controller"
+
+
+@dataclass(frozen=True, slots=True)
+class TransitionContext:
+    actor: TransitionActor = TransitionActor.MODEL
+    query_only_fallback_used: bool = False
+    sufficiency_checked: bool = False
+    sufficiency_passed: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "actor", TransitionActor(self.actor))
+        for name in (
+            "query_only_fallback_used",
+            "sufficiency_checked",
+            "sufficiency_passed",
+        ):
+            if not isinstance(getattr(self, name), bool):
+                raise ContractError(
+                    ErrorCode.CONTRACT_INVALID,
+                    f"{name} must be a boolean",
+                )
+        if self.sufficiency_passed and not self.sufficiency_checked:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "sufficiency cannot pass before the controller records the check",
+            )
 
 
 _TRANSITIONS: dict[tuple[CausalPhase, str], CausalPhase] = {
@@ -117,7 +198,10 @@ class TransitionDecision:
 def validate_phase_transition(
     current: CausalPhase,
     action: str,
+    *,
+    context: TransitionContext | None = None,
 ) -> TransitionDecision:
+    transition_context = context or TransitionContext()
     try:
         current_phase = CausalPhase(current)
     except ValueError:
@@ -131,6 +215,47 @@ def validate_phase_transition(
         )
     target = _TRANSITIONS.get((current_phase, action))
     if target is not None:
+        if action == "query_only_fallback" and transition_context.query_only_fallback_used:
+            return TransitionDecision(
+                current_phase=current_phase,
+                action=action,
+                allowed=False,
+                next_phase=None,
+                error_code=ErrorCode.INVALID_PHASE_TRANSITION,
+                reason="query-only fallback budget was already used for this query",
+            )
+        if action in {"sufficiency_decision", "sufficiency_decision_once"}:
+            if transition_context.actor is not TransitionActor.CONTROLLER:
+                return TransitionDecision(
+                    current_phase=current_phase,
+                    action=action,
+                    allowed=False,
+                    next_phase=None,
+                    error_code=ErrorCode.INVALID_PHASE_TRANSITION,
+                    reason="sufficiency transitions are owned by the controller",
+                )
+        if action == "answer_compose":
+            if transition_context.actor is not TransitionActor.CONTROLLER:
+                return TransitionDecision(
+                    current_phase=current_phase,
+                    action=action,
+                    allowed=False,
+                    next_phase=None,
+                    error_code=ErrorCode.SUFFICIENCY_FAILED,
+                    reason="final answer composition is owned by the controller",
+                )
+            if not (
+                transition_context.sufficiency_checked
+                and transition_context.sufficiency_passed
+            ):
+                return TransitionDecision(
+                    current_phase=current_phase,
+                    action=action,
+                    allowed=False,
+                    next_phase=None,
+                    error_code=ErrorCode.SUFFICIENCY_FAILED,
+                    reason="final answer requires a recorded successful sufficiency decision",
+                )
         return TransitionDecision(
             current_phase=current_phase,
             action=action,
@@ -238,10 +363,16 @@ def validate_tool_observation(
         )
     forbidden = tuple(sorted(_FORBIDDEN_FIELDS[resolved_role].intersection(payload)))
     missing: tuple[str, ...] = ()
-    if payload.get("status") == "succeeded":
+    try:
+        status = ExecutionStatus(payload.get("status"))
+    except (TypeError, ValueError):
+        return ObservationValidation(
+            role=resolved_role,
+            valid=False,
+            error_code=ErrorCode.OBSERVATION_INVALID,
+        )
+    if status is ExecutionStatus.SUCCEEDED:
         missing = tuple(sorted(_REQUIRED_SUCCESS_FIELDS[resolved_role].difference(payload)))
-    elif "status" not in payload:
-        missing = ("status",)
     valid = not missing and not forbidden
     return ObservationValidation(
         role=resolved_role,
@@ -252,12 +383,294 @@ def validate_tool_observation(
     )
 
 
+class ActionPhase(str, Enum):
+    ONSET = "onset"
+    ONGOING = "ongoing"
+    OFFSET = "offset"
+    TERMINAL = "terminal"
+    OPPOSITE = "opposite"
+    UNKNOWN = "unknown"
+
+
+class BoundaryPrecision(str, Enum):
+    COARSE = "coarse"
+    REFINED = "refined"
+    EXACT = "exact"
+
+
+class ObservationStatus(str, Enum):
+    OBSERVED = "observed"
+    UNRESOLVED = "unresolved"
+    STALE = "stale"
+    INVALID = "invalid"
+
+
+class VisibilityScope(str, Enum):
+    BASE_REVISION = "base_revision"
+    QUERY_OVERLAY = "query_overlay"
+
+
+class OccurrenceVerificationStatus(str, Enum):
+    CANDIDATE = "candidate"
+    CONFIRMED = "confirmed"
+    EXCLUDED = "excluded"
+    UNRESOLVED = "unresolved"
+
+
+class OccurrenceFreshness(str, Enum):
+    FRESH = "fresh"
+    STALE = "stale"
+    INVALID = "invalid"
+
+
+class AnswerStatus(str, Enum):
+    ANSWERED = "answered"
+    ANSWERED_WITH_LIMITATIONS = "answered_with_limitations"
+    INSUFFICIENT_EVIDENCE = "insufficient_evidence"
+    UNRESOLVED = "unresolved"
+    EVENT_ABSENT = "event_absent"
+
+
+@dataclass(frozen=True, slots=True)
+class ActionObservation:
+    observation_id: str
+    scope: ScopeContext
+    span: GlobalTimeSpan
+    processing_shard_id: str
+    analysis_window_id: str
+    physical_segment_id: str | None
+    action_type: str
+    normalized_action_type: str
+    action_phase: ActionPhase
+    subject_refs: tuple[str, ...]
+    object_refs: tuple[str, ...]
+    source_model: str
+    model_version: str
+    evidence_refs: tuple[str, ...]
+    root_evidence_family_ids: tuple[str, ...]
+    status: ObservationStatus
+    visibility_scope: VisibilityScope
+    run_id: str | None
+    provenance: tuple[str, ...]
+    created_at: datetime
+
+    def __post_init__(self) -> None:
+        for name in (
+            "observation_id",
+            "processing_shard_id",
+            "analysis_window_id",
+            "action_type",
+            "normalized_action_type",
+            "source_model",
+            "model_version",
+        ):
+            _require_text(name, getattr(self, name))
+        if self.physical_segment_id is not None:
+            _require_text("physical_segment_id", self.physical_segment_id)
+        if not isinstance(self.scope, ScopeContext) or not isinstance(
+            self.span, GlobalTimeSpan
+        ):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "action observations require typed scope and global PTS span",
+            )
+        try:
+            object.__setattr__(self, "action_phase", ActionPhase(self.action_phase))
+            object.__setattr__(self, "status", ObservationStatus(self.status))
+            object.__setattr__(
+                self,
+                "visibility_scope",
+                VisibilityScope(self.visibility_scope),
+            )
+        except ValueError as exc:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "action observation contains an unknown enum value",
+            ) from exc
+        object.__setattr__(self, "subject_refs", _freeze_refs("subject_refs", self.subject_refs))
+        object.__setattr__(self, "object_refs", _freeze_refs("object_refs", self.object_refs))
+        object.__setattr__(
+            self,
+            "evidence_refs",
+            _freeze_refs("evidence_refs", self.evidence_refs, required=True),
+        )
+        object.__setattr__(
+            self,
+            "root_evidence_family_ids",
+            _freeze_refs(
+                "root_evidence_family_ids",
+                self.root_evidence_family_ids,
+                required=True,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "provenance",
+            _freeze_refs("provenance", self.provenance, required=True),
+        )
+        if self.visibility_scope is VisibilityScope.QUERY_OVERLAY:
+            _require_text("run_id", self.run_id)
+        elif self.run_id is not None:
+            _require_text("run_id", self.run_id)
+        if self.created_at.tzinfo is None:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "created_at must be timezone-aware",
+            )
+
+    def digest(self) -> str:
+        return sha256_digest(self)
+
+
+@dataclass(frozen=True, slots=True)
+class EventOccurrence:
+    occurrence_id: str
+    occurrence_revision_id: str
+    occurrence_revision: int
+    canonical_event_id: str | None
+    scope: ScopeContext
+    span: GlobalTimeSpan
+    action_type: str
+    subject_refs: tuple[str, ...]
+    object_refs: tuple[str, ...]
+    member_observation_ids: tuple[str, ...]
+    supporting_evidence_ids: tuple[str, ...]
+    contradicting_evidence_ids: tuple[str, ...]
+    verification_aggregate_id: str
+    boundary_refinement_result_id: str | None
+    boundary_precision: BoundaryPrecision
+    verification_status: OccurrenceVerificationStatus
+    stale_status: OccurrenceFreshness
+    base_index_revision: str
+    index_generations: tuple[str, ...]
+    provenance: tuple[str, ...]
+    created_at: datetime
+
+    def __post_init__(self) -> None:
+        for name in (
+            "occurrence_id",
+            "occurrence_revision_id",
+            "action_type",
+            "verification_aggregate_id",
+            "base_index_revision",
+        ):
+            _require_text(name, getattr(self, name))
+        if self.canonical_event_id is not None:
+            _require_text("canonical_event_id", self.canonical_event_id)
+        if self.boundary_refinement_result_id is not None:
+            _require_text(
+                "boundary_refinement_result_id",
+                self.boundary_refinement_result_id,
+            )
+        if (
+            isinstance(self.occurrence_revision, bool)
+            or not isinstance(self.occurrence_revision, int)
+            or self.occurrence_revision <= 0
+        ):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "occurrence_revision must be a positive integer",
+            )
+        if not isinstance(self.scope, ScopeContext) or not isinstance(
+            self.span, GlobalTimeSpan
+        ):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "event occurrences require typed scope and global PTS span",
+            )
+        try:
+            object.__setattr__(
+                self,
+                "boundary_precision",
+                BoundaryPrecision(self.boundary_precision),
+            )
+            object.__setattr__(
+                self,
+                "verification_status",
+                OccurrenceVerificationStatus(self.verification_status),
+            )
+            object.__setattr__(
+                self,
+                "stale_status",
+                OccurrenceFreshness(self.stale_status),
+            )
+        except ValueError as exc:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "event occurrence contains an unknown enum value",
+            ) from exc
+        for name, required in (
+            ("subject_refs", False),
+            ("object_refs", False),
+            ("member_observation_ids", True),
+            ("supporting_evidence_ids", True),
+            ("contradicting_evidence_ids", False),
+            ("index_generations", True),
+            ("provenance", True),
+        ):
+            object.__setattr__(
+                self,
+                name,
+                _freeze_refs(name, getattr(self, name), required=required),
+            )
+        if self.created_at.tzinfo is None:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "created_at must be timezone-aware",
+            )
+
+    def digest(self) -> str:
+        return sha256_digest(self)
+
+
+@dataclass(frozen=True, slots=True)
+class AnswerEnvelope:
+    answer_status: AnswerStatus
+    occurrences: tuple[EventOccurrence, ...]
+    sufficiency_decision_id: str
+    provenance: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        try:
+            object.__setattr__(self, "answer_status", AnswerStatus(self.answer_status))
+        except ValueError as exc:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "answer_status is not recognized",
+            ) from exc
+        _require_text("sufficiency_decision_id", self.sufficiency_decision_id)
+        occurrences = tuple(self.occurrences)
+        for occurrence in occurrences:
+            if not isinstance(occurrence, EventOccurrence):
+                raise ContractError(
+                    ErrorCode.CANDIDATE_UNVERIFIED,
+                    "answer references must resolve to EventOccurrence objects",
+                )
+            if (
+                occurrence.verification_status
+                is not OccurrenceVerificationStatus.CONFIRMED
+                or occurrence.stale_status is not OccurrenceFreshness.FRESH
+            ):
+                raise ContractError(
+                    ErrorCode.CANDIDATE_UNVERIFIED,
+                    "answers may reference only confirmed fresh event occurrences",
+                    details={"occurrence_id": occurrence.occurrence_id},
+                )
+        object.__setattr__(self, "occurrences", occurrences)
+        object.__setattr__(
+            self,
+            "provenance",
+            _freeze_refs("provenance", self.provenance, required=True),
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class QueryRequest:
     run_id: str
     original_user_query_text: str
     optional_query_rewrites: tuple[str, ...]
     scope: ScopeContext
+    search_span: GlobalTimeSpan
     media_fingerprint: str
     base_index_revision: str
     index_generations: tuple[str, ...]
@@ -271,6 +684,13 @@ class QueryRequest:
             "base_index_revision",
         ):
             _require_text(name, getattr(self, name))
+        if not isinstance(self.scope, ScopeContext) or not isinstance(
+            self.search_span, GlobalTimeSpan
+        ):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "query requests require typed scope and global search span",
+            )
         if not self.index_generations or any(not item for item in self.index_generations):
             raise ContractError(
                 ErrorCode.CONTRACT_INVALID,
@@ -335,6 +755,7 @@ class QuerySnapshot:
     query_snapshot_id: str
     run_id: str
     scope: ScopeContext
+    search_span: GlobalTimeSpan
     media_fingerprint: str
     original_user_query_text: str
     original_user_query_digest: str
@@ -354,8 +775,93 @@ class QuerySnapshot:
     budget: Mapping[str, int | float]
     created_at: datetime
 
+    def __post_init__(self) -> None:
+        for name in (
+            "query_snapshot_id",
+            "run_id",
+            "media_fingerprint",
+            "original_user_query_text",
+            "original_user_query_digest",
+            "base_index_revision",
+            "policy_version",
+            "retrieval_profile_version",
+            "adaptive_candidate_policy_id",
+            "adaptive_candidate_policy_version",
+            "sufficiency_policy_version",
+            "main_model_id",
+            "main_model_version",
+            "allowed_tools_digest",
+        ):
+            _require_text(name, getattr(self, name))
+        if not isinstance(self.scope, ScopeContext) or not isinstance(
+            self.search_span, GlobalTimeSpan
+        ):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "query snapshots require typed scope and global search span",
+            )
+        rewrites = tuple(self.optional_query_rewrites)
+        rewrite_digests = tuple(self.rewrite_digests)
+        index_generations = _freeze_refs(
+            "index_generations",
+            self.index_generations,
+            required=True,
+        )
+        if any(not isinstance(item, str) or not item.strip() for item in rewrites):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "optional query rewrites must be non-empty strings",
+            )
+        expected_original_digest = sha256_digest(self.original_user_query_text)
+        expected_rewrite_digests = tuple(sha256_digest(item) for item in rewrites)
+        if self.original_user_query_digest != expected_original_digest:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "original query text and digest diverged",
+            )
+        if rewrite_digests != expected_rewrite_digests:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "query rewrite text and digest sequence diverged",
+            )
+        if self.deadline.tzinfo is None or self.created_at.tzinfo is None:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "query snapshot timestamps must be timezone-aware",
+            )
+        frozen_budget = freeze_value(dict(self.budget))
+        if any(value < 0 for value in frozen_budget.values()):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "budget values cannot be negative",
+            )
+        object.__setattr__(self, "optional_query_rewrites", rewrites)
+        object.__setattr__(self, "rewrite_digests", rewrite_digests)
+        object.__setattr__(self, "index_generations", index_generations)
+        object.__setattr__(self, "budget", frozen_budget)
+        identity_payload = {
+            name: getattr(self, name)
+            for name in self.__dataclass_fields__
+            if name != "query_snapshot_id"
+        }
+        expected_snapshot_id = _query_snapshot_id(identity_payload)
+        if self.query_snapshot_id != expected_snapshot_id:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "query snapshot identity does not match its immutable contents",
+                details={
+                    "expected_query_snapshot_id": expected_snapshot_id,
+                    "actual_query_snapshot_id": self.query_snapshot_id,
+                },
+            )
+
     def digest(self) -> str:
         return sha256_digest(self)
+
+
+def _query_snapshot_id(snapshot_payload: Mapping[str, Any]) -> str:
+    snapshot_digest = sha256_digest(snapshot_payload)
+    return f"snapshot-{snapshot_digest.split(':', 1)[1][:24]}"
 
 
 def build_query_snapshot(request: QueryRequest, policy: PolicySnapshot) -> QuerySnapshot:
@@ -364,37 +870,29 @@ def build_query_snapshot(request: QueryRequest, policy: PolicySnapshot) -> Query
     snapshot_payload = {
         "run_id": request.run_id,
         "scope": request.scope,
+        "search_span": request.search_span,
         "media_fingerprint": request.media_fingerprint,
+        "original_user_query_text": request.original_user_query_text,
         "original_user_query_digest": original_digest,
+        "optional_query_rewrites": request.optional_query_rewrites,
         "rewrite_digests": rewrite_digests,
         "base_index_revision": request.base_index_revision,
         "index_generations": request.index_generations,
-        "policy": policy,
+        "policy_version": policy.policy_version,
+        "retrieval_profile_version": policy.retrieval_profile_version,
+        "adaptive_candidate_policy_id": policy.adaptive_candidate_policy_id,
+        "adaptive_candidate_policy_version": policy.adaptive_candidate_policy_version,
+        "sufficiency_policy_version": policy.sufficiency_policy_version,
+        "main_model_id": policy.main_model_id,
+        "main_model_version": policy.main_model_version,
+        "allowed_tools_digest": policy.allowed_tools_digest,
+        "deadline": policy.deadline,
+        "budget": policy.budget,
         "created_at": request.created_at,
     }
-    snapshot_digest = sha256_digest(snapshot_payload)
     return QuerySnapshot(
-        query_snapshot_id=f"snapshot-{snapshot_digest.split(':', 1)[1][:24]}",
-        run_id=request.run_id,
-        scope=request.scope,
-        media_fingerprint=request.media_fingerprint,
-        original_user_query_text=request.original_user_query_text,
-        original_user_query_digest=original_digest,
-        optional_query_rewrites=request.optional_query_rewrites,
-        rewrite_digests=rewrite_digests,
-        base_index_revision=request.base_index_revision,
-        index_generations=request.index_generations,
-        policy_version=policy.policy_version,
-        retrieval_profile_version=policy.retrieval_profile_version,
-        adaptive_candidate_policy_id=policy.adaptive_candidate_policy_id,
-        adaptive_candidate_policy_version=policy.adaptive_candidate_policy_version,
-        sufficiency_policy_version=policy.sufficiency_policy_version,
-        main_model_id=policy.main_model_id,
-        main_model_version=policy.main_model_version,
-        allowed_tools_digest=policy.allowed_tools_digest,
-        deadline=policy.deadline,
-        budget=policy.budget,
-        created_at=request.created_at,
+        query_snapshot_id=_query_snapshot_id(snapshot_payload),
+        **snapshot_payload,
     )
 
 
@@ -403,8 +901,31 @@ CAUSAL_SCHEMA_DIGEST = sha256_digest(
         "version": CAUSAL_SCHEMA_VERSION,
         "roles": tuple(role.value for role in CausalRole),
         "phases": tuple(phase.value for phase in CausalPhase),
+        "transition_actors": tuple(actor.value for actor in TransitionActor),
         "transitions": tuple(
             sorted((current.value, action, target.value) for (current, action), target in _TRANSITIONS.items())
+        ),
+        "controller_owned_actions": (
+            "sufficiency_decision",
+            "sufficiency_decision_once",
+            "answer_compose",
+        ),
+        "shared_fallback_action": "query_only_fallback",
+        "canonical_tool_aliases": dict(CANONICAL_TOOL_ALIASES),
+        "required_success_fields": {
+            role.value: tuple(sorted(fields))
+            for role, fields in _REQUIRED_SUCCESS_FIELDS.items()
+        },
+        "forbidden_role_fields": {
+            role.value: tuple(sorted(fields))
+            for role, fields in _FORBIDDEN_FIELDS.items()
+        },
+        "action_observation_fields": tuple(ActionObservation.__dataclass_fields__),
+        "event_occurrence_fields": tuple(EventOccurrence.__dataclass_fields__),
+        "answer_envelope_fields": tuple(AnswerEnvelope.__dataclass_fields__),
+        "observation_statuses": tuple(item.value for item in ObservationStatus),
+        "occurrence_verification_statuses": tuple(
+            item.value for item in OccurrenceVerificationStatus
         ),
         "query_snapshot_fields": tuple(QuerySnapshot.__dataclass_fields__),
     }
@@ -412,16 +933,30 @@ CAUSAL_SCHEMA_DIGEST = sha256_digest(
 
 
 __all__ = [
+    "ActionObservation",
+    "ActionPhase",
+    "AnswerEnvelope",
+    "AnswerStatus",
+    "BoundaryPrecision",
+    "CANONICAL_TOOL_ALIASES",
     "CAUSAL_SCHEMA_DIGEST",
     "CAUSAL_SCHEMA_VERSION",
     "CausalPhase",
     "CausalRole",
+    "EventOccurrence",
     "ObservationValidation",
+    "ObservationStatus",
+    "OccurrenceFreshness",
+    "OccurrenceVerificationStatus",
     "PolicySnapshot",
     "QueryRequest",
     "QuerySnapshot",
+    "TransitionActor",
+    "TransitionContext",
     "TransitionDecision",
+    "VisibilityScope",
     "build_query_snapshot",
+    "resolve_canonical_tool_name",
     "validate_phase_transition",
     "validate_tool_observation",
 ]

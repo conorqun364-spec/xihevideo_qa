@@ -144,6 +144,7 @@ class RetrievalSeedSpan:
     metric: str
     similarity_contract_id: str
     index_generation: str
+    base_index_revision: str
     quality_score: float
     coverage_complete: bool
     provenance: tuple[str, ...]
@@ -160,6 +161,7 @@ class RetrievalSeedSpan:
             "metric",
             "similarity_contract_id",
             "index_generation",
+            "base_index_revision",
         ):
             _require_text(name, getattr(self, name))
         if isinstance(self.dimension, bool) or not isinstance(self.dimension, int) or self.dimension <= 0:
@@ -225,26 +227,119 @@ class AdaptiveCandidatePolicy:
             )
 
 
+def _validate_hit_contract(hit: object) -> None:
+    for name in (
+        "candidate_id",
+        "channel",
+        "model_id",
+        "model_version",
+        "normalization",
+        "metric",
+        "similarity_contract_id",
+        "index_generation",
+        "base_index_revision",
+    ):
+        _require_text(name, getattr(hit, name))
+    if not isinstance(getattr(hit, "scope"), ScopeContext) or not isinstance(
+        getattr(hit, "span"), GlobalTimeSpan
+    ):
+        raise ContractError(
+            ErrorCode.CONTRACT_INVALID,
+            "retrieval hits require typed scope and global PTS span",
+        )
+    dimension = getattr(hit, "dimension")
+    if isinstance(dimension, bool) or not isinstance(dimension, int) or dimension <= 0:
+        raise ContractError(
+            ErrorCode.CONTRACT_INVALID,
+            "retrieval hit dimension must be a positive integer",
+        )
+    raw_score = getattr(hit, "raw_score")
+    calibrated_score = getattr(hit, "calibrated_score")
+    rank = getattr(hit, "rank")
+    if not math.isfinite(raw_score):
+        raise ContractError(ErrorCode.CONTRACT_INVALID, "raw_score must be finite")
+    if not math.isfinite(calibrated_score) or not 0.0 <= calibrated_score <= 1.0:
+        raise ContractError(
+            ErrorCode.CONTRACT_INVALID,
+            "calibrated_score must be finite and within [0, 1]",
+        )
+    if isinstance(rank, bool) or not isinstance(rank, int) or rank <= 0:
+        raise ContractError(ErrorCode.CONTRACT_INVALID, "rank must be a positive integer")
+    object.__setattr__(
+        hit,
+        "provenance",
+        _freeze_provenance(getattr(hit, "provenance")),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderRetrievalHit:
+    candidate_id: str
+    scope: ScopeContext
+    span: GlobalTimeSpan
+    channel: str
+    model_id: str
+    model_version: str
+    dimension: int
+    normalization: str
+    metric: str
+    similarity_contract_id: str
+    index_generation: str
+    base_index_revision: str
+    raw_score: float
+    calibrated_score: float
+    rank: int
+    provenance: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        _validate_hit_contract(self)
+
+    def assign_branch(self, branch_id: str) -> "RetrievalHit":
+        _require_text("branch_id", branch_id)
+        return RetrievalHit(
+            candidate_id=self.candidate_id,
+            branch_id=branch_id,
+            scope=self.scope,
+            span=self.span,
+            channel=self.channel,
+            model_id=self.model_id,
+            model_version=self.model_version,
+            dimension=self.dimension,
+            normalization=self.normalization,
+            metric=self.metric,
+            similarity_contract_id=self.similarity_contract_id,
+            index_generation=self.index_generation,
+            base_index_revision=self.base_index_revision,
+            raw_score=self.raw_score,
+            calibrated_score=self.calibrated_score,
+            rank=self.rank,
+            provenance=self.provenance,
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class RetrievalHit:
     candidate_id: str
     branch_id: str
+    scope: ScopeContext
+    span: GlobalTimeSpan
+    channel: str
+    model_id: str
+    model_version: str
+    dimension: int
+    normalization: str
+    metric: str
+    similarity_contract_id: str
+    index_generation: str
+    base_index_revision: str
     raw_score: float
     calibrated_score: float
     rank: int
+    provenance: tuple[str, ...]
 
     def __post_init__(self) -> None:
-        _require_text("candidate_id", self.candidate_id)
         _require_text("branch_id", self.branch_id)
-        if not math.isfinite(self.raw_score):
-            raise ContractError(ErrorCode.CONTRACT_INVALID, "raw_score must be finite")
-        if not math.isfinite(self.calibrated_score) or not 0.0 <= self.calibrated_score <= 1.0:
-            raise ContractError(
-                ErrorCode.CONTRACT_INVALID,
-                "calibrated_score must be finite and within [0, 1]",
-            )
-        if isinstance(self.rank, bool) or not isinstance(self.rank, int) or self.rank <= 0:
-            raise ContractError(ErrorCode.CONTRACT_INVALID, "rank must be a positive integer")
+        _validate_hit_contract(self)
 
 
 @dataclass(frozen=True, slots=True)
@@ -310,6 +405,7 @@ def ensure_retrieval_compatibility(
         "metric",
         "similarity_contract_id",
         "index_generation",
+        "base_index_revision",
     ):
         if getattr(record, field) != getattr(seed, field):
             mismatches.append(field)
@@ -324,6 +420,11 @@ def ensure_retrieval_compatibility(
 @dataclass(frozen=True, slots=True)
 class CandidateSpan:
     candidate_id: str
+    scope: ScopeContext
+    span: GlobalTimeSpan
+    base_index_revision: str
+    index_generations: tuple[str, ...]
+    branch_contract_digests: Mapping[str, str]
     query_raw_scores: Mapping[str, float]
     query_calibrated_scores: Mapping[str, float]
     query_ranks: Mapping[str, int]
@@ -344,6 +445,41 @@ class CandidateSpan:
 
     def __post_init__(self) -> None:
         _require_text("candidate_id", self.candidate_id)
+        _require_text("base_index_revision", self.base_index_revision)
+        if not isinstance(self.scope, ScopeContext) or not isinstance(
+            self.span, GlobalTimeSpan
+        ):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "candidate spans require typed scope and global PTS span",
+            )
+        index_generations = tuple(self.index_generations)
+        if not index_generations or any(
+            not isinstance(item, str) or not item.strip()
+            for item in index_generations
+        ):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "candidate index_generations must contain immutable generations",
+            )
+        branch_contract_digests = dict(self.branch_contract_digests)
+        if not branch_contract_digests or any(
+            not isinstance(branch_id, str)
+            or not branch_id.strip()
+            or not isinstance(digest, str)
+            or not digest.strip()
+            for branch_id, digest in branch_contract_digests.items()
+        ):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "candidate branch contract digests must be non-empty",
+            )
+        object.__setattr__(self, "index_generations", index_generations)
+        object.__setattr__(
+            self,
+            "branch_contract_digests",
+            freeze_value(branch_contract_digests),
+        )
         for field_name in (
             "query_raw_scores",
             "query_calibrated_scores",
@@ -366,8 +502,67 @@ class EmbeddingDecision:
     reason_code: str
     query_snapshot_id: str
     original_query_digest: str
+    scope: ScopeContext
+    span: GlobalTimeSpan
+    base_index_revision: str
+    index_generations: tuple[str, ...]
     retrieval_seed_ids: tuple[str, ...]
     adaptive_candidate_policy_id: str
+    provenance: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        try:
+            object.__setattr__(
+                self,
+                "requested_policy",
+                RequestedEmbeddingPolicy(self.requested_policy),
+            )
+            object.__setattr__(
+                self,
+                "effective_policy",
+                EffectiveEmbeddingPolicy(self.effective_policy),
+            )
+        except ValueError as exc:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "embedding decision contains an unknown policy",
+            ) from exc
+        for name in (
+            "reason_code",
+            "query_snapshot_id",
+            "original_query_digest",
+            "base_index_revision",
+            "adaptive_candidate_policy_id",
+        ):
+            _require_text(name, getattr(self, name))
+        if not isinstance(self.scope, ScopeContext) or not isinstance(
+            self.span, GlobalTimeSpan
+        ):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "embedding decisions require typed scope and global search span",
+            )
+        index_generations = tuple(self.index_generations)
+        if not index_generations or any(
+            not isinstance(item, str) or not item.strip()
+            for item in index_generations
+        ):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "embedding decision index_generations must be non-empty",
+            )
+        retrieval_seed_ids = tuple(self.retrieval_seed_ids)
+        if any(
+            not isinstance(item, str) or not item.strip()
+            for item in retrieval_seed_ids
+        ):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "retrieval_seed_ids must contain only non-empty identifiers",
+            )
+        object.__setattr__(self, "index_generations", index_generations)
+        object.__setattr__(self, "retrieval_seed_ids", retrieval_seed_ids)
+        object.__setattr__(self, "provenance", _freeze_provenance(self.provenance))
 
 
 @dataclass(frozen=True, slots=True)
@@ -384,8 +579,14 @@ RETRIEVAL_SCHEMA_DIGEST = sha256_digest(
         "version": RETRIEVAL_SCHEMA_VERSION,
         "embedding_record_fields": tuple(EmbeddingRecord.__dataclass_fields__),
         "seed_fields": tuple(RetrievalSeedSpan.__dataclass_fields__),
+        "provider_hit_fields": tuple(ProviderRetrievalHit.__dataclass_fields__),
+        "retrieval_hit_fields": tuple(RetrievalHit.__dataclass_fields__),
         "candidate_fields": tuple(CandidateSpan.__dataclass_fields__),
+        "embedding_decision_fields": tuple(EmbeddingDecision.__dataclass_fields__),
         "effective_policies": tuple(item.value for item in EffectiveEmbeddingPolicy),
+        "dynamic_threshold_formula": "max(absolute_score_floor,best_score*relative_score_ratio)",
+        "provider_branch_identity": "assigned_by_embedding_retrieval_service",
+        "query_channel_contract_rule": "one immutable embedding signature per channel",
     }
 )
 
@@ -399,6 +600,7 @@ __all__ = [
     "EmbeddingRecord",
     "EmbeddingRecordStatus",
     "EligibilitySelection",
+    "ProviderRetrievalHit",
     "RETRIEVAL_SCHEMA_DIGEST",
     "RETRIEVAL_SCHEMA_VERSION",
     "RequestedEmbeddingPolicy",

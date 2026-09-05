@@ -3,15 +3,15 @@
   "contracts": {
     "causal": {
       "version": "1.0.0",
-      "digest": "sha256:04a249680b48d1c90537b8f4b3ff6d8ab3913c7390d118e69bc39436e82002a9"
+      "digest": "sha256:f0ab656af3c8b14f68f3cad1f9451f0db1ff76322d8430f4f6328f487e4e6ec0"
     },
     "index": {
       "version": "1.0.0",
-      "digest": "sha256:06c600764f639741b2dbfc03a720e93101110011be6a9aca1d1f303a54d9d15f"
+      "digest": "sha256:7f35f6e040b6bf6980034df66ac7934f3a3a4a498d7c7f218add305c1885d471"
     },
     "retrieval": {
       "version": "1.0.0",
-      "digest": "sha256:6ffeab1e7f60af6a027147008b777a5e38bce9148ef139665125d096f8870788"
+      "digest": "sha256:e96155044d36776fbd001be004f1ee1cc81f2654fbcd08dd78cc10695103c6cc"
     },
     "revision": {
       "version": "1.0.0",
@@ -19,8 +19,15 @@
     },
     "trace": {
       "version": "1.0.0",
-      "digest": "sha256:8805cb0ded83ebf07ee71e6889051319c4f9232fa42de071a565b3e4e98027b5"
+      "digest": "sha256:e1dd249cb12cc359f76d4e1f626092cd017161c8fc525a1fdec4efdc7dfba819"
     }
+  },
+  "fixture_digests": {
+    "causal_missing_role": "sha256:ecf00bafe41ee10ec5659c0f0f777083161e52e197254ef23b844b272f7465d4",
+    "embedding_before_localization": "sha256:29ebfeb80a3d51ab7654f1ead2caf1d54578538abd02cca1ff4f68470dc1e4ae",
+    "happy_path": "sha256:377447bfc7f8949818bccebcfc778ac86c031f32005dbad8dbfaf576d34c2112",
+    "milvus_projection_pending": "sha256:904cbf59703261d876f3330fac46ed9faba32f1b5b5fef9eee5b2fe0bd0828f0",
+    "stale_revision": "sha256:6e8a1eb9dec4a5023410b75c6536cc1dac0658c1b880678e70b08f835864c7cd"
   },
   "readable_versions": ["1.0.0"],
   "writable_version": "1.0.0"

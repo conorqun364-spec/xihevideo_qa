@@ -6,8 +6,11 @@ import pytest
 
 from xihevideo_causal_qa.retrieval.contracts import (
     AdaptiveCandidatePolicy,
+    CandidateSpan,
+    EmbeddingDecision,
     EmbeddingRecord,
     EmbeddingRecordStatus,
+    ProviderRetrievalHit,
     RetrievalContractMismatch,
     RetrievalHit,
     RetrievalSeedSpan,
@@ -61,12 +64,37 @@ def make_seed(**overrides: object) -> RetrievalSeedSpan:
         "metric": "cosine",
         "similarity_contract_id": "clip-v1",
         "index_generation": "generation-1",
+        "base_index_revision": "base-1",
         "quality_score": 0.9,
         "coverage_complete": True,
         "provenance": ("locator:action",),
     }
     values.update(overrides)
     return RetrievalSeedSpan(**values)
+
+
+def make_hit(**overrides: object) -> RetrievalHit:
+    values: dict[str, object] = {
+        "candidate_id": "candidate-a",
+        "branch_id": "query:original:frame_visual",
+        "scope": make_scope(),
+        "span": GlobalTimeSpan(1_000, 2_000),
+        "channel": "frame_visual",
+        "model_id": "clip",
+        "model_version": "1",
+        "dimension": 768,
+        "normalization": "l2",
+        "metric": "cosine",
+        "similarity_contract_id": "clip-v1",
+        "index_generation": "generation-1",
+        "base_index_revision": "base-1",
+        "raw_score": 0.8,
+        "calibrated_score": 0.9,
+        "rank": 1,
+        "provenance": ("milvus-query:1",),
+    }
+    values.update(overrides)
+    return RetrievalHit(**values)
 
 
 def test_embedding_record_has_no_float_vector_payload_field() -> None:
@@ -85,6 +113,7 @@ def test_embedding_record_has_no_float_vector_payload_field() -> None:
         ({"dimension": 512}, {}),
         ({"metric": "inner_product"}, {}),
         ({"index_generation": "generation-2"}, {}),
+        ({"base_index_revision": "base-2"}, {}),
         ({}, {"scope": make_scope(revision_id="revision-2")}),
     ],
 )
@@ -111,9 +140,9 @@ def test_dynamic_threshold_uses_absolute_floor_and_relative_best_score() -> None
         seed_total_weight_cap=0.25,
     )
     hits = (
-        RetrievalHit("candidate-a", "query:frame_visual", 0.8, 0.90, 1),
-        RetrievalHit("candidate-b", "query:frame_visual", 0.7, 0.81, 2),
-        RetrievalHit("candidate-c", "query:frame_visual", 0.6, 0.79, 3),
+        make_hit(candidate_id="candidate-a", raw_score=0.8, calibrated_score=0.90, rank=1),
+        make_hit(candidate_id="candidate-b", raw_score=0.7, calibrated_score=0.81, rank=2),
+        make_hit(candidate_id="candidate-c", raw_score=0.6, calibrated_score=0.79, rank=3),
     )
 
     selection = select_eligible_hits(hits, policy)
@@ -138,9 +167,49 @@ def test_best_score_below_absolute_floor_returns_no_qualified_hits() -> None:
     )
 
     selection = select_eligible_hits(
-        (RetrievalHit("candidate-a", "query:text", 0.2, 0.69, 1),),
+        (
+            make_hit(
+                branch_id="query:original:text",
+                channel="text",
+                raw_score=0.2,
+                calibrated_score=0.69,
+            ),
+        ),
         policy,
     )
 
     assert selection.eligible == ()
     assert selection.dynamic_threshold is None
+
+
+def test_provider_hits_have_trusted_metadata_but_no_provider_branch_identity() -> None:
+    names = {field.name for field in fields(ProviderRetrievalHit)}
+
+    assert "branch_id" not in names
+    assert {
+        "scope",
+        "span",
+        "channel",
+        "model_id",
+        "model_version",
+        "dimension",
+        "normalization",
+        "metric",
+        "similarity_contract_id",
+        "index_generation",
+        "base_index_revision",
+        "provenance",
+    }.issubset(names)
+
+
+def test_candidate_and_embedding_decision_freeze_scope_and_index_bindings() -> None:
+    required = {
+        "scope",
+        "span",
+        "base_index_revision",
+        "index_generations",
+        "provenance",
+    }
+
+    assert required.issubset({field.name for field in fields(CandidateSpan)})
+    assert required.issubset({field.name for field in fields(EmbeddingDecision)})

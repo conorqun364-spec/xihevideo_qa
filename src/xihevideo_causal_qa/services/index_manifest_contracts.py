@@ -8,6 +8,11 @@ from typing import Any, Mapping, Sequence
 from xihevideo_causal_qa.contracts import freeze_value, sha256_digest
 from xihevideo_causal_qa.retrieval.contracts import EmbeddingRecord, EmbeddingRecordStatus
 from xihevideo_causal_qa.runtime.errors import ContractError, ErrorCode
+from xihevideo_causal_qa.services.revision_contracts import (
+    RevisionMismatchError,
+    ScopeContext,
+    validate_revision_scope,
+)
 
 
 INDEX_SCHEMA_VERSION = "1.0.0"
@@ -20,6 +25,19 @@ def _require_text(name: str, value: str) -> None:
             f"{name} must be a non-empty string",
             details={"field": name},
         )
+
+
+def _freeze_provenance(provenance: tuple[str, ...]) -> tuple[str, ...]:
+    frozen = tuple(provenance)
+    if not frozen or any(
+        not isinstance(item, str) or not item.strip()
+        for item in frozen
+    ):
+        raise ContractError(
+            ErrorCode.CONTRACT_INVALID,
+            "provenance must contain at least one non-empty reference",
+        )
+    return frozen
 
 
 class IndexManifestStatus(str, Enum):
@@ -46,6 +64,8 @@ class BaseIndexStatus(str, Enum):
 class VectorIndexEntry:
     vector_index_entry_id: str
     embedding_record_id: str
+    scope: ScopeContext
+    base_index_revision: str
     milvus_database: str
     collection_name: str
     partition_name: str
@@ -56,12 +76,14 @@ class VectorIndexEntry:
     filter_scope_digest: str
     vector_checksum: str
     write_status: str
+    provenance: tuple[str, ...]
     written_at: datetime
 
     def __post_init__(self) -> None:
         for name in (
             "vector_index_entry_id",
             "embedding_record_id",
+            "base_index_revision",
             "milvus_database",
             "collection_name",
             "partition_name",
@@ -74,6 +96,12 @@ class VectorIndexEntry:
             "write_status",
         ):
             _require_text(name, getattr(self, name))
+        if not isinstance(self.scope, ScopeContext):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "vector index entries require a typed revision scope",
+            )
+        object.__setattr__(self, "provenance", _freeze_provenance(self.provenance))
         if self.written_at.tzinfo is None:
             raise ContractError(
                 ErrorCode.CONTRACT_INVALID,
@@ -84,6 +112,8 @@ class VectorIndexEntry:
 @dataclass(frozen=True, slots=True)
 class IndexManifest:
     manifest_id: str
+    scope: ScopeContext
+    base_index_revision: str
     channel: str
     index_generation: str
     milvus_database: str
@@ -106,6 +136,7 @@ class IndexManifest:
     status: IndexManifestStatus
     load_status: str
     publish_status: IndexPublishStatus
+    provenance: tuple[str, ...]
     created_at: datetime
     validated_at: datetime | None = None
     published_at: datetime | None = None
@@ -113,6 +144,7 @@ class IndexManifest:
     def __post_init__(self) -> None:
         for name in (
             "manifest_id",
+            "base_index_revision",
             "channel",
             "index_generation",
             "milvus_database",
@@ -130,6 +162,11 @@ class IndexManifest:
             "load_status",
         ):
             _require_text(name, getattr(self, name))
+        if not isinstance(self.scope, ScopeContext):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "index manifests require a typed revision scope",
+            )
         partitions = tuple(self.partition_names)
         if not partitions or any(not item for item in partitions):
             raise ContractError(
@@ -140,6 +177,7 @@ class IndexManifest:
         object.__setattr__(self, "ann_params", freeze_value(dict(self.ann_params)))
         object.__setattr__(self, "status", IndexManifestStatus(self.status))
         object.__setattr__(self, "publish_status", IndexPublishStatus(self.publish_status))
+        object.__setattr__(self, "provenance", _freeze_provenance(self.provenance))
         if isinstance(self.dimension, bool) or not isinstance(self.dimension, int) or self.dimension <= 0:
             raise ContractError(ErrorCode.CONTRACT_INVALID, "dimension must be positive")
         if self.expected_row_count < 0 or self.actual_row_count < 0:
@@ -174,9 +212,14 @@ class IndexManifest:
             )
         return replace(self, status=target_status)
 
+    def digest(self) -> str:
+        return sha256_digest(self)
+
 
 @dataclass(frozen=True, slots=True)
 class MilvusGenerationSnapshot:
+    scope: ScopeContext
+    base_index_revision: str
     milvus_database: str
     collection_name: str
     partition_names: tuple[str, ...]
@@ -195,10 +238,21 @@ class MilvusGenerationSnapshot:
     row_count: int
     content_digest: str
     queryable: bool
+    provenance: tuple[str, ...]
 
     def __post_init__(self) -> None:
+        _require_text("base_index_revision", self.base_index_revision)
+        if not isinstance(self.scope, ScopeContext):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "Milvus generation snapshots require a typed revision scope",
+            )
         object.__setattr__(self, "partition_names", tuple(self.partition_names))
         object.__setattr__(self, "ann_params", freeze_value(dict(self.ann_params)))
+        object.__setattr__(self, "provenance", _freeze_provenance(self.provenance))
+
+    def digest(self) -> str:
+        return sha256_digest(self)
 
 
 class IndexVisibilityError(ContractError):
@@ -213,6 +267,10 @@ def validate_index_visibility(record: EmbeddingRecord, manifest: IndexManifest) 
         mismatches.append("manifest_not_ready")
     if manifest.load_status != "loaded":
         mismatches.append("manifest_not_loaded")
+    if manifest.publish_status is not IndexPublishStatus.ACTIVE:
+        mismatches.append("manifest_not_active")
+    if manifest.published_at is None:
+        mismatches.append("manifest_missing_published_at")
     if manifest.expected_row_count != manifest.actual_row_count:
         mismatches.append("manifest_row_count_mismatch")
     for record_field, manifest_field in (
@@ -224,9 +282,17 @@ def validate_index_visibility(record: EmbeddingRecord, manifest: IndexManifest) 
         ("normalization", "normalization"),
         ("similarity_contract_id", "similarity_contract_id"),
         ("metric", "metric"),
+        ("base_index_revision", "base_index_revision"),
     ):
         if getattr(record, record_field) != getattr(manifest, manifest_field):
             mismatches.append(f"{record_field}_mismatch")
+    try:
+        validate_revision_scope(manifest.scope, record.scope)
+    except RevisionMismatchError as exc:
+        mismatches.extend(
+            f"scope_{field}_mismatch"
+            for field in exc.details.get("mismatched_fields", ("scope",))
+        )
     if mismatches:
         raise IndexVisibilityError(
             ErrorCode.INDEX_NOT_READY,
@@ -236,9 +302,111 @@ def validate_index_visibility(record: EmbeddingRecord, manifest: IndexManifest) 
 
 
 @dataclass(frozen=True, slots=True)
-class ManifestValidation:
+class ManifestValidationReceipt:
+    receipt_id: str
+    manifest_id: str
+    scope: ScopeContext
+    base_index_revision: str
+    index_generation: str
+    manifest_digest: str
+    snapshot_digest: str
     ready: bool
     issues: tuple[str, ...]
+    validated_at: datetime
+    provenance: tuple[str, ...]
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        manifest_id: str,
+        scope: ScopeContext,
+        base_index_revision: str,
+        index_generation: str,
+        manifest_digest: str,
+        snapshot_digest: str,
+        ready: bool,
+        issues: tuple[str, ...],
+        validated_at: datetime,
+        provenance: tuple[str, ...],
+    ) -> "ManifestValidationReceipt":
+        identity_payload = {
+            "manifest_id": manifest_id,
+            "scope": scope,
+            "base_index_revision": base_index_revision,
+            "index_generation": index_generation,
+            "manifest_digest": manifest_digest,
+            "snapshot_digest": snapshot_digest,
+            "ready": ready,
+            "issues": tuple(issues),
+            "validated_at": validated_at,
+        }
+        receipt_digest = sha256_digest(identity_payload)
+        return cls(
+            receipt_id=f"manifest-validation-{receipt_digest.split(':', 1)[1][:24]}",
+            provenance=provenance,
+            **identity_payload,
+        )
+
+    def __post_init__(self) -> None:
+        for name in (
+            "receipt_id",
+            "manifest_id",
+            "base_index_revision",
+            "index_generation",
+            "manifest_digest",
+            "snapshot_digest",
+        ):
+            _require_text(name, getattr(self, name))
+        if not isinstance(self.scope, ScopeContext):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "manifest receipts require a typed revision scope",
+            )
+        if not isinstance(self.ready, bool):
+            raise ContractError(ErrorCode.CONTRACT_INVALID, "ready must be a boolean")
+        issues = tuple(self.issues)
+        if any(not isinstance(issue, str) or not issue.strip() for issue in issues):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "manifest receipt issues must be non-empty strings",
+            )
+        if self.ready == bool(issues):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "ready receipts cannot contain issues and failed receipts require issues",
+            )
+        if self.validated_at.tzinfo is None:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "validated_at must be timezone-aware",
+            )
+        object.__setattr__(self, "issues", issues)
+        object.__setattr__(self, "provenance", _freeze_provenance(self.provenance))
+        identity_payload = {
+            "manifest_id": self.manifest_id,
+            "scope": self.scope,
+            "base_index_revision": self.base_index_revision,
+            "index_generation": self.index_generation,
+            "manifest_digest": self.manifest_digest,
+            "snapshot_digest": self.snapshot_digest,
+            "ready": self.ready,
+            "issues": issues,
+            "validated_at": self.validated_at,
+        }
+        receipt_digest = sha256_digest(identity_payload)
+        expected_receipt_id = (
+            f"manifest-validation-{receipt_digest.split(':', 1)[1][:24]}"
+        )
+        if self.receipt_id != expected_receipt_id:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "manifest validation receipt identity does not match its contents",
+                details={
+                    "expected_receipt_id": expected_receipt_id,
+                    "actual_receipt_id": self.receipt_id,
+                },
+            )
 
 
 def validate_manifest_integrity(
@@ -246,8 +414,16 @@ def validate_manifest_integrity(
     records: Sequence[EmbeddingRecord],
     entries: Sequence[VectorIndexEntry],
     snapshot: MilvusGenerationSnapshot,
-) -> ManifestValidation:
+) -> ManifestValidationReceipt:
     issues: list[str] = []
+    if manifest.status is not IndexManifestStatus.VALIDATING:
+        issues.append("manifest_not_validating")
+    if manifest.publish_status is not IndexPublishStatus.STAGED:
+        issues.append("manifest_already_published")
+    if manifest.load_status != "loaded":
+        issues.append("manifest_not_loaded")
+    if manifest.validated_at is None:
+        issues.append("manifest_missing_validated_at")
     records_by_id = {record.embedding_record_id: record for record in records}
     entries_by_record: dict[str, list[VectorIndexEntry]] = {}
     primary_keys: dict[str, list[VectorIndexEntry]] = {}
@@ -256,6 +432,28 @@ def validate_manifest_integrity(
         primary_keys.setdefault(entry.primary_key, []).append(entry)
         if entry.embedding_record_id not in records_by_id:
             issues.append(f"orphan_entry:{entry.vector_index_entry_id}")
+        try:
+            validate_revision_scope(manifest.scope, entry.scope)
+        except RevisionMismatchError:
+            issues.append(f"entry_scope_mismatch:{entry.vector_index_entry_id}")
+        for entry_field, manifest_field in (
+            ("base_index_revision", "base_index_revision"),
+            ("milvus_database", "milvus_database"),
+            ("collection_name", "collection_name"),
+            ("index_generation", "index_generation"),
+            ("schema_version", "schema_version"),
+            ("vector_field_name", "vector_field_name"),
+        ):
+            if getattr(entry, entry_field) != getattr(manifest, manifest_field):
+                issues.append(
+                    f"entry_{entry_field}_mismatch:{entry.vector_index_entry_id}"
+                )
+        if entry.partition_name not in manifest.partition_names:
+            issues.append(f"entry_partition_mismatch:{entry.vector_index_entry_id}")
+        if entry.filter_scope_digest != manifest.scope.digest():
+            issues.append(f"entry_filter_scope_mismatch:{entry.vector_index_entry_id}")
+        if entry.write_status != "ready":
+            issues.append(f"entry_not_ready:{entry.vector_index_entry_id}")
     for primary_key, mapped_entries in primary_keys.items():
         if len(mapped_entries) > 1:
             issues.append(f"duplicate_primary_key:{primary_key}")
@@ -267,10 +465,27 @@ def validate_manifest_integrity(
             issues.append(f"duplicate_mapping:{record.embedding_record_id}")
         elif mapped[0].primary_key != record.vector_primary_key:
             issues.append(f"primary_key_mismatch:{record.embedding_record_id}")
+        if record.status is not EmbeddingRecordStatus.READY:
+            issues.append(f"record_not_ready:{record.embedding_record_id}")
         try:
-            validate_index_visibility(record, manifest)
-        except IndexVisibilityError as exc:
-            issues.extend(exc.details.get("issues", ("record_not_visible",)))
+            validate_revision_scope(manifest.scope, record.scope)
+        except RevisionMismatchError:
+            issues.append(f"record_scope_mismatch:{record.embedding_record_id}")
+        for record_field, manifest_field in (
+            ("channel", "channel"),
+            ("index_generation", "index_generation"),
+            ("base_index_revision", "base_index_revision"),
+            ("model_id", "model_id"),
+            ("model_version", "model_version"),
+            ("dimension", "dimension"),
+            ("normalization", "normalization"),
+            ("similarity_contract_id", "similarity_contract_id"),
+            ("metric", "metric"),
+        ):
+            if getattr(record, record_field) != getattr(manifest, manifest_field):
+                issues.append(
+                    f"record_{record_field}_mismatch:{record.embedding_record_id}"
+                )
 
     if manifest.expected_row_count != len(records):
         issues.append("expected_record_count_mismatch")
@@ -280,6 +495,12 @@ def validate_manifest_integrity(
         issues.append("milvus_row_count_mismatch")
     if not snapshot.queryable:
         issues.append("milvus_not_queryable")
+    try:
+        validate_revision_scope(manifest.scope, snapshot.scope)
+    except RevisionMismatchError:
+        issues.append("milvus_scope_mismatch")
+    if snapshot.base_index_revision != manifest.base_index_revision:
+        issues.append("base_index_revision_mismatch")
     comparable_fields = (
         "milvus_database",
         "collection_name",
@@ -302,17 +523,39 @@ def validate_manifest_integrity(
         if getattr(manifest, field) != getattr(snapshot, field):
             issues.append(f"{field}_mismatch")
     deduplicated = tuple(dict.fromkeys(issues))
-    return ManifestValidation(ready=not deduplicated, issues=deduplicated)
+    validated_at = manifest.validated_at or manifest.created_at
+    receipt_payload = {
+        "manifest_id": manifest.manifest_id,
+        "scope": manifest.scope,
+        "base_index_revision": manifest.base_index_revision,
+        "index_generation": manifest.index_generation,
+        "manifest_digest": manifest.digest(),
+        "snapshot_digest": snapshot.digest(),
+        "ready": not deduplicated,
+        "issues": deduplicated,
+        "validated_at": validated_at,
+    }
+    return ManifestValidationReceipt.create(
+        provenance=tuple(
+            dict.fromkeys(
+                (*manifest.provenance, *snapshot.provenance, "manifest_validator:v1")
+            )
+        ),
+        **receipt_payload,
+    )
 
 
 @dataclass(frozen=True, slots=True)
 class BaseIndexRevision:
     base_index_revision: str
+    scope: ScopeContext
     required_manifest_ids: tuple[str, ...]
+    index_generations: tuple[str, ...]
     canonical_evidence_revision: str
     coverage_digest: str
     status: BaseIndexStatus
     predecessor: str | None
+    provenance: tuple[str, ...]
 
     def __post_init__(self) -> None:
         for name in (
@@ -321,6 +564,11 @@ class BaseIndexRevision:
             "coverage_digest",
         ):
             _require_text(name, getattr(self, name))
+        if not isinstance(self.scope, ScopeContext):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "base index revisions require a typed revision scope",
+            )
         manifests = tuple(self.required_manifest_ids)
         if not manifests or any(not item for item in manifests):
             raise ContractError(
@@ -328,7 +576,15 @@ class BaseIndexRevision:
                 "required_manifest_ids cannot be empty",
             )
         object.__setattr__(self, "required_manifest_ids", manifests)
+        generations = tuple(self.index_generations)
+        if not generations or any(not item for item in generations):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "index_generations cannot be empty",
+            )
+        object.__setattr__(self, "index_generations", generations)
         object.__setattr__(self, "status", BaseIndexStatus(self.status))
+        object.__setattr__(self, "provenance", _freeze_provenance(self.provenance))
 
 
 @dataclass(frozen=True, slots=True)
@@ -343,6 +599,7 @@ def compare_and_swap_active_index(
     current: BaseIndexRevision | None,
     expected_active_revision: str | None,
     candidate: BaseIndexRevision,
+    validation_receipts: Sequence[ManifestValidationReceipt],
 ) -> IndexPublishResult:
     current_id = current.base_index_revision if current is not None else None
     if current_id != expected_active_revision or candidate.predecessor != expected_active_revision:
@@ -359,6 +616,40 @@ def compare_and_swap_active_index(
             previous_revision=current,
             error_code=ErrorCode.INDEX_NOT_READY,
         )
+    receipts = tuple(validation_receipts)
+    receipt_ids = tuple(receipt.manifest_id for receipt in receipts)
+    if (
+        len(receipt_ids) != len(set(receipt_ids))
+        or set(receipt_ids) != set(candidate.required_manifest_ids)
+    ):
+        return IndexPublishResult(
+            published=False,
+            active_revision=current,
+            previous_revision=current,
+            error_code=ErrorCode.INDEX_NOT_READY,
+        )
+    for receipt in receipts:
+        try:
+            validate_revision_scope(candidate.scope, receipt.scope)
+        except RevisionMismatchError:
+            return IndexPublishResult(
+                published=False,
+                active_revision=current,
+                previous_revision=current,
+                error_code=ErrorCode.INDEX_NOT_READY,
+            )
+        if (
+            not receipt.ready
+            or receipt.issues
+            or receipt.base_index_revision != candidate.base_index_revision
+            or receipt.index_generation not in candidate.index_generations
+        ):
+            return IndexPublishResult(
+                published=False,
+                active_revision=current,
+                previous_revision=current,
+                error_code=ErrorCode.INDEX_NOT_READY,
+            )
     active = replace(candidate, status=BaseIndexStatus.ACTIVE)
     return IndexPublishResult(
         published=True,
@@ -373,8 +664,14 @@ INDEX_SCHEMA_DIGEST = sha256_digest(
         "version": INDEX_SCHEMA_VERSION,
         "vector_entry_fields": tuple(VectorIndexEntry.__dataclass_fields__),
         "manifest_fields": tuple(IndexManifest.__dataclass_fields__),
+        "snapshot_fields": tuple(MilvusGenerationSnapshot.__dataclass_fields__),
+        "validation_receipt_fields": tuple(ManifestValidationReceipt.__dataclass_fields__),
         "base_index_fields": tuple(BaseIndexRevision.__dataclass_fields__),
         "manifest_states": tuple(item.value for item in IndexManifestStatus),
+        "publish_states": tuple(item.value for item in IndexPublishStatus),
+        "validation_source_state": IndexManifestStatus.VALIDATING.value,
+        "online_visibility": ("ready", "loaded", "active"),
+        "cas_requires_all_validation_receipts": True,
     }
 )
 
@@ -389,7 +686,7 @@ __all__ = [
     "IndexPublishResult",
     "IndexPublishStatus",
     "IndexVisibilityError",
-    "ManifestValidation",
+    "ManifestValidationReceipt",
     "MilvusGenerationSnapshot",
     "VectorIndexEntry",
     "compare_and_swap_active_index",

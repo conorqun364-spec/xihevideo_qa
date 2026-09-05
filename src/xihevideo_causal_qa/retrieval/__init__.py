@@ -7,6 +7,7 @@ from xihevideo_causal_qa.retrieval.contracts import (
     EmbeddingDecision,
     EmbeddingRecord,
     EmbeddingRecordStatus,
+    ProviderRetrievalHit,
     RetrievalHit,
     RetrievalSeedSpan,
 )
@@ -19,6 +20,7 @@ __all__ = [
     "EmbeddingDecision",
     "EmbeddingRecord",
     "EmbeddingRecordStatus",
+    "ProviderRetrievalHit",
     "RetrievalHit",
     "RetrievalSeedSpan",
 ]

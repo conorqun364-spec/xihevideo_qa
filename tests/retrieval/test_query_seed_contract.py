@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timezone
 
 from xihevideo_causal_qa.query.causal.contracts import (
@@ -10,29 +11,101 @@ from xihevideo_causal_qa.query.causal.contracts import (
 from xihevideo_causal_qa.retrieval.contracts import (
     AdaptiveCandidatePolicy,
     EffectiveEmbeddingPolicy,
-    RetrievalHit,
+    ProviderRetrievalHit,
 )
 from xihevideo_causal_qa.services.embedding_retrieval_service import EmbeddingRetrievalService
+from xihevideo_causal_qa.services.revision_contracts import GlobalTimeSpan
 
 from tests.media.test_revision_scope_contract import make_scope
 from tests.retrieval.test_retrieval_contracts import make_seed
 
 
 class RecordingPort:
-    def __init__(self, *, fail_seed: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        fail_seed: bool = False,
+        seed_generation: str = "generation-1",
+    ) -> None:
         self.query_calls = 0
         self.seed_calls = 0
         self.fail_seed = fail_seed
+        self.seed_generation = seed_generation
 
-    def search_query(self, snapshot: object, policy: object) -> tuple[RetrievalHit, ...]:
+    def search_query(
+        self,
+        snapshot: object,
+        policy: object,
+    ) -> tuple[ProviderRetrievalHit, ...]:
         self.query_calls += 1
-        return (RetrievalHit("candidate-query", "query:frame_visual", 0.8, 0.9, 1),)
+        return (
+            ProviderRetrievalHit(
+                candidate_id="candidate-query",
+                scope=snapshot.scope,
+                span=GlobalTimeSpan(1_000, 2_000),
+                channel="frame_visual",
+                model_id="clip",
+                model_version="1",
+                dimension=768,
+                normalization="l2",
+                metric="cosine",
+                similarity_contract_id="clip-v1",
+                index_generation=snapshot.index_generations[0],
+                base_index_revision=snapshot.base_index_revision,
+                raw_score=0.8,
+                calibrated_score=0.9,
+                rank=1,
+                provenance=("provider:query",),
+            ),
+        )
 
-    def search_seed(self, snapshot: object, seed: object, policy: object) -> tuple[RetrievalHit, ...]:
+    def search_seed(
+        self,
+        snapshot: object,
+        seed: object,
+        policy: object,
+    ) -> tuple[ProviderRetrievalHit, ...]:
         self.seed_calls += 1
         if self.fail_seed:
             raise TimeoutError("seed provider timed out")
-        return (RetrievalHit("candidate-seed", "seed-1:frame_visual", 0.7, 0.85, 1),)
+        return (
+            ProviderRetrievalHit(
+                candidate_id="candidate-seed",
+                scope=seed.scope,
+                span=GlobalTimeSpan(3_000, 4_000),
+                channel=seed.channel,
+                model_id=seed.model_id,
+                model_version=seed.model_version,
+                dimension=seed.dimension,
+                normalization=seed.normalization,
+                metric=seed.metric,
+                similarity_contract_id=seed.similarity_contract_id,
+                index_generation=self.seed_generation,
+                base_index_revision=seed.base_index_revision,
+                raw_score=0.7,
+                calibrated_score=0.85,
+                rank=1,
+                provenance=("provider:seed",),
+            ),
+        )
+
+
+class MixedQueryContractPort(RecordingPort):
+    def search_query(
+        self,
+        snapshot: object,
+        policy: object,
+    ) -> tuple[ProviderRetrievalHit, ...]:
+        first = super().search_query(snapshot, policy)[0]
+        return (
+            first,
+            replace(
+                first,
+                candidate_id="candidate-query-incompatible",
+                model_version="2",
+                rank=2,
+            ),
+        )
 
 
 def make_snapshot() -> object:
@@ -42,6 +115,7 @@ def make_snapshot() -> object:
             original_user_query_text="Why did the vehicle stop?",
             optional_query_rewrites=("rewritten query",),
             scope=make_scope(),
+            search_span=GlobalTimeSpan(0, 60_000),
             media_fingerprint="sha256:media-a",
             base_index_revision="base-1",
             index_generations=("generation-1",),
@@ -122,3 +196,53 @@ def test_seed_branch_failure_preserves_original_query_branch_candidates() -> Non
     assert result.seed_branch_status == "partial"
     assert port.query_calls == 1
     assert port.seed_calls == 1
+
+
+def test_service_assigns_query_and_seed_branch_identity() -> None:
+    port = RecordingPort()
+    service = EmbeddingRetrievalService(port)
+    snapshot = make_snapshot()
+    seed = make_seed(query_snapshot_id=snapshot.query_snapshot_id)
+
+    result = service.expand_similar_occurrences(snapshot, (seed,), make_policy())
+    query_candidate, seed_candidate = result.candidates
+
+    assert tuple(query_candidate.query_ranks) == ("query:original:frame_visual",)
+    assert tuple(seed_candidate.seed_ranks) == ("seed:seed-1:frame_visual",)
+    assert query_candidate.scope == snapshot.scope
+    assert query_candidate.base_index_revision == snapshot.base_index_revision
+    assert query_candidate.index_generations == snapshot.index_generations
+    assert result.decision.scope == snapshot.scope
+    assert result.decision.span == snapshot.search_span
+
+
+def test_wrong_generation_provider_hit_fails_only_that_branch_closed() -> None:
+    port = RecordingPort(seed_generation="generation-2")
+    service = EmbeddingRetrievalService(port)
+    snapshot = make_snapshot()
+    seed = make_seed(query_snapshot_id=snapshot.query_snapshot_id)
+
+    result = service.expand_similar_occurrences(snapshot, (seed,), make_policy())
+
+    assert [candidate.candidate_id for candidate in result.candidates] == [
+        "candidate-query"
+    ]
+    assert result.query_branch_status == "succeeded"
+    assert result.seed_branch_status == "partial"
+    assert any("retrieval_contract_mismatch" in reason for reason in result.gap_reasons)
+
+
+def test_query_channel_with_mixed_embedding_contracts_fails_closed() -> None:
+    port = MixedQueryContractPort()
+    service = EmbeddingRetrievalService(port)
+    snapshot = make_snapshot()
+    seed = make_seed(query_snapshot_id=snapshot.query_snapshot_id)
+
+    result = service.expand_similar_occurrences(snapshot, (seed,), make_policy())
+
+    assert [candidate.candidate_id for candidate in result.candidates] == [
+        "candidate-seed"
+    ]
+    assert result.query_branch_status == "failed"
+    assert result.seed_branch_status == "succeeded"
+    assert any("retrieval_contract_mismatch" in reason for reason in result.gap_reasons)

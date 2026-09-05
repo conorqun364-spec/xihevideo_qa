@@ -5,6 +5,8 @@ import pytest
 from xihevideo_causal_qa.query.causal.contracts import (
     CausalPhase,
     CausalRole,
+    TransitionActor,
+    TransitionContext,
     validate_phase_transition,
 )
 from xihevideo_causal_qa.runtime.errors import ErrorCode
@@ -35,7 +37,6 @@ from xihevideo_causal_qa.runtime.errors import ErrorCode
             "sufficiency_decision",
             CausalPhase.SUFFICIENCY_DECISION,
         ),
-        (CausalPhase.SUFFICIENCY_DECISION, "answer_compose", CausalPhase.ANSWER_COMPOSE),
     ],
 )
 def test_main_phase_transition_path_is_explicit(
@@ -43,7 +44,12 @@ def test_main_phase_transition_path_is_explicit(
     action: str,
     expected: CausalPhase,
 ) -> None:
-    decision = validate_phase_transition(current, action)
+    context = (
+        TransitionContext(actor=TransitionActor.CONTROLLER)
+        if action == "sufficiency_decision"
+        else None
+    )
+    decision = validate_phase_transition(current, action, context=context)
 
     assert decision.allowed
     assert decision.next_phase is expected
@@ -60,6 +66,59 @@ def test_skip_embedding_and_single_query_fallback_have_explicit_edges() -> None:
     assert no_candidates.allowed
     assert unconfirmed.allowed
     assert fallback.allowed
+
+
+def test_query_only_fallback_is_rejected_after_shared_budget_is_used() -> None:
+    context = TransitionContext(query_only_fallback_used=True)
+
+    no_candidates = validate_phase_transition(
+        CausalPhase.ANCHOR_RANK,
+        "query_only_fallback",
+        context=context,
+    )
+    unconfirmed = validate_phase_transition(
+        CausalPhase.ANCHOR_CONFIRM,
+        "query_only_fallback",
+        context=context,
+    )
+
+    assert not no_candidates.allowed
+    assert not unconfirmed.allowed
+    assert no_candidates.error_code is ErrorCode.INVALID_PHASE_TRANSITION
+    assert "already used" in no_candidates.reason
+
+
+def test_controller_owns_sufficiency_and_final_answer_transitions() -> None:
+    model_context = TransitionContext(actor=TransitionActor.MODEL)
+    controller_without_gate = TransitionContext(actor=TransitionActor.CONTROLLER)
+    controller_with_gate = TransitionContext(
+        actor=TransitionActor.CONTROLLER,
+        sufficiency_checked=True,
+        sufficiency_passed=True,
+    )
+
+    model_sufficiency = validate_phase_transition(
+        CausalPhase.EVIDENCE_ASSEMBLE,
+        "sufficiency_decision",
+        context=model_context,
+    )
+    missing_gate = validate_phase_transition(
+        CausalPhase.SUFFICIENCY_DECISION,
+        "answer_compose",
+        context=controller_without_gate,
+    )
+    allowed = validate_phase_transition(
+        CausalPhase.SUFFICIENCY_DECISION,
+        "answer_compose",
+        context=controller_with_gate,
+    )
+
+    assert not model_sufficiency.allowed
+    assert model_sufficiency.error_code is ErrorCode.INVALID_PHASE_TRANSITION
+    assert not missing_gate.allowed
+    assert missing_gate.error_code is ErrorCode.SUFFICIENCY_FAILED
+    assert allowed.allowed
+    assert allowed.next_phase is CausalPhase.ANSWER_COMPOSE
 
 
 @pytest.mark.parametrize(
