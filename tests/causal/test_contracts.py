@@ -29,6 +29,34 @@ from xihevideo_causal_qa.services.revision_contracts import GlobalTimeSpan
 from tests.media.test_revision_scope_contract import make_scope
 
 
+def make_occurrence(**overrides: object) -> EventOccurrence:
+    values: dict[str, object] = {
+        "occurrence_id": "occurrence-1",
+        "occurrence_revision_id": "occurrence-revision-1",
+        "occurrence_revision": 1,
+        "canonical_event_id": None,
+        "scope": make_scope(),
+        "span": GlobalTimeSpan(1_000, 2_000),
+        "action_type": "vehicle_stop",
+        "subject_refs": ("vehicle-1",),
+        "object_refs": (),
+        "member_observation_ids": ("observation-1",),
+        "supporting_evidence_ids": ("evidence-1",),
+        "contradicting_evidence_ids": (),
+        "verification_aggregate_id": "verification-1",
+        "boundary_refinement_result_id": None,
+        "boundary_precision": BoundaryPrecision.COARSE,
+        "verification_status": OccurrenceVerificationStatus.CONFIRMED,
+        "stale_status": OccurrenceFreshness.FRESH,
+        "base_index_revision": "base-7",
+        "index_generations": ("generation-7",),
+        "provenance": ("aggregator:1",),
+        "created_at": datetime(2026, 9, 5, 11, 5, tzinfo=timezone.utc),
+    }
+    values.update(overrides)
+    return EventOccurrence(**values)
+
+
 def test_query_snapshot_preserves_original_query_and_keeps_rewrites_auxiliary() -> None:
     request = QueryRequest(
         run_id="run-1",
@@ -177,6 +205,9 @@ def test_action_observation_is_append_only_and_cannot_be_answered_directly() -> 
         AnswerEnvelope(
             answer_status=AnswerStatus.ANSWERED,
             occurrences=(observation,),  # type: ignore[arg-type]
+            scope=make_scope(),
+            base_index_revision="base-7",
+            index_generations=("generation-7",),
             sufficiency_decision_id="sufficiency-1",
             provenance=("answer-gate:1",),
         )
@@ -211,6 +242,9 @@ def test_answer_envelope_accepts_only_confirmed_fresh_event_occurrences() -> Non
     envelope = AnswerEnvelope(
         answer_status=AnswerStatus.ANSWERED,
         occurrences=(occurrence,),
+        scope=make_scope(),
+        base_index_revision="base-7",
+        index_generations=("generation-7",),
         sufficiency_decision_id="sufficiency-1",
         provenance=("answer-gate:1",),
     )
@@ -225,10 +259,99 @@ def test_answer_envelope_accepts_only_confirmed_fresh_event_occurrences() -> Non
                     verification_status=OccurrenceVerificationStatus.CANDIDATE,
                 ),
             ),
+            scope=make_scope(),
+            base_index_revision="base-7",
+            index_generations=("generation-7",),
             sufficiency_decision_id="sufficiency-1",
             provenance=("answer-gate:1",),
         )
     assert getattr(unconfirmed.value, "code", None) is ErrorCode.CANDIDATE_UNVERIFIED
+
+
+def test_answered_envelope_requires_at_least_one_occurrence() -> None:
+    with pytest.raises(ValueError) as exc_info:
+        AnswerEnvelope(
+            answer_status=AnswerStatus.ANSWERED,
+            occurrences=(),
+            scope=make_scope(),
+            base_index_revision="base-7",
+            index_generations=("generation-7",),
+            sufficiency_decision_id="sufficiency-1",
+            provenance=("answer-gate:1",),
+        )
+
+    assert getattr(exc_info.value, "code", None) is ErrorCode.CANDIDATE_UNVERIFIED
+
+
+@pytest.mark.parametrize(
+    "answer_status",
+    [
+        AnswerStatus.INSUFFICIENT_EVIDENCE,
+        AnswerStatus.UNRESOLVED,
+        AnswerStatus.EVENT_ABSENT,
+    ],
+)
+def test_non_answer_terminal_statuses_reject_occurrences(
+    answer_status: AnswerStatus,
+) -> None:
+    with pytest.raises(ValueError) as exc_info:
+        AnswerEnvelope(
+            answer_status=answer_status,
+            occurrences=(make_occurrence(),),
+            scope=make_scope(),
+            base_index_revision="base-7",
+            index_generations=("generation-7",),
+            sufficiency_decision_id="sufficiency-1",
+            provenance=("answer-gate:1",),
+        )
+
+    assert getattr(exc_info.value, "code", None) is ErrorCode.CANDIDATE_UNVERIFIED
+
+
+def test_event_absent_envelope_requires_a_typed_proof_reference() -> None:
+    with pytest.raises(ValueError) as exc_info:
+        AnswerEnvelope(
+            answer_status=AnswerStatus.EVENT_ABSENT,
+            occurrences=(),
+            scope=make_scope(),
+            base_index_revision="base-7",
+            index_generations=("generation-7",),
+            sufficiency_decision_id="sufficiency-1",
+            provenance=("answer-gate:1",),
+        )
+
+    assert getattr(exc_info.value, "code", None) is ErrorCode.INVALID_SEMANTIC_CONVERSION
+
+
+def test_answer_envelope_binds_occurrences_to_one_scope_and_index_snapshot() -> None:
+    required_fields = {
+        "scope",
+        "base_index_revision",
+        "index_generations",
+        "event_absence_proof_id",
+    }
+    assert required_fields.issubset(AnswerEnvelope.__dataclass_fields__)
+
+    values: dict[str, object] = {
+        "answer_status": AnswerStatus.ANSWERED,
+        "occurrences": (make_occurrence(),),
+        "scope": make_scope(),
+        "base_index_revision": "base-7",
+        "index_generations": ("generation-7",),
+        "sufficiency_decision_id": "sufficiency-1",
+        "event_absence_proof_id": None,
+        "provenance": ("answer-gate:1",),
+    }
+    envelope = AnswerEnvelope(**values)
+    assert envelope.occurrences == (make_occurrence(),)
+
+    for mismatched in (
+        make_occurrence(scope=make_scope(revision_id="revision-2")),
+        make_occurrence(base_index_revision="base-8"),
+        make_occurrence(index_generations=("generation-8",)),
+    ):
+        with pytest.raises(ValueError):
+            AnswerEnvelope(**{**values, "occurrences": (mismatched,)})
 
 
 def test_canonical_alias_resolution_is_explicit_and_fails_closed() -> None:

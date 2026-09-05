@@ -1,25 +1,25 @@
 {
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "contracts": {
     "causal": {
-      "version": "1.0.0",
-      "digest": "sha256:f0ab656af3c8b14f68f3cad1f9451f0db1ff76322d8430f4f6328f487e4e6ec0"
+      "version": "1.1.0",
+      "digest": "sha256:5653f057d5a1508c4a04c65ae0eab3a17932b79b404846a57a538f79cec1f28c"
     },
     "index": {
-      "version": "1.0.0",
-      "digest": "sha256:7f35f6e040b6bf6980034df66ac7934f3a3a4a498d7c7f218add305c1885d471"
+      "version": "1.1.0",
+      "digest": "sha256:091f94e89201502608ebc1726b66b661dcd8e3c7c2899643a7492d8c8f551f02"
     },
     "retrieval": {
-      "version": "1.0.0",
-      "digest": "sha256:e96155044d36776fbd001be004f1ee1cc81f2654fbcd08dd78cc10695103c6cc"
+      "version": "1.1.0",
+      "digest": "sha256:bec1a6d3716daa1f9b73f6a0e7597233b077002ee2c12b621e2dc522e6326ca5"
     },
     "revision": {
       "version": "1.0.0",
       "digest": "sha256:5a82f611ce38b39b36f9c048f9e338b32523940f1ced56fe21c89e5cd03474e5"
     },
     "trace": {
-      "version": "1.0.0",
-      "digest": "sha256:e1dd249cb12cc359f76d4e1f626092cd017161c8fc525a1fdec4efdc7dfba819"
+      "version": "1.1.0",
+      "digest": "sha256:d9799c2654126273a18501395a7317ae680a4562f359761294b219bd65e717a0"
     }
   },
   "fixture_digests": {
@@ -29,6 +29,6 @@
     "milvus_projection_pending": "sha256:904cbf59703261d876f3330fac46ed9faba32f1b5b5fef9eee5b2fe0bd0828f0",
     "stale_revision": "sha256:6e8a1eb9dec4a5023410b75c6536cc1dac0658c1b880678e70b08f835864c7cd"
   },
-  "readable_versions": ["1.0.0"],
-  "writable_version": "1.0.0"
+  "readable_versions": ["1.0.0", "1.1.0"],
+  "writable_version": "1.1.0"
 }

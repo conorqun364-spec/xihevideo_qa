@@ -1,15 +1,70 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 import pytest
 
+from xihevideo_causal_qa.query.causal import contracts as causal_contracts
 from xihevideo_causal_qa.query.causal.contracts import (
     CausalPhase,
     CausalRole,
-    TransitionActor,
-    TransitionContext,
+    PolicySnapshot,
+    QueryRequest,
+    build_query_snapshot,
     validate_phase_transition,
 )
 from xihevideo_causal_qa.runtime.errors import ErrorCode
+from xihevideo_causal_qa.services.revision_contracts import GlobalTimeSpan
+
+from tests.media.test_revision_scope_contract import make_scope
+
+
+def make_snapshot(*, run_id: str = "run-1") -> object:
+    return build_query_snapshot(
+        QueryRequest(
+            run_id=run_id,
+            original_user_query_text="Why did the vehicle stop?",
+            optional_query_rewrites=(),
+            scope=make_scope(),
+            search_span=GlobalTimeSpan(0, 60_000),
+            media_fingerprint="sha256:media-1",
+            base_index_revision="base-1",
+            index_generations=("generation-1",),
+            created_at=datetime(2026, 9, 5, 1, 0, tzinfo=timezone.utc),
+        ),
+        PolicySnapshot(
+            policy_version="policy-v1",
+            retrieval_profile_version="retrieval-v1",
+            adaptive_candidate_policy_id="adaptive-v1",
+            adaptive_candidate_policy_version="1",
+            sufficiency_policy_version="sufficiency-v1",
+            main_model_id="model-main",
+            main_model_version="1",
+            allowed_tools_digest="sha256:tools",
+            deadline=datetime(2026, 9, 5, 2, 0, tzinfo=timezone.utc),
+            budget={"tool_calls": 12},
+        ),
+    )
+
+
+def advance_model_actions(controller: object, state: object, *actions: str) -> object:
+    current = state
+    for action in actions:
+        decision = controller.apply_model_action(current, action)
+        assert decision.allowed
+        assert decision.next_state is not None
+        current = decision.next_state
+    return current
+
+
+def test_stateless_transition_api_cannot_authorize_controller_actions() -> None:
+    decision = validate_phase_transition(
+        CausalPhase.SUFFICIENCY_DECISION,
+        "answer_compose",
+    )
+
+    assert not decision.allowed
+    assert decision.error_code is ErrorCode.SUFFICIENCY_FAILED
 
 
 @pytest.mark.parametrize(
@@ -32,11 +87,6 @@ from xihevideo_causal_qa.runtime.errors import ErrorCode
         (CausalPhase.ANCHOR_CONFIRM, "selected_anchor", CausalPhase.SELECTED_ANCHOR),
         (CausalPhase.SELECTED_ANCHOR, "temporal_expand", CausalPhase.TEMPORAL_EXPAND),
         (CausalPhase.TEMPORAL_EXPAND, "evidence_assemble", CausalPhase.EVIDENCE_ASSEMBLE),
-        (
-            CausalPhase.EVIDENCE_ASSEMBLE,
-            "sufficiency_decision",
-            CausalPhase.SUFFICIENCY_DECISION,
-        ),
     ],
 )
 def test_main_phase_transition_path_is_explicit(
@@ -44,12 +94,7 @@ def test_main_phase_transition_path_is_explicit(
     action: str,
     expected: CausalPhase,
 ) -> None:
-    context = (
-        TransitionContext(actor=TransitionActor.CONTROLLER)
-        if action == "sufficiency_decision"
-        else None
-    )
-    decision = validate_phase_transition(current, action, context=context)
+    decision = validate_phase_transition(current, action)
 
     assert decision.allowed
     assert decision.next_phase is expected
@@ -58,67 +103,145 @@ def test_main_phase_transition_path_is_explicit(
 
 def test_skip_embedding_and_single_query_fallback_have_explicit_edges() -> None:
     skipped = validate_phase_transition(CausalPhase.EMBEDDING_DECISION, "anchor_confirm")
-    no_candidates = validate_phase_transition(CausalPhase.ANCHOR_RANK, "query_only_fallback")
-    unconfirmed = validate_phase_transition(CausalPhase.ANCHOR_CONFIRM, "query_only_fallback")
-    fallback = validate_phase_transition(CausalPhase.QUERY_ONLY_FALLBACK, "anchor_confirm")
 
     assert skipped.allowed
-    assert no_candidates.allowed
-    assert unconfirmed.allowed
+
+
+def test_transition_controller_consumes_state_and_shared_fallback_budget() -> None:
+    controller = causal_contracts.CausalTransitionController(
+        make_snapshot(),
+        controller_id="controller-1",
+        provenance=("query-engine:controller-1",),
+    )
+    anchor_rank = advance_model_actions(
+        controller,
+        controller.initial_state(),
+        "localization_planning",
+        "anchor_localize",
+        "anchor_rank",
+    )
+
+    fallback = controller.apply_query_only_fallback(anchor_rank)
     assert fallback.allowed
+    assert fallback.next_state is not None
+    assert fallback.next_state.query_only_fallback_used
 
+    replayed_state = controller.apply_query_only_fallback(anchor_rank)
+    assert not replayed_state.allowed
+    assert "consumed" in replayed_state.reason
 
-def test_query_only_fallback_is_rejected_after_shared_budget_is_used() -> None:
-    context = TransitionContext(query_only_fallback_used=True)
-
-    no_candidates = validate_phase_transition(
-        CausalPhase.ANCHOR_RANK,
-        "query_only_fallback",
-        context=context,
+    anchor_confirm = advance_model_actions(
+        controller,
+        fallback.next_state,
+        "anchor_confirm",
     )
-    unconfirmed = validate_phase_transition(
-        CausalPhase.ANCHOR_CONFIRM,
-        "query_only_fallback",
-        context=context,
+    second_fallback = controller.apply_query_only_fallback(anchor_confirm)
+    assert not second_fallback.allowed
+    assert "already used" in second_fallback.reason
+
+
+def test_answer_compose_consumes_identity_bound_controller_receipt() -> None:
+    snapshot = make_snapshot()
+    controller = causal_contracts.CausalTransitionController(
+        snapshot,
+        controller_id="controller-1",
+        provenance=("query-engine:controller-1",),
+    )
+    evidence_assemble = advance_model_actions(
+        controller,
+        controller.initial_state(),
+        "localization_planning",
+        "anchor_localize",
+        "anchor_rank",
+        "embedding_decision",
+        "anchor_confirm",
+        "selected_anchor",
+        "temporal_expand",
+        "evidence_assemble",
+    )
+    sufficiency, receipt = controller.record_sufficiency(
+        evidence_assemble,
+        passed=True,
+        reason_code="minimum_evidence_satisfied",
+        evidence_refs=("evidence-1",),
+        claim_audit_digest="sha256:claim-audit",
+        final_gate_digest="sha256:final-gate",
+        decided_at=datetime(2026, 9, 5, 1, 30, tzinfo=timezone.utc),
     )
 
-    assert not no_candidates.allowed
-    assert not unconfirmed.allowed
-    assert no_candidates.error_code is ErrorCode.INVALID_PHASE_TRANSITION
-    assert "already used" in no_candidates.reason
+    assert sufficiency.allowed
+    assert sufficiency.next_state is not None
+    assert receipt.transition_state_id == sufficiency.next_state.state_id
 
-
-def test_controller_owns_sufficiency_and_final_answer_transitions() -> None:
-    model_context = TransitionContext(actor=TransitionActor.MODEL)
-    controller_without_gate = TransitionContext(actor=TransitionActor.CONTROLLER)
-    controller_with_gate = TransitionContext(
-        actor=TransitionActor.CONTROLLER,
-        sufficiency_checked=True,
-        sufficiency_passed=True,
-    )
-
-    model_sufficiency = validate_phase_transition(
-        CausalPhase.EVIDENCE_ASSEMBLE,
-        "sufficiency_decision",
-        context=model_context,
-    )
-    missing_gate = validate_phase_transition(
-        CausalPhase.SUFFICIENCY_DECISION,
+    model_attempt = controller.apply_model_action(
+        sufficiency.next_state,
         "answer_compose",
-        context=controller_without_gate,
     )
-    allowed = validate_phase_transition(
-        CausalPhase.SUFFICIENCY_DECISION,
-        "answer_compose",
-        context=controller_with_gate,
-    )
+    assert not model_attempt.allowed
+    assert model_attempt.error_code is ErrorCode.SUFFICIENCY_FAILED
 
-    assert not model_sufficiency.allowed
-    assert model_sufficiency.error_code is ErrorCode.INVALID_PHASE_TRANSITION
-    assert not missing_gate.allowed
-    assert missing_gate.error_code is ErrorCode.SUFFICIENCY_FAILED
+    other_controller = causal_contracts.CausalTransitionController(
+        snapshot,
+        controller_id="controller-2",
+        provenance=("query-engine:controller-2",),
+    )
+    other_evidence = advance_model_actions(
+        other_controller,
+        other_controller.initial_state(),
+        "localization_planning",
+        "anchor_localize",
+        "anchor_rank",
+        "embedding_decision",
+        "anchor_confirm",
+        "selected_anchor",
+        "temporal_expand",
+        "evidence_assemble",
+    )
+    other_sufficiency, _ = other_controller.record_sufficiency(
+        other_evidence,
+        passed=True,
+        reason_code="minimum_evidence_satisfied",
+        evidence_refs=("evidence-1",),
+        claim_audit_digest="sha256:claim-audit",
+        final_gate_digest="sha256:final-gate",
+        decided_at=datetime(2026, 9, 5, 1, 30, tzinfo=timezone.utc),
+    )
+    assert other_sufficiency.next_state is not None
+
+    cross_controller = other_controller.compose_answer(
+        other_sufficiency.next_state,
+        receipt,
+    )
+    assert not cross_controller.allowed
+    assert cross_controller.error_code is ErrorCode.SUFFICIENCY_FAILED
+
+    allowed = controller.compose_answer(sufficiency.next_state, receipt)
+
     assert allowed.allowed
     assert allowed.next_phase is CausalPhase.ANSWER_COMPOSE
+    assert allowed.next_state is not None
+
+
+def test_controller_rejects_untyped_state_before_reading_its_phase() -> None:
+    controller = causal_contracts.CausalTransitionController(
+        make_snapshot(),
+        controller_id="controller-1",
+        provenance=("query-engine:controller-1",),
+    )
+
+    decision, receipt = controller.record_sufficiency(
+        object(),  # type: ignore[arg-type]
+        passed=True,
+        reason_code="minimum_evidence_satisfied",
+        evidence_refs=("evidence-1",),
+        claim_audit_digest="sha256:claim-audit",
+        final_gate_digest="sha256:final-gate",
+        decided_at=datetime(2026, 9, 5, 1, 30, tzinfo=timezone.utc),
+    )
+
+    assert not decision.allowed
+    assert decision.error_code is ErrorCode.INVALID_PHASE_TRANSITION
+    assert receipt is None
 
 
 @pytest.mark.parametrize(

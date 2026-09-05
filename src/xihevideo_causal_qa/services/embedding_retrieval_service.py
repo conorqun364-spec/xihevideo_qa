@@ -12,6 +12,7 @@ from xihevideo_causal_qa.retrieval.contracts import (
     EffectiveEmbeddingPolicy,
     EmbeddingDecision,
     ProviderRetrievalHit,
+    QueryEmbeddingContract,
     RequestedEmbeddingPolicy,
     RetrievalContractMismatch,
     RetrievalHit,
@@ -41,8 +42,34 @@ class EmbeddingSearchPort(Protocol):
 
 
 class EmbeddingRetrievalService:
-    def __init__(self, port: EmbeddingSearchPort) -> None:
+    def __init__(
+        self,
+        port: EmbeddingSearchPort,
+        *,
+        query_contracts: Sequence[QueryEmbeddingContract] = (),
+    ) -> None:
         self._port = port
+        contracts = tuple(query_contracts)
+        if any(not isinstance(contract, QueryEmbeddingContract) for contract in contracts):
+            raise RetrievalContractMismatch(
+                ErrorCode.RETRIEVAL_CONTRACT_MISMATCH,
+                "query contracts must be controller-owned QueryEmbeddingContract objects",
+            )
+        contract_keys = [
+            (
+                contract.scope.digest(),
+                contract.base_index_revision,
+                contract.index_generation,
+                contract.channel,
+            )
+            for contract in contracts
+        ]
+        if len(contract_keys) != len(set(contract_keys)):
+            raise RetrievalContractMismatch(
+                ErrorCode.RETRIEVAL_CONTRACT_MISMATCH,
+                "one frozen query snapshot cannot have duplicate channel contracts",
+            )
+        self._query_contracts = contracts
 
     def expand_similar_occurrences(
         self,
@@ -143,8 +170,8 @@ class EmbeddingRetrievalService:
             return False
         return True
 
-    @staticmethod
     def _decision(
+        self,
         snapshot: QuerySnapshot,
         seeds: Sequence[RetrievalSeedSpan],
         policy: AdaptiveCandidatePolicy,
@@ -161,6 +188,12 @@ class EmbeddingRetrievalService:
             span=snapshot.search_span,
             base_index_revision=snapshot.base_index_revision,
             index_generations=snapshot.index_generations,
+            query_embedding_contract_ids=tuple(
+                sorted(
+                    contract.query_embedding_contract_id
+                    for contract in self._query_contracts_for_snapshot(snapshot).values()
+                )
+            ),
             retrieval_seed_ids=tuple(seed.retrieval_seed_id for seed in seeds),
             adaptive_candidate_policy_id=policy.policy_id,
             provenance=(
@@ -191,24 +224,54 @@ class EmbeddingRetrievalService:
         for hit in hits:
             branches[hit.branch_id].append(hit)
 
-    @classmethod
+    def _query_contracts_for_snapshot(
+        self,
+        snapshot: QuerySnapshot,
+    ) -> dict[str, QueryEmbeddingContract]:
+        matching: dict[str, QueryEmbeddingContract] = {}
+        for contract in self._query_contracts:
+            if contract.base_index_revision != snapshot.base_index_revision:
+                continue
+            if contract.index_generation not in snapshot.index_generations:
+                continue
+            try:
+                validate_revision_scope(snapshot.scope, contract.scope)
+            except RevisionMismatchError:
+                continue
+            matching[contract.channel] = contract
+        return matching
+
     def _bind_query_hits(
-        cls,
+        self,
         snapshot: QuerySnapshot,
         provider_hits: Sequence[object],
     ) -> tuple[RetrievalHit, ...]:
+        query_contracts = self._query_contracts_for_snapshot(snapshot)
+        if not query_contracts:
+            raise RetrievalContractMismatch(
+                ErrorCode.RETRIEVAL_CONTRACT_MISMATCH,
+                "query branch has no controller-owned embedding contract",
+            )
         bound: list[RetrievalHit] = []
-        contracts_by_channel: dict[str, tuple[object, ...]] = {}
         for provider_hit in provider_hits:
-            hit = cls._validate_provider_hit(snapshot, provider_hit)
-            signature = cls._hit_contract_signature(hit)
-            previous = contracts_by_channel.setdefault(hit.channel, signature)
-            if previous != signature:
+            if not isinstance(provider_hit, ProviderRetrievalHit):
                 raise RetrievalContractMismatch(
                     ErrorCode.RETRIEVAL_CONTRACT_MISMATCH,
-                    "one query channel cannot mix embedding contracts",
-                    details={"channel": hit.channel},
+                    "embedding providers must return ProviderRetrievalHit objects",
+                    details={"actual_type": type(provider_hit).__name__},
                 )
+            query_contract = query_contracts.get(provider_hit.channel)
+            if query_contract is None:
+                raise RetrievalContractMismatch(
+                    ErrorCode.RETRIEVAL_CONTRACT_MISMATCH,
+                    "provider returned a query channel without a controller contract",
+                    details={"channel": provider_hit.channel},
+                )
+            hit = self._validate_provider_hit(
+                snapshot,
+                provider_hit,
+                query_contract=query_contract,
+            )
             bound.append(hit.assign_branch(f"query:original:{hit.channel}"))
         return tuple(bound)
 
@@ -246,6 +309,7 @@ class EmbeddingRetrievalService:
         provider_hit: object,
         *,
         seed: RetrievalSeedSpan | None = None,
+        query_contract: QueryEmbeddingContract | None = None,
     ) -> ProviderRetrievalHit:
         if not isinstance(provider_hit, ProviderRetrievalHit):
             raise RetrievalContractMismatch(
@@ -280,6 +344,20 @@ class EmbeddingRetrievalService:
                 "base_index_revision",
             ):
                 if getattr(provider_hit, field) != getattr(seed, field):
+                    mismatches.append(field)
+        if query_contract is not None:
+            for field in (
+                "channel",
+                "model_id",
+                "model_version",
+                "dimension",
+                "normalization",
+                "metric",
+                "similarity_contract_id",
+                "index_generation",
+                "base_index_revision",
+            ):
+                if getattr(provider_hit, field) != getattr(query_contract, field):
                     mismatches.append(field)
         if mismatches:
             raise RetrievalContractMismatch(

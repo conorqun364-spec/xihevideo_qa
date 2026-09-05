@@ -13,6 +13,7 @@ from xihevideo_causal_qa.retrieval.contracts import (
     EffectiveEmbeddingPolicy,
     ProviderRetrievalHit,
 )
+from xihevideo_causal_qa.retrieval import contracts as retrieval_contracts
 from xihevideo_causal_qa.services.embedding_retrieval_service import EmbeddingRetrievalService
 from xihevideo_causal_qa.services.revision_contracts import GlobalTimeSpan
 
@@ -108,6 +109,16 @@ class MixedQueryContractPort(RecordingPort):
         )
 
 
+class WrongQueryContractPort(RecordingPort):
+    def search_query(
+        self,
+        snapshot: object,
+        policy: object,
+    ) -> tuple[ProviderRetrievalHit, ...]:
+        first = super().search_query(snapshot, policy)[0]
+        return (replace(first, model_version="provider-defined", rank=1),)
+
+
 def make_snapshot() -> object:
     return build_query_snapshot(
         QueryRequest(
@@ -150,11 +161,40 @@ def make_policy() -> AdaptiveCandidatePolicy:
     )
 
 
+def make_query_contract(snapshot: object, **overrides: object) -> object:
+    assert hasattr(retrieval_contracts, "QueryEmbeddingContract")
+    values: dict[str, object] = {
+        "manifest_id": "manifest-query-1",
+        "manifest_digest": "sha256:manifest-query-1",
+        "scope": snapshot.scope,
+        "channel": "frame_visual",
+        "model_id": "clip",
+        "model_version": "1",
+        "dimension": 768,
+        "normalization": "l2",
+        "metric": "cosine",
+        "similarity_contract_id": "clip-v1",
+        "index_generation": snapshot.index_generations[0],
+        "base_index_revision": snapshot.base_index_revision,
+        "provenance": ("index-controller:manifest-query-1",),
+    }
+    values.update(overrides)
+    return retrieval_contracts.QueryEmbeddingContract.create(**values)
+
+
+def make_service(port: RecordingPort, snapshot: object) -> EmbeddingRetrievalService:
+    return EmbeddingRetrievalService(
+        port,
+        query_contracts=(make_query_contract(snapshot),),
+    )
+
+
 def test_no_qualified_seed_returns_unavailable_without_calling_handler() -> None:
     port = RecordingPort()
-    service = EmbeddingRetrievalService(port)
+    snapshot = make_snapshot()
+    service = make_service(port, snapshot)
 
-    result = service.expand_similar_occurrences(make_snapshot(), (), make_policy())
+    result = service.expand_similar_occurrences(snapshot, (), make_policy())
 
     assert result.decision.effective_policy is EffectiveEmbeddingPolicy.UNAVAILABLE
     assert result.candidates == ()
@@ -164,7 +204,8 @@ def test_no_qualified_seed_returns_unavailable_without_calling_handler() -> None
 
 def test_selected_anchor_cannot_be_passed_as_retrieval_seed() -> None:
     port = RecordingPort()
-    service = EmbeddingRetrievalService(port)
+    snapshot = make_snapshot()
+    service = make_service(port, snapshot)
     selected_anchor = {
         "selected_anchor_id": "anchor-1",
         "query_snapshot_id": "snapshot-1",
@@ -173,7 +214,7 @@ def test_selected_anchor_cannot_be_passed_as_retrieval_seed() -> None:
     }
 
     result = service.expand_similar_occurrences(
-        make_snapshot(),
+        snapshot,
         (selected_anchor,),
         make_policy(),
     )
@@ -185,8 +226,8 @@ def test_selected_anchor_cannot_be_passed_as_retrieval_seed() -> None:
 
 def test_seed_branch_failure_preserves_original_query_branch_candidates() -> None:
     port = RecordingPort(fail_seed=True)
-    service = EmbeddingRetrievalService(port)
     snapshot = make_snapshot()
+    service = make_service(port, snapshot)
     seed = make_seed(query_snapshot_id=snapshot.query_snapshot_id)
 
     result = service.expand_similar_occurrences(snapshot, (seed,), make_policy())
@@ -200,8 +241,8 @@ def test_seed_branch_failure_preserves_original_query_branch_candidates() -> Non
 
 def test_service_assigns_query_and_seed_branch_identity() -> None:
     port = RecordingPort()
-    service = EmbeddingRetrievalService(port)
     snapshot = make_snapshot()
+    service = make_service(port, snapshot)
     seed = make_seed(query_snapshot_id=snapshot.query_snapshot_id)
 
     result = service.expand_similar_occurrences(snapshot, (seed,), make_policy())
@@ -218,8 +259,8 @@ def test_service_assigns_query_and_seed_branch_identity() -> None:
 
 def test_wrong_generation_provider_hit_fails_only_that_branch_closed() -> None:
     port = RecordingPort(seed_generation="generation-2")
-    service = EmbeddingRetrievalService(port)
     snapshot = make_snapshot()
+    service = make_service(port, snapshot)
     seed = make_seed(query_snapshot_id=snapshot.query_snapshot_id)
 
     result = service.expand_similar_occurrences(snapshot, (seed,), make_policy())
@@ -234,8 +275,8 @@ def test_wrong_generation_provider_hit_fails_only_that_branch_closed() -> None:
 
 def test_query_channel_with_mixed_embedding_contracts_fails_closed() -> None:
     port = MixedQueryContractPort()
-    service = EmbeddingRetrievalService(port)
     snapshot = make_snapshot()
+    service = make_service(port, snapshot)
     seed = make_seed(query_snapshot_id=snapshot.query_snapshot_id)
 
     result = service.expand_similar_occurrences(snapshot, (seed,), make_policy())
@@ -245,4 +286,51 @@ def test_query_channel_with_mixed_embedding_contracts_fails_closed() -> None:
     ]
     assert result.query_branch_status == "failed"
     assert result.seed_branch_status == "succeeded"
+    assert any("retrieval_contract_mismatch" in reason for reason in result.gap_reasons)
+
+
+def test_query_branch_requires_a_controller_owned_embedding_contract() -> None:
+    port = RecordingPort()
+    service = EmbeddingRetrievalService(port)
+    snapshot = make_snapshot()
+    seed = make_seed(query_snapshot_id=snapshot.query_snapshot_id)
+
+    result = service.expand_similar_occurrences(snapshot, (seed,), make_policy())
+
+    assert result.query_branch_status == "failed"
+    assert [candidate.candidate_id for candidate in result.candidates] == [
+        "candidate-seed"
+    ]
+    assert any("retrieval_contract_mismatch" in reason for reason in result.gap_reasons)
+
+
+def test_first_provider_hit_cannot_define_the_query_embedding_contract() -> None:
+    port = WrongQueryContractPort()
+    snapshot = make_snapshot()
+    service = make_service(port, snapshot)
+    seed = make_seed(query_snapshot_id=snapshot.query_snapshot_id)
+
+    result = service.expand_similar_occurrences(snapshot, (seed,), make_policy())
+
+    assert result.query_branch_status == "failed"
+    assert [candidate.candidate_id for candidate in result.candidates] == [
+        "candidate-seed"
+    ]
+    assert any("retrieval_contract_mismatch" in reason for reason in result.gap_reasons)
+
+
+def test_query_embedding_contract_must_match_the_frozen_query_snapshot() -> None:
+    port = RecordingPort()
+    snapshot = make_snapshot()
+    service = EmbeddingRetrievalService(
+        port,
+        query_contracts=(
+            make_query_contract(snapshot, base_index_revision="base-other"),
+        ),
+    )
+    seed = make_seed(query_snapshot_id=snapshot.query_snapshot_id)
+
+    result = service.expand_similar_occurrences(snapshot, (seed,), make_policy())
+
+    assert result.query_branch_status == "failed"
     assert any("retrieval_contract_mismatch" in reason for reason in result.gap_reasons)

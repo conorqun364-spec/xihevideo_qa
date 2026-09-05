@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -26,11 +27,11 @@ def test_compatibility_matrix_matches_frozen_contract_manifest() -> None:
         (ROOT / "tests" / "fixtures" / "schema_compatibility.json").read_text(encoding="utf-8")
     )
 
-    assert compatibility["schema_version"] == "1.0.0"
+    assert compatibility["schema_version"] == "1.1.0"
     assert compatibility["contracts"] == contract_manifest()
     assert compatibility["fixture_digests"] == fixture_digests()
-    assert compatibility["readable_versions"] == ["1.0.0"]
-    assert compatibility["writable_version"] == "1.0.0"
+    assert compatibility["readable_versions"] == ["1.0.0", "1.1.0"]
+    assert compatibility["writable_version"] == "1.1.0"
 
 
 def test_cross_phase_fixture_vocabulary_is_stable() -> None:
@@ -52,7 +53,7 @@ def test_machine_readable_phase0_report_archives_versions_and_digests() -> None:
     )
 
     assert report["phase"] == "0"
-    assert report["schema_version"] == "1.0.0"
+    assert report["schema_version"] == "1.1.0"
     assert report["contracts"] == contract_manifest()
     assert report["migration_versions"] == ["0001"]
     assert report["fixture_digests"] == fixture_digests()
@@ -64,13 +65,21 @@ def test_machine_readable_phase0_report_archives_versions_and_digests() -> None:
         }
         for migration in discover_migrations()
     ]
-    assert report["verification"] == {
-        "command": (
-            "uv run pytest tests/media tests/causal tests/retrieval "
-            "tests/indexing tests/runtime tests/contract -q"
-        ),
-        "passed": 86,
-        "failed": 0,
-        "exit_code": 0,
-        "verified_on": "2026-09-05",
-    }
+    verification = report["verification"]
+    assert verification["command"] == (
+        "uv run pytest tests/media tests/causal tests/retrieval "
+        "tests/indexing tests/runtime tests/contract -q "
+        "--junitxml=reports/phase0-pytest-results.xml"
+    )
+    assert verification["passed"] > 0
+    assert verification["failed"] == 0
+    assert verification["errors"] == 0
+    assert verification["skipped"] == 0
+    assert verification["exit_code"] == 0
+    assert verification["verified_on"] == "2026-09-05"
+
+    artifact = ROOT / verification["artifact"]
+    assert artifact.is_file()
+    assert verification["artifact_sha256"] == (
+        "sha256:" + hashlib.sha256(artifact.read_bytes()).hexdigest()
+    )

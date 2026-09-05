@@ -8,10 +8,14 @@ from typing import Any, Mapping
 
 from xihevideo_causal_qa.contracts import freeze_value, sha256_digest
 from xihevideo_causal_qa.runtime.errors import ContractError, ErrorCode, ExecutionStatus
-from xihevideo_causal_qa.services.revision_contracts import GlobalTimeSpan, ScopeContext
+from xihevideo_causal_qa.services.revision_contracts import (
+    GlobalTimeSpan,
+    ScopeContext,
+    validate_revision_scope,
+)
 
 
-CAUSAL_SCHEMA_VERSION = "1.0.0"
+CAUSAL_SCHEMA_VERSION = "1.1.0"
 
 
 def _require_text(name: str, value: str) -> None:
@@ -102,37 +106,6 @@ class CausalPhase(str, Enum):
     UNRESOLVED = "unresolved"
 
 
-class TransitionActor(str, Enum):
-    MODEL = "model"
-    CONTROLLER = "controller"
-
-
-@dataclass(frozen=True, slots=True)
-class TransitionContext:
-    actor: TransitionActor = TransitionActor.MODEL
-    query_only_fallback_used: bool = False
-    sufficiency_checked: bool = False
-    sufficiency_passed: bool = False
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "actor", TransitionActor(self.actor))
-        for name in (
-            "query_only_fallback_used",
-            "sufficiency_checked",
-            "sufficiency_passed",
-        ):
-            if not isinstance(getattr(self, name), bool):
-                raise ContractError(
-                    ErrorCode.CONTRACT_INVALID,
-                    f"{name} must be a boolean",
-                )
-        if self.sufficiency_passed and not self.sufficiency_checked:
-            raise ContractError(
-                ErrorCode.CONTRACT_INVALID,
-                "sufficiency cannot pass before the controller records the check",
-            )
-
-
 _TRANSITIONS: dict[tuple[CausalPhase, str], CausalPhase] = {
     (CausalPhase.INTENT_READY, "localization_planning"): CausalPhase.LOCALIZATION_PLANNING,
     (CausalPhase.LOCALIZATION_PLANNING, "anchor_localize"): CausalPhase.ANCHOR_LOCALIZE,
@@ -184,6 +157,109 @@ _PRE_LOCALIZATION_PHASES = {
     CausalPhase.ANCHOR_RANK,
 }
 
+_CONTROLLER_OWNED_ACTIONS = frozenset(
+    {
+        "query_only_fallback",
+        "sufficiency_decision",
+        "sufficiency_decision_once",
+        "answer_compose",
+    }
+)
+
+
+def _transition_state_id(payload: Mapping[str, Any]) -> str:
+    digest = sha256_digest(payload)
+    return f"transition-state-{digest.split(':', 1)[1][:24]}"
+
+
+@dataclass(frozen=True, slots=True)
+class TransitionState:
+    state_id: str
+    controller_id: str
+    query_snapshot_id: str
+    run_id: str
+    scope: ScopeContext
+    current_phase: CausalPhase
+    base_index_revision: str
+    index_generations: tuple[str, ...]
+    query_only_fallback_used: bool
+    sequence_no: int
+    previous_state_id: str | None
+    provenance: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        for name in (
+            "state_id",
+            "controller_id",
+            "query_snapshot_id",
+            "run_id",
+            "base_index_revision",
+        ):
+            _require_text(name, getattr(self, name))
+        if not isinstance(self.scope, ScopeContext):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "transition states require a typed revision scope",
+            )
+        object.__setattr__(self, "current_phase", CausalPhase(self.current_phase))
+        object.__setattr__(
+            self,
+            "index_generations",
+            _freeze_refs("index_generations", self.index_generations, required=True),
+        )
+        if not isinstance(self.query_only_fallback_used, bool):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "query_only_fallback_used must be a boolean",
+            )
+        if (
+            isinstance(self.sequence_no, bool)
+            or not isinstance(self.sequence_no, int)
+            or self.sequence_no < 0
+        ):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "transition sequence_no must be a non-negative integer",
+            )
+        if self.sequence_no == 0:
+            if self.current_phase is not CausalPhase.INTENT_READY:
+                raise ContractError(
+                    ErrorCode.CONTRACT_INVALID,
+                    "the initial transition state must be intent_ready",
+                )
+            if self.previous_state_id is not None:
+                raise ContractError(
+                    ErrorCode.CONTRACT_INVALID,
+                    "the initial transition state cannot have a predecessor",
+                )
+        else:
+            _require_text("previous_state_id", self.previous_state_id)
+        object.__setattr__(
+            self,
+            "provenance",
+            _freeze_refs("provenance", self.provenance, required=True),
+        )
+        payload = {
+            name: getattr(self, name)
+            for name in self.__dataclass_fields__
+            if name != "state_id"
+        }
+        expected_state_id = _transition_state_id(payload)
+        if self.state_id != expected_state_id:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "transition state identity does not match its immutable contents",
+                details={
+                    "expected_state_id": expected_state_id,
+                    "actual_state_id": self.state_id,
+                },
+            )
+
+    @classmethod
+    def _create(cls, **values: Any) -> "TransitionState":
+        payload = dict(values)
+        return cls(state_id=_transition_state_id(payload), **payload)
+
 
 @dataclass(frozen=True, slots=True)
 class TransitionDecision:
@@ -193,15 +269,13 @@ class TransitionDecision:
     next_phase: CausalPhase | None
     error_code: ErrorCode | None
     reason: str
+    next_state: TransitionState | None = None
 
 
 def validate_phase_transition(
     current: CausalPhase,
     action: str,
-    *,
-    context: TransitionContext | None = None,
 ) -> TransitionDecision:
-    transition_context = context or TransitionContext()
     try:
         current_phase = CausalPhase(current)
     except ValueError:
@@ -215,47 +289,19 @@ def validate_phase_transition(
         )
     target = _TRANSITIONS.get((current_phase, action))
     if target is not None:
-        if action == "query_only_fallback" and transition_context.query_only_fallback_used:
+        if action in _CONTROLLER_OWNED_ACTIONS:
             return TransitionDecision(
                 current_phase=current_phase,
                 action=action,
                 allowed=False,
                 next_phase=None,
-                error_code=ErrorCode.INVALID_PHASE_TRANSITION,
-                reason="query-only fallback budget was already used for this query",
+                error_code=(
+                    ErrorCode.SUFFICIENCY_FAILED
+                    if action == "answer_compose"
+                    else ErrorCode.INVALID_PHASE_TRANSITION
+                ),
+                reason="controller-owned transition requires registered one-shot state",
             )
-        if action in {"sufficiency_decision", "sufficiency_decision_once"}:
-            if transition_context.actor is not TransitionActor.CONTROLLER:
-                return TransitionDecision(
-                    current_phase=current_phase,
-                    action=action,
-                    allowed=False,
-                    next_phase=None,
-                    error_code=ErrorCode.INVALID_PHASE_TRANSITION,
-                    reason="sufficiency transitions are owned by the controller",
-                )
-        if action == "answer_compose":
-            if transition_context.actor is not TransitionActor.CONTROLLER:
-                return TransitionDecision(
-                    current_phase=current_phase,
-                    action=action,
-                    allowed=False,
-                    next_phase=None,
-                    error_code=ErrorCode.SUFFICIENCY_FAILED,
-                    reason="final answer composition is owned by the controller",
-                )
-            if not (
-                transition_context.sufficiency_checked
-                and transition_context.sufficiency_passed
-            ):
-                return TransitionDecision(
-                    current_phase=current_phase,
-                    action=action,
-                    allowed=False,
-                    next_phase=None,
-                    error_code=ErrorCode.SUFFICIENCY_FAILED,
-                    reason="final answer requires a recorded successful sufficiency decision",
-                )
         return TransitionDecision(
             current_phase=current_phase,
             action=action,
@@ -627,8 +673,12 @@ class EventOccurrence:
 class AnswerEnvelope:
     answer_status: AnswerStatus
     occurrences: tuple[EventOccurrence, ...]
+    scope: ScopeContext
+    base_index_revision: str
+    index_generations: tuple[str, ...]
     sufficiency_decision_id: str
     provenance: tuple[str, ...]
+    event_absence_proof_id: str | None = None
 
     def __post_init__(self) -> None:
         try:
@@ -638,8 +688,49 @@ class AnswerEnvelope:
                 ErrorCode.CONTRACT_INVALID,
                 "answer_status is not recognized",
             ) from exc
+        if not isinstance(self.scope, ScopeContext):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "answer envelopes require a typed revision scope",
+            )
+        _require_text("base_index_revision", self.base_index_revision)
+        object.__setattr__(
+            self,
+            "index_generations",
+            _freeze_refs("index_generations", self.index_generations, required=True),
+        )
         _require_text("sufficiency_decision_id", self.sufficiency_decision_id)
         occurrences = tuple(self.occurrences)
+        if self.answer_status in {
+            AnswerStatus.ANSWERED,
+            AnswerStatus.ANSWERED_WITH_LIMITATIONS,
+        } and not occurrences:
+            raise ContractError(
+                ErrorCode.CANDIDATE_UNVERIFIED,
+                "answered envelopes require at least one confirmed occurrence",
+            )
+        if self.answer_status not in {
+            AnswerStatus.ANSWERED,
+            AnswerStatus.ANSWERED_WITH_LIMITATIONS,
+        } and occurrences:
+            raise ContractError(
+                ErrorCode.CANDIDATE_UNVERIFIED,
+                "non-answer terminal envelopes cannot carry event occurrences",
+            )
+        if self.answer_status is AnswerStatus.EVENT_ABSENT:
+            if (
+                not isinstance(self.event_absence_proof_id, str)
+                or not self.event_absence_proof_id.strip()
+            ):
+                raise ContractError(
+                    ErrorCode.INVALID_SEMANTIC_CONVERSION,
+                    "event_absent envelopes require a typed absence proof reference",
+                )
+        elif self.event_absence_proof_id is not None:
+            raise ContractError(
+                ErrorCode.INVALID_SEMANTIC_CONVERSION,
+                "only event_absent envelopes may reference an absence proof",
+            )
         for occurrence in occurrences:
             if not isinstance(occurrence, EventOccurrence):
                 raise ContractError(
@@ -654,6 +745,16 @@ class AnswerEnvelope:
                 raise ContractError(
                     ErrorCode.CANDIDATE_UNVERIFIED,
                     "answers may reference only confirmed fresh event occurrences",
+                    details={"occurrence_id": occurrence.occurrence_id},
+                )
+            validate_revision_scope(self.scope, occurrence.scope)
+            if (
+                occurrence.base_index_revision != self.base_index_revision
+                or occurrence.index_generations != self.index_generations
+            ):
+                raise ContractError(
+                    ErrorCode.CANDIDATE_UNVERIFIED,
+                    "answer occurrence is bound to another index snapshot",
                     details={"occurrence_id": occurrence.occurrence_id},
                 )
         object.__setattr__(self, "occurrences", occurrences)
@@ -896,21 +997,425 @@ def build_query_snapshot(request: QueryRequest, policy: PolicySnapshot) -> Query
     )
 
 
+def _sufficiency_receipt_id(payload: Mapping[str, Any]) -> str:
+    digest = sha256_digest(payload)
+    return f"sufficiency-receipt-{digest.split(':', 1)[1][:24]}"
+
+
+@dataclass(frozen=True, slots=True)
+class SufficiencyReceipt:
+    receipt_id: str
+    controller_id: str
+    query_snapshot_id: str
+    run_id: str
+    scope: ScopeContext
+    base_index_revision: str
+    index_generations: tuple[str, ...]
+    transition_state_id: str
+    decision_phase: CausalPhase
+    passed: bool
+    reason_code: str
+    evidence_refs: tuple[str, ...]
+    claim_audit_digest: str
+    final_gate_digest: str
+    decided_at: datetime
+    provenance: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        for name in (
+            "receipt_id",
+            "controller_id",
+            "query_snapshot_id",
+            "run_id",
+            "base_index_revision",
+            "transition_state_id",
+            "reason_code",
+            "claim_audit_digest",
+            "final_gate_digest",
+        ):
+            _require_text(name, getattr(self, name))
+        if not isinstance(self.scope, ScopeContext):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "sufficiency receipts require a typed revision scope",
+            )
+        object.__setattr__(
+            self,
+            "index_generations",
+            _freeze_refs("index_generations", self.index_generations, required=True),
+        )
+        object.__setattr__(self, "decision_phase", CausalPhase(self.decision_phase))
+        if self.decision_phase not in {
+            CausalPhase.SUFFICIENCY_DECISION,
+            CausalPhase.SUFFICIENCY_DECISION_ONCE,
+        }:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "sufficiency receipt must bind a sufficiency decision phase",
+            )
+        if not isinstance(self.passed, bool):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "sufficiency receipt passed must be a boolean",
+            )
+        object.__setattr__(
+            self,
+            "evidence_refs",
+            _freeze_refs("evidence_refs", self.evidence_refs, required=self.passed),
+        )
+        object.__setattr__(
+            self,
+            "provenance",
+            _freeze_refs("provenance", self.provenance, required=True),
+        )
+        if self.decided_at.tzinfo is None:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "sufficiency receipt decided_at must be timezone-aware",
+            )
+        payload = {
+            name: getattr(self, name)
+            for name in self.__dataclass_fields__
+            if name != "receipt_id"
+        }
+        expected_receipt_id = _sufficiency_receipt_id(payload)
+        if self.receipt_id != expected_receipt_id:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "sufficiency receipt identity does not match its immutable contents",
+                details={
+                    "expected_receipt_id": expected_receipt_id,
+                    "actual_receipt_id": self.receipt_id,
+                },
+            )
+
+    @classmethod
+    def _create(cls, **values: Any) -> "SufficiencyReceipt":
+        payload = dict(values)
+        return cls(receipt_id=_sufficiency_receipt_id(payload), **payload)
+
+
+class CausalTransitionController:
+    def __init__(
+        self,
+        snapshot: QuerySnapshot,
+        *,
+        controller_id: str,
+        provenance: tuple[str, ...],
+    ) -> None:
+        if not isinstance(snapshot, QuerySnapshot):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "transition controller requires a frozen QuerySnapshot",
+            )
+        _require_text("controller_id", controller_id)
+        self._snapshot = snapshot
+        self._controller_id = controller_id
+        self._provenance = _freeze_refs("provenance", provenance, required=True)
+        self._states: dict[str, TransitionState] = {}
+        self._consumed_state_ids: set[str] = set()
+        self._receipts: dict[str, SufficiencyReceipt] = {}
+
+    def initial_state(self) -> TransitionState:
+        state = TransitionState._create(
+            controller_id=self._controller_id,
+            query_snapshot_id=self._snapshot.query_snapshot_id,
+            run_id=self._snapshot.run_id,
+            scope=self._snapshot.scope,
+            current_phase=CausalPhase.INTENT_READY,
+            base_index_revision=self._snapshot.base_index_revision,
+            index_generations=self._snapshot.index_generations,
+            query_only_fallback_used=False,
+            sequence_no=0,
+            previous_state_id=None,
+            provenance=tuple(
+                dict.fromkeys(
+                    (*self._provenance, f"query_snapshot:{self._snapshot.query_snapshot_id}")
+                )
+            ),
+        )
+        registered = self._states.setdefault(state.state_id, state)
+        return registered
+
+    def apply_model_action(
+        self,
+        state: TransitionState,
+        action: str,
+    ) -> TransitionDecision:
+        rejection = self._state_rejection(state, action)
+        if rejection is not None:
+            return rejection
+        if action in _CONTROLLER_OWNED_ACTIONS:
+            return self._reject(
+                state,
+                action,
+                ErrorCode.SUFFICIENCY_FAILED
+                if action == "answer_compose"
+                else ErrorCode.INVALID_PHASE_TRANSITION,
+                "model actions cannot invoke controller-owned transitions",
+            )
+        decision = validate_phase_transition(state.current_phase, action)
+        if not decision.allowed or decision.next_phase is None:
+            return decision
+        return self._commit_transition(state, action, decision.next_phase)
+
+    def apply_query_only_fallback(
+        self,
+        state: TransitionState,
+    ) -> TransitionDecision:
+        action = "query_only_fallback"
+        rejection = self._state_rejection(state, action)
+        if rejection is not None:
+            return rejection
+        if state.query_only_fallback_used:
+            return self._reject(
+                state,
+                action,
+                ErrorCode.INVALID_PHASE_TRANSITION,
+                "query-only fallback budget was already used for this query",
+            )
+        target = _TRANSITIONS.get((state.current_phase, action))
+        if target is None:
+            return self._reject(
+                state,
+                action,
+                ErrorCode.INVALID_PHASE_TRANSITION,
+                "query-only fallback is not available from the current phase",
+            )
+        return self._commit_transition(
+            state,
+            action,
+            target,
+            query_only_fallback_used=True,
+        )
+
+    def record_sufficiency(
+        self,
+        state: TransitionState,
+        *,
+        passed: bool,
+        reason_code: str,
+        evidence_refs: tuple[str, ...],
+        claim_audit_digest: str,
+        final_gate_digest: str,
+        decided_at: datetime,
+    ) -> tuple[TransitionDecision, SufficiencyReceipt | None]:
+        if not isinstance(state, TransitionState):
+            rejection = self._state_rejection(state, "sufficiency_decision")
+            assert rejection is not None
+            return rejection, None
+        action = (
+            "sufficiency_decision_once"
+            if state.current_phase is CausalPhase.MEDIA_ANALYZE
+            else "sufficiency_decision"
+        )
+        rejection = self._state_rejection(state, action)
+        if rejection is not None:
+            return rejection, None
+        target = _TRANSITIONS.get((state.current_phase, action))
+        if target is None:
+            return (
+                self._reject(
+                    state,
+                    action,
+                    ErrorCode.INVALID_PHASE_TRANSITION,
+                    "sufficiency can only be recorded at a controller decision boundary",
+                ),
+                None,
+            )
+        next_state = self._next_state(state, action, target)
+        receipt = SufficiencyReceipt._create(
+            controller_id=self._controller_id,
+            query_snapshot_id=self._snapshot.query_snapshot_id,
+            run_id=self._snapshot.run_id,
+            scope=self._snapshot.scope,
+            base_index_revision=self._snapshot.base_index_revision,
+            index_generations=self._snapshot.index_generations,
+            transition_state_id=next_state.state_id,
+            decision_phase=target,
+            passed=passed,
+            reason_code=reason_code,
+            evidence_refs=evidence_refs,
+            claim_audit_digest=claim_audit_digest,
+            final_gate_digest=final_gate_digest,
+            decided_at=decided_at,
+            provenance=tuple(
+                dict.fromkeys((*self._provenance, "sufficiency-policy:v1"))
+            ),
+        )
+        decision = self._register_transition(state, action, next_state)
+        self._receipts[receipt.receipt_id] = receipt
+        return decision, receipt
+
+    def compose_answer(
+        self,
+        state: TransitionState,
+        receipt: SufficiencyReceipt,
+    ) -> TransitionDecision:
+        action = "answer_compose"
+        rejection = self._state_rejection(state, action)
+        if rejection is not None:
+            return rejection
+        target = _TRANSITIONS.get((state.current_phase, action))
+        if target is None:
+            return self._reject(
+                state,
+                action,
+                ErrorCode.SUFFICIENCY_FAILED,
+                "answer composition is not available from the current phase",
+            )
+        if (
+            not isinstance(receipt, SufficiencyReceipt)
+            or self._receipts.get(receipt.receipt_id) is not receipt
+        ):
+            return self._reject(
+                state,
+                action,
+                ErrorCode.SUFFICIENCY_FAILED,
+                "answer composition requires a controller-issued sufficiency receipt",
+            )
+        if (
+            not receipt.passed
+            or receipt.controller_id != self._controller_id
+            or receipt.query_snapshot_id != self._snapshot.query_snapshot_id
+            or receipt.run_id != self._snapshot.run_id
+            or receipt.scope != self._snapshot.scope
+            or receipt.base_index_revision != self._snapshot.base_index_revision
+            or receipt.index_generations != self._snapshot.index_generations
+            or receipt.transition_state_id != state.state_id
+            or receipt.decision_phase is not state.current_phase
+        ):
+            return self._reject(
+                state,
+                action,
+                ErrorCode.SUFFICIENCY_FAILED,
+                "sufficiency receipt is failed, stale, or bound to another query state",
+            )
+        return self._commit_transition(state, action, target)
+
+    def _state_rejection(
+        self,
+        state: object,
+        action: str,
+    ) -> TransitionDecision | None:
+        if not isinstance(state, TransitionState):
+            return TransitionDecision(
+                current_phase=CausalPhase.UNRESOLVED,
+                action=action,
+                allowed=False,
+                next_phase=None,
+                error_code=ErrorCode.INVALID_PHASE_TRANSITION,
+                reason="transition state was not issued by this controller",
+            )
+        if self._states.get(state.state_id) is not state:
+            return self._reject(
+                state,
+                action,
+                ErrorCode.INVALID_PHASE_TRANSITION,
+                "transition state was not issued by this controller",
+            )
+        if state.state_id in self._consumed_state_ids:
+            return self._reject(
+                state,
+                action,
+                ErrorCode.INVALID_PHASE_TRANSITION,
+                "transition state was already consumed",
+            )
+        return None
+
+    @staticmethod
+    def _reject(
+        state: TransitionState,
+        action: str,
+        error_code: ErrorCode,
+        reason: str,
+    ) -> TransitionDecision:
+        return TransitionDecision(
+            current_phase=state.current_phase,
+            action=action,
+            allowed=False,
+            next_phase=None,
+            error_code=error_code,
+            reason=reason,
+        )
+
+    def _next_state(
+        self,
+        state: TransitionState,
+        action: str,
+        target: CausalPhase,
+        *,
+        query_only_fallback_used: bool | None = None,
+    ) -> TransitionState:
+        return TransitionState._create(
+            controller_id=self._controller_id,
+            query_snapshot_id=self._snapshot.query_snapshot_id,
+            run_id=self._snapshot.run_id,
+            scope=self._snapshot.scope,
+            current_phase=target,
+            base_index_revision=self._snapshot.base_index_revision,
+            index_generations=self._snapshot.index_generations,
+            query_only_fallback_used=(
+                state.query_only_fallback_used
+                if query_only_fallback_used is None
+                else query_only_fallback_used
+            ),
+            sequence_no=state.sequence_no + 1,
+            previous_state_id=state.state_id,
+            provenance=tuple(
+                dict.fromkeys((*state.provenance, f"transition:{action}"))
+            ),
+        )
+
+    def _register_transition(
+        self,
+        state: TransitionState,
+        action: str,
+        next_state: TransitionState,
+    ) -> TransitionDecision:
+        self._consumed_state_ids.add(state.state_id)
+        self._states[next_state.state_id] = next_state
+        return TransitionDecision(
+            current_phase=state.current_phase,
+            action=action,
+            allowed=True,
+            next_phase=next_state.current_phase,
+            error_code=None,
+            reason="transition allowed by controller-owned one-shot state",
+            next_state=next_state,
+        )
+
+    def _commit_transition(
+        self,
+        state: TransitionState,
+        action: str,
+        target: CausalPhase,
+        *,
+        query_only_fallback_used: bool | None = None,
+    ) -> TransitionDecision:
+        next_state = self._next_state(
+            state,
+            action,
+            target,
+            query_only_fallback_used=query_only_fallback_used,
+        )
+        return self._register_transition(state, action, next_state)
+
+
 CAUSAL_SCHEMA_DIGEST = sha256_digest(
     {
         "version": CAUSAL_SCHEMA_VERSION,
         "roles": tuple(role.value for role in CausalRole),
         "phases": tuple(phase.value for phase in CausalPhase),
-        "transition_actors": tuple(actor.value for actor in TransitionActor),
         "transitions": tuple(
             sorted((current.value, action, target.value) for (current, action), target in _TRANSITIONS.items())
         ),
-        "controller_owned_actions": (
-            "sufficiency_decision",
-            "sufficiency_decision_once",
-            "answer_compose",
-        ),
+        "controller_owned_actions": tuple(sorted(_CONTROLLER_OWNED_ACTIONS)),
         "shared_fallback_action": "query_only_fallback",
+        "transition_state_fields": tuple(TransitionState.__dataclass_fields__),
+        "sufficiency_receipt_fields": tuple(SufficiencyReceipt.__dataclass_fields__),
+        "transition_state_rule": "controller_registered_and_consumed_once",
+        "answer_compose_rule": "matching_controller_issued_sufficiency_receipt",
         "canonical_tool_aliases": dict(CANONICAL_TOOL_ALIASES),
         "required_success_fields": {
             role.value: tuple(sorted(fields))
@@ -951,9 +1456,10 @@ __all__ = [
     "PolicySnapshot",
     "QueryRequest",
     "QuerySnapshot",
-    "TransitionActor",
-    "TransitionContext",
+    "CausalTransitionController",
+    "SufficiencyReceipt",
     "TransitionDecision",
+    "TransitionState",
     "VisibilityScope",
     "build_query_snapshot",
     "resolve_canonical_tool_name",

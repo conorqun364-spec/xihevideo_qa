@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 from dataclasses import FrozenInstanceError, fields, replace
 from datetime import datetime, timezone
 
@@ -10,6 +11,7 @@ from xihevideo_causal_qa.services import index_manifest_contracts as index_contr
 from xihevideo_causal_qa.services.index_manifest_contracts import (
     BaseIndexRevision,
     BaseIndexStatus,
+    INDEX_SCHEMA_VERSION,
     IndexManifest,
     IndexManifestStatus,
     IndexPublishStatus,
@@ -131,6 +133,10 @@ def test_ready_record_requires_ready_matching_manifest() -> None:
     assert exc_info.value.code is ErrorCode.INDEX_NOT_READY
 
 
+def test_index_contract_version_tracks_manifest_cas_upgrade() -> None:
+    assert INDEX_SCHEMA_VERSION == "1.1.0"
+
+
 def test_online_visibility_requires_an_actively_published_manifest() -> None:
     with pytest.raises(IndexVisibilityError) as exc_info:
         validate_index_visibility(make_record(), make_manifest())
@@ -218,6 +224,25 @@ def test_manifest_requires_full_generation_health_match() -> None:
     assert "dimension_mismatch" in validation.issues
 
 
+def test_query_embedding_contract_is_derived_from_an_active_manifest() -> None:
+    assert hasattr(index_contracts, "build_query_embedding_contract")
+    active_manifest = make_manifest(
+        status=IndexManifestStatus.READY,
+        publish_status=IndexPublishStatus.ACTIVE,
+        published_at=datetime(2026, 9, 5, 1, 2, tzinfo=timezone.utc),
+    )
+
+    contract = index_contracts.build_query_embedding_contract(active_manifest)
+
+    assert contract.manifest_id == active_manifest.manifest_id
+    assert contract.manifest_digest == active_manifest.digest()
+    assert contract.base_index_revision == active_manifest.base_index_revision
+    assert contract.index_generation == active_manifest.index_generation
+
+    with pytest.raises(IndexVisibilityError):
+        index_contracts.build_query_embedding_contract(make_manifest())
+
+
 def test_manifest_validation_rejects_entry_location_scope_and_status_mismatch() -> None:
     validation = validate_manifest_integrity(
         make_manifest(status=IndexManifestStatus.VALIDATING),
@@ -255,6 +280,49 @@ def make_receipt(**overrides: object) -> ManifestValidationReceipt:
     }
     values.update(overrides)
     return ManifestValidationReceipt.create(**values)
+
+
+def make_validated_publication(
+    *,
+    manifest_id: str = "manifest-2",
+    generation: str = "generation-2",
+    embedding_record_id: str = "embedding-2",
+    vector_entry_id: str = "entry-2",
+    primary_key: str = "vector-2",
+) -> tuple[IndexManifest, MilvusGenerationSnapshot, ManifestValidationReceipt]:
+    manifest = make_manifest(
+        manifest_id=manifest_id,
+        base_index_revision="base-2",
+        index_generation=generation,
+        status=IndexManifestStatus.VALIDATING,
+    )
+    snapshot = make_snapshot(
+        base_index_revision="base-2",
+        index_generation=generation,
+    )
+    receipt = validate_manifest_integrity(
+        manifest,
+        (
+            make_record(
+                embedding_record_id=embedding_record_id,
+                vector_primary_key=primary_key,
+                base_index_revision="base-2",
+                index_generation=generation,
+            ),
+        ),
+        (
+            make_entry(
+                vector_index_entry_id=vector_entry_id,
+                embedding_record_id=embedding_record_id,
+                primary_key=primary_key,
+                base_index_revision="base-2",
+                index_generation=generation,
+            ),
+        ),
+        snapshot,
+    )
+    assert receipt.ready
+    return manifest, snapshot, receipt
 
 
 def test_base_index_cas_conflict_preserves_previous_pointer() -> None:
@@ -311,24 +379,36 @@ def test_base_index_cas_requires_success_receipts_for_every_manifest() -> None:
         predecessor="base-1",
         provenance=("publisher:base-2",),
     )
+    manifest_2, snapshot_2, receipt_2 = make_validated_publication()
+    manifest_3, snapshot_3, receipt_3 = make_validated_publication(
+        manifest_id="manifest-3",
+        generation="generation-3",
+        embedding_record_id="embedding-3",
+        vector_entry_id="entry-3",
+        primary_key="vector-3",
+    )
 
     missing = compare_and_swap_active_index(
         current,
         "base-1",
         candidate,
-        (make_receipt(),),
+        (receipt_2,),
+        manifests={manifest_2.manifest_id: manifest_2},
+        snapshots={manifest_2.manifest_id: snapshot_2},
     )
     complete = compare_and_swap_active_index(
         current,
         "base-1",
         candidate,
-        (
-            make_receipt(),
-            make_receipt(
-                manifest_id="manifest-3",
-                index_generation="generation-3",
-            ),
-        ),
+        (receipt_2, receipt_3),
+        manifests={
+            manifest_2.manifest_id: manifest_2,
+            manifest_3.manifest_id: manifest_3,
+        },
+        snapshots={
+            manifest_2.manifest_id: snapshot_2,
+            manifest_3.manifest_id: snapshot_3,
+        },
     )
 
     assert not missing.published
@@ -337,3 +417,101 @@ def test_base_index_cas_requires_success_receipts_for_every_manifest() -> None:
     assert complete.published
     assert complete.active_revision is not None
     assert complete.active_revision.status is BaseIndexStatus.ACTIVE
+
+
+def test_base_index_cas_rejects_synthetic_receipt_digests() -> None:
+    current = BaseIndexRevision(
+        base_index_revision="base-1",
+        scope=make_scope(),
+        required_manifest_ids=("manifest-1",),
+        index_generations=("generation-1",),
+        canonical_evidence_revision="evidence-revision-1",
+        coverage_digest="sha256:coverage-1",
+        status=BaseIndexStatus.ACTIVE,
+        predecessor=None,
+        provenance=("publisher:base-1",),
+    )
+    candidate = BaseIndexRevision(
+        base_index_revision="base-2",
+        scope=make_scope(),
+        required_manifest_ids=("manifest-2",),
+        index_generations=("generation-2",),
+        canonical_evidence_revision="evidence-revision-2",
+        coverage_digest="sha256:coverage-2",
+        status=BaseIndexStatus.STAGED,
+        predecessor="base-1",
+        provenance=("publisher:base-2",),
+    )
+
+    result = compare_and_swap_active_index(
+        current,
+        "base-1",
+        candidate,
+        (make_receipt(),),
+    )
+
+    assert not result.published
+    assert result.active_revision is current
+    assert result.error_code is ErrorCode.INDEX_NOT_READY
+
+
+def test_base_index_cas_verifies_receipts_against_actual_artifacts() -> None:
+    parameters = inspect.signature(compare_and_swap_active_index).parameters
+    assert {"manifests", "snapshots"}.issubset(parameters)
+
+    current = BaseIndexRevision(
+        base_index_revision="base-1",
+        scope=make_scope(),
+        required_manifest_ids=("manifest-1",),
+        index_generations=("generation-1",),
+        canonical_evidence_revision="evidence-revision-1",
+        coverage_digest="sha256:coverage-1",
+        status=BaseIndexStatus.ACTIVE,
+        predecessor=None,
+        provenance=("publisher:base-1",),
+    )
+    candidate = BaseIndexRevision(
+        base_index_revision="base-2",
+        scope=make_scope(),
+        required_manifest_ids=("manifest-2",),
+        index_generations=("generation-2",),
+        canonical_evidence_revision="evidence-revision-2",
+        coverage_digest="sha256:coverage-2",
+        status=BaseIndexStatus.STAGED,
+        predecessor="base-1",
+        provenance=("publisher:base-2",),
+    )
+    manifest, snapshot, receipt = make_validated_publication()
+
+    published = compare_and_swap_active_index(
+        current,
+        "base-1",
+        candidate,
+        (receipt,),
+        manifests={manifest.manifest_id: manifest},
+        snapshots={manifest.manifest_id: snapshot},
+    )
+    stale_manifest = compare_and_swap_active_index(
+        current,
+        "base-1",
+        candidate,
+        (receipt,),
+        manifests={manifest.manifest_id: replace(manifest, content_digest="sha256:changed")},
+        snapshots={manifest.manifest_id: snapshot},
+    )
+    stale_snapshot = compare_and_swap_active_index(
+        current,
+        "base-1",
+        candidate,
+        (receipt,),
+        manifests={manifest.manifest_id: manifest},
+        snapshots={
+            manifest.manifest_id: replace(snapshot, content_digest="sha256:changed")
+        },
+    )
+
+    assert published.published
+    assert not stale_manifest.published
+    assert stale_manifest.error_code is ErrorCode.INDEX_NOT_READY
+    assert not stale_snapshot.published
+    assert stale_snapshot.error_code is ErrorCode.INDEX_NOT_READY

@@ -15,7 +15,7 @@ from xihevideo_causal_qa.services.revision_contracts import (
 )
 
 
-RETRIEVAL_SCHEMA_VERSION = "1.0.0"
+RETRIEVAL_SCHEMA_VERSION = "1.1.0"
 _FORBIDDEN_VECTOR_FIELDS = frozenset(
     {"vector", "embedding", "vector_json", "vector_bytes", "embedding_payload"}
 )
@@ -60,6 +60,86 @@ class EffectiveEmbeddingPolicy(str, Enum):
     SKIP_EMBEDDING = "skip_embedding"
     EMBEDDING_REQUIRED = "embedding_required"
     UNAVAILABLE = "unavailable"
+
+
+def _query_embedding_contract_id(payload: Mapping[str, Any]) -> str:
+    digest = sha256_digest(payload)
+    return f"query-embedding-contract-{digest.split(':', 1)[1][:24]}"
+
+
+@dataclass(frozen=True, slots=True)
+class QueryEmbeddingContract:
+    query_embedding_contract_id: str
+    manifest_id: str
+    manifest_digest: str
+    scope: ScopeContext
+    channel: str
+    model_id: str
+    model_version: str
+    dimension: int
+    normalization: str
+    metric: str
+    similarity_contract_id: str
+    index_generation: str
+    base_index_revision: str
+    provenance: tuple[str, ...]
+
+    @classmethod
+    def create(cls, **values: Any) -> "QueryEmbeddingContract":
+        payload = dict(values)
+        return cls(
+            query_embedding_contract_id=_query_embedding_contract_id(payload),
+            **payload,
+        )
+
+    def __post_init__(self) -> None:
+        for name in (
+            "query_embedding_contract_id",
+            "manifest_id",
+            "manifest_digest",
+            "channel",
+            "model_id",
+            "model_version",
+            "normalization",
+            "metric",
+            "similarity_contract_id",
+            "index_generation",
+            "base_index_revision",
+        ):
+            _require_text(name, getattr(self, name))
+        if not isinstance(self.scope, ScopeContext):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "query embedding contracts require a typed revision scope",
+            )
+        if (
+            isinstance(self.dimension, bool)
+            or not isinstance(self.dimension, int)
+            or self.dimension <= 0
+        ):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "query embedding contract dimension must be positive",
+            )
+        object.__setattr__(self, "provenance", _freeze_provenance(self.provenance))
+        payload = {
+            name: getattr(self, name)
+            for name in self.__dataclass_fields__
+            if name != "query_embedding_contract_id"
+        }
+        expected_id = _query_embedding_contract_id(payload)
+        if self.query_embedding_contract_id != expected_id:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "query embedding contract identity does not match its contents",
+                details={
+                    "expected_contract_id": expected_id,
+                    "actual_contract_id": self.query_embedding_contract_id,
+                },
+            )
+
+    def digest(self) -> str:
+        return sha256_digest(self)
 
 
 @dataclass(frozen=True, slots=True)
@@ -506,6 +586,7 @@ class EmbeddingDecision:
     span: GlobalTimeSpan
     base_index_revision: str
     index_generations: tuple[str, ...]
+    query_embedding_contract_ids: tuple[str, ...]
     retrieval_seed_ids: tuple[str, ...]
     adaptive_candidate_policy_id: str
     provenance: tuple[str, ...]
@@ -560,7 +641,21 @@ class EmbeddingDecision:
                 ErrorCode.CONTRACT_INVALID,
                 "retrieval_seed_ids must contain only non-empty identifiers",
             )
+        query_embedding_contract_ids = tuple(self.query_embedding_contract_ids)
+        if any(
+            not isinstance(item, str) or not item.strip()
+            for item in query_embedding_contract_ids
+        ):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "query_embedding_contract_ids must contain only non-empty identifiers",
+            )
         object.__setattr__(self, "index_generations", index_generations)
+        object.__setattr__(
+            self,
+            "query_embedding_contract_ids",
+            query_embedding_contract_ids,
+        )
         object.__setattr__(self, "retrieval_seed_ids", retrieval_seed_ids)
         object.__setattr__(self, "provenance", _freeze_provenance(self.provenance))
 
@@ -578,6 +673,9 @@ RETRIEVAL_SCHEMA_DIGEST = sha256_digest(
     {
         "version": RETRIEVAL_SCHEMA_VERSION,
         "embedding_record_fields": tuple(EmbeddingRecord.__dataclass_fields__),
+        "query_embedding_contract_fields": tuple(
+            QueryEmbeddingContract.__dataclass_fields__
+        ),
         "seed_fields": tuple(RetrievalSeedSpan.__dataclass_fields__),
         "provider_hit_fields": tuple(ProviderRetrievalHit.__dataclass_fields__),
         "retrieval_hit_fields": tuple(RetrievalHit.__dataclass_fields__),
@@ -586,7 +684,9 @@ RETRIEVAL_SCHEMA_DIGEST = sha256_digest(
         "effective_policies": tuple(item.value for item in EffectiveEmbeddingPolicy),
         "dynamic_threshold_formula": "max(absolute_score_floor,best_score*relative_score_ratio)",
         "provider_branch_identity": "assigned_by_embedding_retrieval_service",
-        "query_channel_contract_rule": "one immutable embedding signature per channel",
+        "query_channel_contract_rule": (
+            "controller_manifest_contract_precedes_provider_hits"
+        ),
     }
 )
 
@@ -601,6 +701,7 @@ __all__ = [
     "EmbeddingRecordStatus",
     "EligibilitySelection",
     "ProviderRetrievalHit",
+    "QueryEmbeddingContract",
     "RETRIEVAL_SCHEMA_DIGEST",
     "RETRIEVAL_SCHEMA_VERSION",
     "RequestedEmbeddingPolicy",

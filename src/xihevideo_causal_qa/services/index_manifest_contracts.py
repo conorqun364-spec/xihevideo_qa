@@ -6,7 +6,11 @@ from enum import Enum
 from typing import Any, Mapping, Sequence
 
 from xihevideo_causal_qa.contracts import freeze_value, sha256_digest
-from xihevideo_causal_qa.retrieval.contracts import EmbeddingRecord, EmbeddingRecordStatus
+from xihevideo_causal_qa.retrieval.contracts import (
+    EmbeddingRecord,
+    EmbeddingRecordStatus,
+    QueryEmbeddingContract,
+)
 from xihevideo_causal_qa.runtime.errors import ContractError, ErrorCode
 from xihevideo_causal_qa.services.revision_contracts import (
     RevisionMismatchError,
@@ -15,7 +19,7 @@ from xihevideo_causal_qa.services.revision_contracts import (
 )
 
 
-INDEX_SCHEMA_VERSION = "1.0.0"
+INDEX_SCHEMA_VERSION = "1.1.0"
 
 
 def _require_text(name: str, value: str) -> None:
@@ -299,6 +303,45 @@ def validate_index_visibility(record: EmbeddingRecord, manifest: IndexManifest) 
             "embedding record is not visible through the requested manifest",
             details={"issues": tuple(mismatches)},
         )
+
+
+def build_query_embedding_contract(
+    manifest: IndexManifest,
+) -> QueryEmbeddingContract:
+    issues: list[str] = []
+    if manifest.status is not IndexManifestStatus.READY:
+        issues.append("manifest_not_ready")
+    if manifest.publish_status is not IndexPublishStatus.ACTIVE:
+        issues.append("manifest_not_active")
+    if manifest.load_status != "loaded":
+        issues.append("manifest_not_loaded")
+    if manifest.published_at is None:
+        issues.append("manifest_missing_published_at")
+    if manifest.expected_row_count != manifest.actual_row_count:
+        issues.append("manifest_row_count_mismatch")
+    if issues:
+        raise IndexVisibilityError(
+            ErrorCode.INDEX_NOT_READY,
+            "query embedding contracts require an active manifest",
+            details={"issues": tuple(issues)},
+        )
+    return QueryEmbeddingContract.create(
+        manifest_id=manifest.manifest_id,
+        manifest_digest=manifest.digest(),
+        scope=manifest.scope,
+        channel=manifest.channel,
+        model_id=manifest.model_id,
+        model_version=manifest.model_version,
+        dimension=manifest.dimension,
+        normalization=manifest.normalization,
+        metric=manifest.metric,
+        similarity_contract_id=manifest.similarity_contract_id,
+        index_generation=manifest.index_generation,
+        base_index_revision=manifest.base_index_revision,
+        provenance=tuple(
+            dict.fromkeys((*manifest.provenance, "index-controller:query-contract-v1"))
+        ),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -600,6 +643,9 @@ def compare_and_swap_active_index(
     expected_active_revision: str | None,
     candidate: BaseIndexRevision,
     validation_receipts: Sequence[ManifestValidationReceipt],
+    *,
+    manifests: Mapping[str, IndexManifest] | None = None,
+    snapshots: Mapping[str, MilvusGenerationSnapshot] | None = None,
 ) -> IndexPublishResult:
     current_id = current.base_index_revision if current is not None else None
     if current_id != expected_active_revision or candidate.predecessor != expected_active_revision:
@@ -628,9 +674,26 @@ def compare_and_swap_active_index(
             previous_revision=current,
             error_code=ErrorCode.INDEX_NOT_READY,
         )
+    manifest_map = dict(manifests or {})
+    snapshot_map = dict(snapshots or {})
+    required_manifest_ids = set(candidate.required_manifest_ids)
+    if (
+        set(manifest_map) != required_manifest_ids
+        or set(snapshot_map) != required_manifest_ids
+    ):
+        return IndexPublishResult(
+            published=False,
+            active_revision=current,
+            previous_revision=current,
+            error_code=ErrorCode.INDEX_NOT_READY,
+        )
     for receipt in receipts:
+        manifest = manifest_map[receipt.manifest_id]
+        snapshot = snapshot_map[receipt.manifest_id]
         try:
             validate_revision_scope(candidate.scope, receipt.scope)
+            validate_revision_scope(candidate.scope, manifest.scope)
+            validate_revision_scope(candidate.scope, snapshot.scope)
         except RevisionMismatchError:
             return IndexPublishResult(
                 published=False,
@@ -641,8 +704,22 @@ def compare_and_swap_active_index(
         if (
             not receipt.ready
             or receipt.issues
+            or manifest.manifest_id != receipt.manifest_id
+            or receipt.manifest_digest != manifest.digest()
+            or receipt.snapshot_digest != snapshot.digest()
             or receipt.base_index_revision != candidate.base_index_revision
             or receipt.index_generation not in candidate.index_generations
+            or manifest.base_index_revision != candidate.base_index_revision
+            or manifest.index_generation != receipt.index_generation
+            or snapshot.base_index_revision != candidate.base_index_revision
+            or snapshot.index_generation != receipt.index_generation
+            or manifest.status is not IndexManifestStatus.VALIDATING
+            or manifest.publish_status is not IndexPublishStatus.STAGED
+            or manifest.load_status != "loaded"
+            or manifest.validated_at is None
+            or manifest.expected_row_count != manifest.actual_row_count
+            or snapshot.row_count != manifest.actual_row_count
+            or not snapshot.queryable
         ):
             return IndexPublishResult(
                 published=False,
@@ -650,6 +727,31 @@ def compare_and_swap_active_index(
                 previous_revision=current,
                 error_code=ErrorCode.INDEX_NOT_READY,
             )
+        for field in (
+            "milvus_database",
+            "collection_name",
+            "partition_names",
+            "index_generation",
+            "schema_version",
+            "vector_field_name",
+            "filter_fields_digest",
+            "model_id",
+            "model_version",
+            "dimension",
+            "normalization",
+            "similarity_contract_id",
+            "metric",
+            "ann_index_type",
+            "ann_params",
+            "content_digest",
+        ):
+            if getattr(manifest, field) != getattr(snapshot, field):
+                return IndexPublishResult(
+                    published=False,
+                    active_revision=current,
+                    previous_revision=current,
+                    error_code=ErrorCode.INDEX_NOT_READY,
+                )
     active = replace(candidate, status=BaseIndexStatus.ACTIVE)
     return IndexPublishResult(
         published=True,
@@ -689,6 +791,7 @@ __all__ = [
     "ManifestValidationReceipt",
     "MilvusGenerationSnapshot",
     "VectorIndexEntry",
+    "build_query_embedding_contract",
     "compare_and_swap_active_index",
     "validate_index_visibility",
     "validate_manifest_integrity",
