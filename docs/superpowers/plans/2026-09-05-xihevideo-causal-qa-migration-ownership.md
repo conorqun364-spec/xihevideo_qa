@@ -1,0 +1,50 @@
+# XiheVideo Causal QA Migration Ownership
+
+**Date:** 2026-09-05
+
+**Repository:** `E:\code\my\_code\xihevideo_causal_qa`
+
+This document overrides migration file references in the imported phased plans.
+The imported architecture remains authoritative for behavior, while this file is
+authoritative for standalone package paths and database-change ownership.
+
+## Rules
+
+1. Published SQL migrations are immutable and loaded from
+   `src/xihevideo_causal_qa/migrations/` with `importlib.resources`.
+2. The migration runner owns only discovery, checksum validation, transaction
+   wrapping, and `schema_migrations`; phase workers never edit the runner to add
+   a migration.
+3. Every phase owns exactly one numbered SQL file or explicitly owns no schema.
+4. A phase may reference tables from an earlier migration but cannot recreate,
+   rename, or alter those tables without a new migration owned by that phase.
+5. Parallel phase branches have disjoint SQL files. Lexical discovery removes
+   the need for concurrent edits to a central registry.
+6. Tests must cover a clean database, repeated application, historical upgrade,
+   unknown applied versions, and checksum mismatch.
+7. SQLite is the local/test adapter. Production DDL remains PostgreSQL-oriented;
+   neither adapter may store float embedding arrays in metadata tables.
+
+## Version allocation
+
+| Migration | Owner | Tables and responsibility |
+|---|---|---|
+| `0001_contract_baseline.sql` | Phase 0 | Contract version catalog and fixture digests only |
+| No migration | Phase 1 | Tool specifications, facades, registry, health, and validation are schema-free |
+| `0002_media_timeline.sql` | Phase 3A | Original video revisions, active pointers, policy snapshots, PTS mappings, physical artifacts, leases |
+| `0003_agent_runtime.sql` | Phase 4A | Agent definitions/runs, append-only ledger, tool attempts, transcript and observation artifact references |
+| `0004_preprocessing.sql` | Phase 3B | Scan manifests, segment plans, processing shards, analysis windows, frame selections |
+| `0005_occurrences.sql` | Phase 3C | Action observations, evidence spans, occurrence revisions/members, canonical events |
+| `0006_vector_index.sql` | Phase 3D | Embedding records, index manifests, generation validation, active base-index pointers |
+| `0007_causal_query.sql` | Phase 2 | Query snapshots, query overlays, selected anchors, causal packets, sufficiency decisions |
+| `0008_scheduler.sql` | Phase 4B | Batch work items, resource leases, checkpoints, fairness state |
+| `0009_rollout.sql` | Phase 5 | Feature-flag rollout audit and release checkpoints only |
+
+## Current batch boundaries
+
+- Batch 0 may create this ownership document and revise plan paths only.
+- Batch 1 may add `0001_contract_baseline.sql` and the migration runner.
+- Batch 2 Phase 1 must not add or modify SQL migrations.
+- Batch 2 Phase 3A may add only `0002_media_timeline.sql`.
+- Batch 2 Phase 4A may add only `0003_agent_runtime.sql`.
+

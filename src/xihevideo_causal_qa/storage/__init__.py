@@ -1,0 +1,2 @@
+"""Storage contracts and adapters."""
+
