@@ -85,6 +85,32 @@ def make_context(
     return module.DefinitionContext(**values)
 
 
+def grant_tampered_sufficiency_authority(
+    module: ModuleType,
+    value: object,
+) -> None:
+    tool_field = "tools" if hasattr(value, "tools") else "allowed_tools"
+    object.__setattr__(
+        value,
+        tool_field,
+        tuple(
+            sorted(
+                (*getattr(value, tool_field), "check_causal_sufficiency")
+            )
+        ),
+    )
+    object.__setattr__(
+        value,
+        "allowed_roles",
+        tuple(
+            sorted(
+                (*value.allowed_roles, CausalRole.SUFFICIENCY),
+                key=lambda role: role.value,
+            )
+        ),
+    )
+
+
 @pytest.mark.parametrize("missing", ["name", "version", "definition_hash"])
 def test_definition_requires_name_version_and_hash(missing: str) -> None:
     module = definitions_module()
@@ -112,6 +138,39 @@ def test_definition_rejects_none_unknown_and_wildcard_tools() -> None:
         with pytest.raises(ValueError) as invalid_tool:
             make_definition(module, tools=tools)
         assert getattr(invalid_tool.value, "code", None) is ErrorCode.DEFINITION_INVALID
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {
+            "tools": (
+                "locate_video_candidates",
+                "check_causal_sufficiency",
+            ),
+            "allowed_roles": (
+                CausalRole.LOCALIZATION,
+                CausalRole.SUFFICIENCY,
+            ),
+        },
+        {
+            "allowed_roles": (
+                CausalRole.LOCALIZATION,
+                CausalRole.VERIFICATION,
+                CausalRole.SUFFICIENCY,
+            )
+        },
+    ],
+)
+def test_definition_rejects_controller_only_sufficiency_authority(
+    overrides: dict[str, object],
+) -> None:
+    module = definitions_module()
+
+    with pytest.raises(ValueError) as forbidden:
+        make_definition(module, **overrides)
+
+    assert getattr(forbidden.value, "code", None) is ErrorCode.DEFINITION_INVALID
 
 
 def test_definition_hash_is_canonical_and_tamper_evident() -> None:
@@ -283,6 +342,63 @@ def test_resolve_agent_definition_requires_the_context_permission_policy() -> No
     assert "permission_policy_out_of_context" in denied.value.details["reasons"]
 
 
+def test_resolution_rejects_tampered_controller_only_sufficiency_authority() -> None:
+    module = definitions_module()
+    definition = make_definition(module)
+    context = make_context(module, definitions=(definition,))
+    grant_tampered_sufficiency_authority(module, definition)
+    grant_tampered_sufficiency_authority(module, context)
+
+    with pytest.raises(ValueError) as denied:
+        module.resolve_agent_definition(
+            "video_qa_orchestrator",
+            "1.0.0",
+            context,
+        )
+
+    assert getattr(denied.value, "code", None) is ErrorCode.DEFINITION_INVALID
+    assert "controller_only_tool_forbidden" in denied.value.details["reasons"]
+    assert "controller_only_role_forbidden" in denied.value.details["reasons"]
+
+
+def test_registered_spawner_cannot_resolve_at_effective_max_depth() -> None:
+    module = definitions_module()
+    spawner = make_definition(module, can_spawn_child=True)
+    exhausted_context = make_context(
+        module,
+        definitions=(spawner,),
+        current_depth=2,
+        max_depth=2,
+    )
+
+    with pytest.raises(ValueError) as denied:
+        module.resolve_agent_definition(
+            "video_qa_orchestrator",
+            "1.0.0",
+            exhausted_context,
+        )
+
+    assert getattr(denied.value, "code", None) is ErrorCode.DEFINITION_INVALID
+    assert "child_spawn_depth_exhausted" in denied.value.details["reasons"]
+
+    non_spawner = make_definition(module, can_spawn_child=False)
+    allowed_context = make_context(
+        module,
+        definitions=(non_spawner,),
+        current_depth=2,
+        max_depth=2,
+    )
+
+    assert (
+        module.resolve_agent_definition(
+            "video_qa_orchestrator",
+            "1.0.0",
+            allowed_context,
+        )
+        is non_spawner
+    )
+
+
 @pytest.mark.parametrize(
     ("overrides", "expected_reason"),
     [
@@ -447,6 +563,27 @@ def test_child_definition_cannot_switch_permission_policy() -> None:
     assert not decision.allowed
     assert decision.error_code is ErrorCode.DEFINITION_INVALID
     assert "permission_policy_expansion" in decision.reasons
+
+
+def test_child_validation_rejects_tampered_controller_only_authority() -> None:
+    module = definitions_module()
+    parent = make_definition(module)
+    child = make_definition(
+        module,
+        name="verification",
+        can_spawn_child=False,
+        output_kind=module.AgentOutputKind.OBSERVATION,
+        is_child=True,
+    )
+    grant_tampered_sufficiency_authority(module, parent)
+    grant_tampered_sufficiency_authority(module, child)
+
+    decision = module.validate_child_definition(parent, child)
+
+    assert not decision.allowed
+    assert decision.error_code is ErrorCode.DEFINITION_INVALID
+    assert "controller_only_tool_forbidden" in decision.reasons
+    assert "controller_only_role_forbidden" in decision.reasons
 
 
 @pytest.mark.parametrize(
@@ -661,6 +798,43 @@ def test_real_legacy_builtin_agent_definitions_use_the_frozen_safe_matrix(
     assert definition.output_kind is module.AgentOutputKind.OBSERVATION
     assert not definition.permissions.has_authoritative_writes
     assert definition.definition_hash.startswith("sha256:")
+
+
+def test_legacy_adapter_rejects_unknown_compatibility_version() -> None:
+    module = definitions_module()
+    legacy = dict(LEGACY_BUILTIN_PAYLOADS[1])
+    expected_tools = LEGACY_CANONICAL_TOOLS["video-review"]
+    expected_roles = tuple(
+        sorted(
+            {module.TOOL_ROLE_BY_NAME[tool] for tool in expected_tools},
+            key=lambda role: role.value,
+        )
+    )
+    context = make_context(
+        module,
+        definitions=(),
+        phase=CausalPhase.ANCHOR_CONFIRM,
+        allowed_tools=expected_tools,
+        allowed_roles=expected_roles,
+        resource_budget={
+            "model_turns": 100,
+            "tokens": 4_096,
+            "tool_calls": 100,
+            "provider_cost": 10.0,
+            "media_bytes": 1_024,
+            "gpu_seconds": 100.0,
+            "wall_time_ms": 30_000,
+        },
+    )
+
+    with pytest.raises(ValueError) as invalid:
+        module.adapt_legacy_agent_definition(
+            legacy,
+            context,
+            version="legacy-v2",
+        )
+
+    assert getattr(invalid.value, "code", None) is ErrorCode.DEFINITION_INVALID
 
 
 @pytest.mark.parametrize(

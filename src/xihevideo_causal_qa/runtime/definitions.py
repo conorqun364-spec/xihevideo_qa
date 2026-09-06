@@ -33,6 +33,10 @@ class AgentPermissionMode(str, Enum):
     READ_ONLY = "read_only"
 
 
+CONTROLLER_ONLY_TOOL_NAMES = frozenset({"check_causal_sufficiency"})
+CONTROLLER_ONLY_ROLES = frozenset({CausalRole.SUFFICIENCY})
+
+
 TOOL_ROLE_BY_NAME: Mapping[str, CausalRole] = MappingProxyType(
     {
         "locate_video_candidates": CausalRole.LOCALIZATION,
@@ -42,7 +46,6 @@ TOOL_ROLE_BY_NAME: Mapping[str, CausalRole] = MappingProxyType(
         "refine_span_boundary": CausalRole.BOUNDARY_REFINEMENT,
         "retrieve_causal_evidence": CausalRole.CAUSAL_EVIDENCE,
         "search_temporal_evidence": CausalRole.CAUSAL_EVIDENCE,
-        "check_causal_sufficiency": CausalRole.SUFFICIENCY,
     }
 )
 
@@ -275,6 +278,11 @@ def _canonical_tool(name: object, *, field: str) -> str:
             "agent definitions may reference only frozen canonical tools or aliases",
             details={"field": field, "tool": tool_name},
         )
+    if canonical in CONTROLLER_ONLY_TOOL_NAMES:
+        _definition_error(
+            "controller-only tools cannot be granted to agents",
+            details={"field": field, "tool": canonical},
+        )
     if canonical not in TOOL_ROLE_BY_NAME:
         _definition_error(
             "canonical tool is missing a frozen causal role",
@@ -298,12 +306,18 @@ def _normalize_roles(values: object) -> tuple[CausalRole, ...]:
     roles: set[CausalRole] = set()
     for value in _as_items("allowed_roles", values, required=False):
         try:
-            roles.add(CausalRole(value))
+            role = CausalRole(value)
         except (TypeError, ValueError):
             _definition_error(
                 "allowed_roles contains an unknown causal role",
                 details={"role": value},
             )
+        if role in CONTROLLER_ONLY_ROLES:
+            _definition_error(
+                "controller-only roles cannot be granted to agents",
+                details={"role": role.value},
+            )
+        roles.add(role)
     return tuple(sorted(roles, key=lambda role: role.value))
 
 
@@ -772,11 +786,35 @@ def _budget_expands(
     return any(candidate[key] > ceiling[key] for key in RESOURCE_BUDGET_KEYS)
 
 
+def _controller_only_authority_issues(
+    tools: tuple[str, ...],
+    roles: tuple[CausalRole, ...],
+) -> tuple[str, ...]:
+    issues: set[str] = set()
+    if CONTROLLER_ONLY_TOOL_NAMES.intersection(tools):
+        issues.add("controller_only_tool_forbidden")
+    if CONTROLLER_ONLY_ROLES.intersection(roles):
+        issues.add("controller_only_role_forbidden")
+    return tuple(sorted(issues))
+
+
 def _definition_context_issues(
     definition: AgentDefinition,
     context: DefinitionContext,
 ) -> tuple[str, ...]:
     issues: set[str] = set()
+    issues.update(
+        _controller_only_authority_issues(
+            definition.tools,
+            definition.allowed_roles,
+        )
+    )
+    issues.update(
+        _controller_only_authority_issues(
+            context.allowed_tools,
+            context.allowed_roles,
+        )
+    )
     try:
         validate_revision_scope(context.scope, definition.scope)
     except ValueError:
@@ -793,6 +831,11 @@ def _definition_context_issues(
         issues.add("resource_budget_out_of_context")
     if definition.max_depth > context.max_depth or context.current_depth > definition.max_depth:
         issues.add("depth_out_of_context")
+    if definition.can_spawn_child and context.current_depth >= min(
+        definition.max_depth,
+        context.max_depth,
+    ):
+        issues.add("child_spawn_depth_exhausted")
     numeric_limits = (
         ("model_turns", definition.max_turns),
         ("tokens", definition.token_budget),
@@ -862,6 +905,16 @@ def resolve_agent_definition(
                 details={"error": str(exc)},
             )
 
+    context_authority_issues = _controller_only_authority_issues(
+        context.allowed_tools,
+        context.allowed_roles,
+    )
+    if context_authority_issues:
+        _definition_error(
+            "definition context grants controller-only authority",
+            details={"reasons": context_authority_issues},
+        )
+
     definition = next(
         (
             item
@@ -912,6 +965,12 @@ def validate_child_definition(
         _definition_error("parent and child must be AgentDefinition values")
 
     reasons: set[str] = set()
+    reasons.update(
+        _controller_only_authority_issues(parent.tools, parent.allowed_roles)
+    )
+    reasons.update(
+        _controller_only_authority_issues(child.tools, child.allowed_roles)
+    )
     if not parent.can_spawn_child:
         reasons.add("parent_spawn_forbidden")
     if not child.is_child:
@@ -968,6 +1027,15 @@ def adapt_legacy_agent_definition(
         _definition_error("legacy AgentService definition must be a mapping")
     if not isinstance(context, DefinitionContext):
         _definition_error("legacy adapter requires a DefinitionContext")
+    requested_version = _require_text("version", version)
+    if requested_version != LEGACY_AGENT_DEFINITION_VERSION:
+        _definition_error(
+            "legacy AgentService definition version is not supported",
+            details={
+                "version": requested_version,
+                "supported_version": LEGACY_AGENT_DEFINITION_VERSION,
+            },
+        )
     agent_name = _normalize_agent_name(
         legacy.get("agentType", legacy.get("agent_type"))
     )
@@ -1046,7 +1114,7 @@ def adapt_legacy_agent_definition(
     source = str(legacy.get("source") or "legacy-agent-service").strip()
     definition = AgentDefinition.create(
         name=agent_name,
-        version=version,
+        version=requested_version,
         description=legacy.get("description") or "Legacy AgentService worker.",
         model_id=legacy.get("model") or "agent-runtime",
         model_version=legacy.get("modelVersion", legacy.get("model_version", "legacy")),
@@ -1089,6 +1157,10 @@ AGENT_DEFINITION_SCHEMA_SNAPSHOT: Mapping[str, object] = freeze_value(
         "context_fields": tuple(DefinitionContext.__dataclass_fields__),
         "decision_fields": tuple(DefinitionDecision.__dataclass_fields__),
         "resource_budget_keys": tuple(sorted(RESOURCE_BUDGET_KEYS)),
+        "controller_only_tools": tuple(sorted(CONTROLLER_ONLY_TOOL_NAMES)),
+        "controller_only_roles": tuple(
+            sorted(role.value for role in CONTROLLER_ONLY_ROLES)
+        ),
         "tool_roles": {
             name: role.value for name, role in sorted(TOOL_ROLE_BY_NAME.items())
         },
@@ -1111,6 +1183,8 @@ __all__ = [
     "AGENT_DEFINITION_SCHEMA_SNAPSHOT",
     "AGENT_DEFINITION_SCHEMA_VERSION",
     "BUILTIN_AGENT_DEFINITION_VERSION",
+    "CONTROLLER_ONLY_ROLES",
+    "CONTROLLER_ONLY_TOOL_NAMES",
     "LEGACY_AGENT_COMPATIBILITY_MATRIX",
     "LEGACY_AGENT_DEFINITION_VERSION",
     "AgentDefinition",
