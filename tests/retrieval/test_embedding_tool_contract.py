@@ -27,6 +27,16 @@ class UnavailablePort(RecordingPort):
         raise ConnectionError("Milvus unavailable")
 
 
+class AllBranchesUnavailablePort(RecordingPort):
+    def search_query(self, snapshot, policy):
+        self.query_calls += 1
+        raise ConnectionError("query branch unavailable")
+
+    def search_seed(self, snapshot, seed, policy):
+        self.seed_calls += 1
+        raise TimeoutError("seed branch unavailable")
+
+
 def make_facade(port: RecordingPort, *, with_seed: bool = True):
     snapshot = make_snapshot()
     service, observation_authority, seed_authority = make_service(port, snapshot)
@@ -145,3 +155,25 @@ def test_embedding_output_is_candidate_only_and_unavailable_is_a_gap() -> None:
     assert result.decision.effective_policy is EffectiveEmbeddingPolicy.UNAVAILABLE
     assert result.gap_reasons == ("query_branch:ConnectionError",)
     assert not ({"confirmed", "causal_edge", "event_status", "answer"} & set(CandidateSpan.__dataclass_fields__))
+
+
+def test_embedding_policy_is_unavailable_when_query_and_all_seed_branches_fail() -> None:
+    port = AllBranchesUnavailablePort()
+    facade, context, seed = make_facade(port)
+
+    result = facade.expand_similar_occurrences(
+        ExpansionRequest(
+            request_id="expand-all-failed",
+            retrieval_seed_ids=(seed.retrieval_seed_id,),
+        ),
+        context,
+    )
+
+    assert result.decision.effective_policy is EffectiveEmbeddingPolicy.UNAVAILABLE
+    assert result.decision.reason_code == "all_embedding_branches_failed"
+    assert result.query_branch_status == "failed"
+    assert result.seed_branch_status == "failed"
+    assert result.gap_reasons == (
+        "query_branch:ConnectionError",
+        f"seed_branch:{seed.retrieval_seed_id}:TimeoutError",
+    )

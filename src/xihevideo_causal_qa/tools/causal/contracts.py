@@ -7,7 +7,11 @@ from typing import Any, Mapping
 
 from xihevideo_causal_qa.contracts import freeze_value
 from xihevideo_causal_qa.contracts.authority_root import Phase0AuthorityRoot
-from xihevideo_causal_qa.query.causal.contracts import BoundaryPrecision, QuerySnapshot
+from xihevideo_causal_qa.query.causal.contracts import (
+    BoundaryPrecision,
+    QuerySnapshot,
+    resolve_canonical_tool_name,
+)
 from xihevideo_causal_qa.retrieval.contracts import (
     LocalizationObservationAuthority,
     LocalizationSeedAuthority,
@@ -65,6 +69,63 @@ def _freeze_refs(name: str, values: tuple[str, ...], *, required: bool = True) -
     return refs
 
 
+def _canonicalize_provider_versions(
+    values: Mapping[str, str],
+) -> Mapping[str, str]:
+    canonical: dict[str, str] = {}
+    for name, version in values.items():
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or not isinstance(version, str)
+            or not version.strip()
+        ):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "provider versions must be explicit",
+            )
+        try:
+            canonical_name = resolve_canonical_tool_name(name)
+        except ContractError as exc:
+            if exc.code is not ErrorCode.UNKNOWN_TOOL_ALIAS:
+                raise
+            canonical_name = name
+        existing = canonical.get(canonical_name)
+        if existing is not None and existing != version:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "canonical tool and alias provider versions conflict",
+                details={"canonical_name": canonical_name},
+            )
+        canonical[canonical_name] = version
+    return freeze_value(canonical)
+
+
+def _technical_error(
+    status: ExecutionStatus,
+    reason_code: str,
+) -> Mapping[str, Any] | None:
+    if status is ExecutionStatus.NOT_INDEXED:
+        error_code = ErrorCode.INDEX_NOT_READY
+        retryable = True
+    elif status in {
+        ExecutionStatus.PROVIDER_UNAVAILABLE,
+        ExecutionStatus.FAILED_RETRYABLE,
+    }:
+        error_code = ErrorCode.PROVIDER_UNAVAILABLE
+        retryable = True
+    elif status is ExecutionStatus.FAILED_TERMINAL:
+        error_code = ErrorCode.OBSERVATION_INVALID
+        retryable = False
+    else:
+        return None
+    return {
+        "error_code": error_code.value,
+        "reason_code": reason_code,
+        "retryable": retryable,
+    }
+
+
 @dataclass(frozen=True, slots=True)
 class TrustedQueryContext:
     snapshot: QuerySnapshot
@@ -112,26 +173,21 @@ class TrustedQueryContext:
                 ErrorCode.CONTRACT_INVALID,
                 "trusted context requires a root-issued seed authority",
             )
-        tool_names = frozenset(self.allowed_tool_names)
+        tool_names = frozenset(
+            resolve_canonical_tool_name(name)
+            for name in self.allowed_tool_names
+        )
         locator_roles = frozenset(self.allowed_locator_roles)
         if any(not isinstance(value, str) or not value.strip() for value in tool_names):
             raise ContractError(ErrorCode.CONTRACT_INVALID, "allowed tool names must be non-empty")
         if any(not isinstance(value, str) or not value.strip() for value in locator_roles):
             raise ContractError(ErrorCode.CONTRACT_INVALID, "allowed locator roles must be non-empty")
-        versions = dict(self.provider_versions)
-        if any(
-            not isinstance(key, str)
-            or not key.strip()
-            or not isinstance(value, str)
-            or not value.strip()
-            for key, value in versions.items()
-        ):
-            raise ContractError(ErrorCode.CONTRACT_INVALID, "provider versions must be explicit")
+        versions = _canonicalize_provider_versions(self.provider_versions)
         if self.created_at.tzinfo is None:
             raise ContractError(ErrorCode.CONTRACT_INVALID, "trusted context time must be aware")
         object.__setattr__(self, "allowed_tool_names", tool_names)
         object.__setattr__(self, "allowed_locator_roles", locator_roles)
-        object.__setattr__(self, "provider_versions", freeze_value(versions))
+        object.__setattr__(self, "provider_versions", versions)
 
     @property
     def scope(self) -> ScopeContext:
@@ -282,15 +338,29 @@ class VerificationAggregate:
         object.__setattr__(self, "provenance", _freeze_refs("provenance", self.provenance))
 
     def to_observation(self) -> Mapping[str, Any]:
+        gaps = self.gaps or (
+            ()
+            if self.status is ExecutionStatus.SUCCEEDED
+            else (f"verification_status:{self.status.value}",)
+        )
         return {
             "status": self.status.value,
+            "query_snapshot_id": self.query_snapshot_id,
+            "scope": self.scope,
             "verification_aggregate": {
                 "candidate_id": self.candidate_id,
                 "event_status": self.event_status,
                 "event_fields": self.event_fields,
                 "conflicts": self.conflicts,
             },
-            "coverage": {"complete": self.coverage_complete, "gaps": self.gaps},
+            "coverage": {
+                "complete": (
+                    self.status is ExecutionStatus.SUCCEEDED
+                    and self.coverage_complete
+                    and not gaps
+                ),
+                "gaps": gaps,
+            },
             "provenance": self.provenance,
             "source_refs": self.evidence_refs,
         }
@@ -318,8 +388,10 @@ class BoundaryRefinementResult:
         object.__setattr__(self, "provenance", _freeze_refs("provenance", self.provenance))
 
     def to_observation(self) -> Mapping[str, Any]:
-        return {
+        observation: dict[str, Any] = {
             "status": self.status.value,
+            "query_snapshot_id": self.query_snapshot_id,
+            "scope": self.scope,
             "boundary_refinement": {
                 "candidate_id": self.candidate_id,
                 "start_ms": self.span.start_ms,
@@ -329,6 +401,16 @@ class BoundaryRefinementResult:
             "provenance": self.provenance,
             "source_refs": self.evidence_refs,
         }
+        if self.status is not ExecutionStatus.SUCCEEDED:
+            reason_code = f"boundary_status:{self.status.value}"
+            observation["coverage"] = {
+                "complete": False,
+                "gaps": (reason_code,),
+            }
+            technical_error = _technical_error(self.status, reason_code)
+            if technical_error is not None:
+                observation["technical_error"] = technical_error
+        return observation
 
 
 def _freeze_evidence_rows(name: str, rows: tuple[Mapping[str, Any], ...]) -> tuple[Mapping[str, Any], ...]:
@@ -365,15 +447,33 @@ class CausalEvidencePacket:
         object.__setattr__(self, "provenance", _freeze_refs("provenance", self.provenance))
 
     def to_observation(self) -> Mapping[str, Any]:
-        return {
+        gaps = self.gaps or (
+            ()
+            if self.status is ExecutionStatus.SUCCEEDED
+            else (f"evidence_status:{self.status.value}",)
+        )
+        observation: dict[str, Any] = {
             "status": self.status.value,
+            "query_snapshot_id": self.query_snapshot_id,
+            "scope": self.scope,
             "before": self.before,
             "target": self.target,
             "after": self.after,
-            "coverage": {"complete": self.coverage_complete, "gaps": self.gaps},
+            "coverage": {
+                "complete": (
+                    self.status is ExecutionStatus.SUCCEEDED
+                    and self.coverage_complete
+                    and not gaps
+                ),
+                "gaps": gaps,
+            },
             "provenance": self.provenance,
             "source_refs": self.evidence_refs,
         }
+        technical_error = _technical_error(self.status, gaps[0] if gaps else self.status.value)
+        if technical_error is not None:
+            observation["technical_error"] = technical_error
+        return observation
 
 
 @dataclass(frozen=True, slots=True)
@@ -402,15 +502,33 @@ class TemporalEvidenceResult:
         object.__setattr__(self, "provenance", _freeze_refs("provenance", self.provenance))
 
     def to_observation(self) -> Mapping[str, Any]:
-        return {
+        gaps = self.gaps or (
+            ()
+            if self.status is ExecutionStatus.SUCCEEDED
+            else (f"temporal_status:{self.status.value}",)
+        )
+        observation: dict[str, Any] = {
             "status": self.status.value,
+            "query_snapshot_id": self.query_snapshot_id,
+            "scope": self.scope,
             "before": self.before,
             "target": ({"anchor_occurrence_id": self.anchor_occurrence_id},),
             "after": self.after,
-            "coverage": {"complete": self.coverage_complete, "gaps": self.gaps},
+            "coverage": {
+                "complete": (
+                    self.status is ExecutionStatus.SUCCEEDED
+                    and self.coverage_complete
+                    and not gaps
+                ),
+                "gaps": gaps,
+            },
             "provenance": self.provenance,
             "source_refs": self.evidence_refs,
         }
+        technical_error = _technical_error(self.status, gaps[0] if gaps else self.status.value)
+        if technical_error is not None:
+            observation["technical_error"] = technical_error
+        return observation
 
 
 @dataclass(frozen=True, slots=True)
@@ -439,9 +557,12 @@ class SufficiencyDecision:
     def to_observation(self) -> Mapping[str, Any]:
         return {
             "status": ExecutionStatus.SUCCEEDED.value,
+            "query_snapshot_id": self.query_snapshot_id,
+            "scope": self.scope,
             "sufficient": self.sufficient,
             "reason_code": self.reason_code,
             "evidence_refs": self.evidence_refs,
+            "provenance": self.provenance,
         }
 
 
@@ -543,6 +664,8 @@ class LocalizationObservation:
 @dataclass(frozen=True, slots=True)
 class LocalizationResult:
     status: ExecutionStatus
+    query_snapshot_id: str
+    scope: ScopeContext
     localization_observations: tuple[LocalizationObservation, ...]
     retrieval_seeds: tuple[RetrievalSeedSpan, ...]
     gaps: tuple[ProviderGap, ...]
@@ -551,6 +674,12 @@ class LocalizationResult:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "status", ExecutionStatus(self.status))
+        _require_text("query_snapshot_id", self.query_snapshot_id)
+        if not isinstance(self.scope, ScopeContext):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "localization result requires typed scope",
+            )
         object.__setattr__(self, "localization_observations", tuple(self.localization_observations))
         object.__setattr__(self, "retrieval_seeds", tuple(self.retrieval_seeds))
         object.__setattr__(self, "gaps", tuple(self.gaps))
@@ -565,8 +694,10 @@ class LocalizationResult:
         source_refs = tuple(
             item.receipt_id for item in self.localization_observations
         ) or tuple(f"provider_gap:{gap.provider_id}" for gap in self.gaps)
-        return {
+        observation: dict[str, Any] = {
             "status": self.status.value,
+            "query_snapshot_id": self.query_snapshot_id,
+            "scope": self.scope,
             "localization_observations": tuple(
                 {
                     "source_observation_id": item.source_observation_id,
@@ -584,12 +715,23 @@ class LocalizationResult:
             ),
             "retrieval_seeds": tuple(seed.retrieval_seed_id for seed in self.retrieval_seeds),
             "coverage": {
-                "complete": not self.gaps,
+                "complete": self.status is ExecutionStatus.SUCCEEDED and not self.gaps,
                 "gaps": tuple(gap.reason_code for gap in self.gaps),
             },
             "provenance": self.provenance,
             "source_refs": source_refs or ("localization:no-provider",),
         }
+        if self.status is ExecutionStatus.PROVIDER_UNAVAILABLE:
+            observation["technical_error"] = {
+                "error_code": ErrorCode.LOCALIZATION_UNAVAILABLE.value,
+                "reason_code": (
+                    self.gaps[0].reason_code
+                    if self.gaps
+                    else ErrorCode.LOCALIZATION_UNAVAILABLE.value
+                ),
+                "retryable": any(gap.retryable for gap in self.gaps),
+            }
+        return observation
 
 
 __all__ = [

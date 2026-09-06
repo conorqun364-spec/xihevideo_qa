@@ -10,7 +10,10 @@ from xihevideo_causal_qa.query.causal.contracts import (
 )
 from xihevideo_causal_qa.retrieval.contracts import CandidateSearchResult
 from xihevideo_causal_qa.runtime.errors import ContractError, ErrorCode, ExecutionStatus
-from xihevideo_causal_qa.services.revision_contracts import validate_revision_scope
+from xihevideo_causal_qa.services.revision_contracts import (
+    ScopeContext,
+    validate_revision_scope,
+)
 from xihevideo_causal_qa.tools.base import CanonicalToolSpec
 from xihevideo_causal_qa.tools.causal.contracts import TrustedQueryContext
 
@@ -33,6 +36,24 @@ _NESTED_FORBIDDEN_FIELDS: dict[CausalRole, frozenset[str]] = {
     ),
     CausalRole.SUFFICIENCY: frozenset({"new_candidates", "new_facts", "answer"}),
 }
+
+_AUDITABLE_NON_SUCCESS_STATUSES = frozenset(
+    {
+        ExecutionStatus.PARTIAL,
+        ExecutionStatus.NOT_INDEXED,
+        ExecutionStatus.PROVIDER_UNAVAILABLE,
+        ExecutionStatus.FAILED_RETRYABLE,
+        ExecutionStatus.FAILED_TERMINAL,
+    }
+)
+_TECHNICAL_FAILURE_STATUSES = frozenset(
+    {
+        ExecutionStatus.NOT_INDEXED,
+        ExecutionStatus.PROVIDER_UNAVAILABLE,
+        ExecutionStatus.FAILED_RETRYABLE,
+        ExecutionStatus.FAILED_TERMINAL,
+    }
+)
 
 
 def _walk_keys(value: Any) -> tuple[str, ...]:
@@ -75,6 +96,10 @@ def _candidate_search_observation(result: CandidateSearchResult) -> Mapping[str,
                 )
             )
         )
+    if not source_refs:
+        source_refs = tuple(
+            f"retrieval-gap:{reason}" for reason in result.gap_reasons
+        )
     coverage_complete = not result.gap_reasons and all(
         candidate.coverage_complete for candidate in result.candidates
     )
@@ -89,6 +114,8 @@ def _candidate_search_observation(result: CandidateSearchResult) -> Mapping[str,
     )
     return {
         "status": status.value,
+        "query_snapshot_id": result.decision.query_snapshot_id,
+        "scope": result.decision.scope,
         "candidates": candidates,
         "coverage": {"complete": coverage_complete, "gaps": result.gap_reasons},
         "provenance": provenance,
@@ -112,17 +139,24 @@ def coerce_causal_observation(result: object) -> Mapping[str, Any]:
     )
 
 
-def _typed_identity_issues(
+def _identity_issues(
     result: object,
+    payload: Mapping[str, Any],
     context: TrustedQueryContext,
 ) -> tuple[str, ...]:
-    identity = result.decision if isinstance(result, CandidateSearchResult) else result
     issues: list[str] = []
-    query_snapshot_id = getattr(identity, "query_snapshot_id", None)
-    if query_snapshot_id is not None and query_snapshot_id != context.snapshot.query_snapshot_id:
+    if isinstance(result, Mapping):
+        query_snapshot_id = payload.get("query_snapshot_id")
+        scope = payload.get("scope")
+    else:
+        identity = result.decision if isinstance(result, CandidateSearchResult) else result
+        query_snapshot_id = getattr(identity, "query_snapshot_id", None)
+        scope = getattr(identity, "scope", None)
+    if query_snapshot_id != context.snapshot.query_snapshot_id:
         issues.append("query_snapshot_id")
-    scope = getattr(identity, "scope", None)
-    if scope is not None:
+    if not isinstance(scope, ScopeContext):
+        issues.append("scope")
+    else:
         try:
             validate_revision_scope(context.scope, scope)
         except ContractError:
@@ -135,9 +169,47 @@ def _coverage_missing(payload: Mapping[str, Any]) -> tuple[str, ...]:
     if not isinstance(coverage, Mapping) or coverage.get("complete") is not True:
         return ("coverage.complete",)
     gaps = coverage.get("gaps")
-    if gaps is None:
+    if not isinstance(gaps, (tuple, list)) or gaps:
         return ("coverage.gaps",)
     return ()
+
+
+def _non_success_missing(
+    role: CausalRole,
+    status: ExecutionStatus,
+    payload: Mapping[str, Any],
+) -> tuple[str, ...]:
+    missing: list[str] = []
+    coverage = payload.get("coverage")
+    if not isinstance(coverage, Mapping) or coverage.get("complete") is not False:
+        missing.append("coverage.complete")
+    gaps = coverage.get("gaps") if isinstance(coverage, Mapping) else None
+    if not isinstance(gaps, (tuple, list)) or not gaps:
+        missing.append("coverage.gaps")
+    provenance = payload.get("provenance")
+    if not isinstance(provenance, (tuple, list)) or not provenance:
+        missing.append("provenance")
+    reference_field = (
+        "evidence_refs" if role is CausalRole.SUFFICIENCY else "source_refs"
+    )
+    references = payload.get(reference_field)
+    if not isinstance(references, (tuple, list)) or not references:
+        missing.append(reference_field)
+    if status in _TECHNICAL_FAILURE_STATUSES:
+        technical_error = payload.get("technical_error")
+        if not isinstance(technical_error, Mapping):
+            missing.append("technical_error")
+        else:
+            try:
+                ErrorCode(technical_error.get("error_code"))
+            except (TypeError, ValueError):
+                missing.append("technical_error.error_code")
+            reason_code = technical_error.get("reason_code")
+            if not isinstance(reason_code, str) or not reason_code.strip():
+                missing.append("technical_error.reason_code")
+            if not isinstance(technical_error.get("retryable"), bool):
+                missing.append("technical_error.retryable")
+    return tuple(missing)
 
 
 def _succeeded_semantic_missing(
@@ -222,7 +294,12 @@ def validate_causal_observation(
         status = None
     if status is ExecutionStatus.SUCCEEDED:
         missing.extend(_succeeded_semantic_missing(spec.role, payload))
-    missing.extend(f"identity.{name}" for name in _typed_identity_issues(result, context))
+    elif status in _AUDITABLE_NON_SUCCESS_STATUSES:
+        missing.extend(_non_success_missing(spec.role, status, payload))
+    missing.extend(
+        f"identity.{name}"
+        for name in _identity_issues(result, payload, context)
+    )
     resolved_missing = tuple(sorted(set(missing)))
     resolved_forbidden = tuple(sorted(forbidden))
     valid = baseline.valid and not resolved_missing and not resolved_forbidden

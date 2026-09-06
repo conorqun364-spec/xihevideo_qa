@@ -86,8 +86,16 @@ class EvidenceFacade:
             gaps.append("target_missing")
         if not after and "after_missing" not in gaps:
             gaps.append("after_missing")
-        complete = bool(payload["coverage_complete"]) and bool(before and target and after) and not gaps
         status = ExecutionStatus(payload["status"])
+        if status is not ExecutionStatus.SUCCEEDED and not gaps:
+            gaps.append(f"provider_status:{status.value}")
+        gaps = list(dict.fromkeys(gaps))
+        complete = (
+            status is ExecutionStatus.SUCCEEDED
+            and bool(payload["coverage_complete"])
+            and bool(before and target and after)
+            and not gaps
+        )
         if not complete and status is ExecutionStatus.SUCCEEDED:
             status = ExecutionStatus.PARTIAL
         return CausalEvidencePacket(
@@ -112,15 +120,29 @@ class EvidenceFacade:
         if "search_temporal_evidence" not in context.allowed_tool_names:
             raise ContractError(ErrorCode.CAUSAL_CAPABILITY_UNAVAILABLE, "temporal evidence is not allowed")
         payload = _validate_payload(self._temporal_provider(request, context), _TEMPORAL_FIELDS)
+        status = ExecutionStatus(payload["status"])
+        gaps = list(payload["gaps"])
+        if status is not ExecutionStatus.SUCCEEDED and not gaps:
+            gaps.append(f"provider_status:{status.value}")
+        if not payload["coverage_complete"] and not gaps:
+            gaps.append("coverage_incomplete")
+        gaps = list(dict.fromkeys(gaps))
+        coverage_complete = (
+            status is ExecutionStatus.SUCCEEDED
+            and bool(payload["coverage_complete"])
+            and not gaps
+        )
+        if not coverage_complete and status is ExecutionStatus.SUCCEEDED:
+            status = ExecutionStatus.PARTIAL
         return TemporalEvidenceResult(
             anchor_occurrence_id=request.anchor_occurrence_id,
             query_snapshot_id=context.snapshot.query_snapshot_id,
             scope=context.scope,
-            status=ExecutionStatus(payload["status"]),
+            status=status,
             before=tuple(payload["before"]),
             after=tuple(payload["after"]),
-            coverage_complete=bool(payload["coverage_complete"]),
-            gaps=tuple(payload["gaps"]),
+            coverage_complete=coverage_complete,
+            gaps=tuple(gaps),
             evidence_refs=tuple(payload["evidence_refs"]),
             provenance=tuple(dict.fromkeys(("evidence_facade:v1", *tuple(payload["provenance"])))),
         )
@@ -135,12 +157,23 @@ class EvidenceFacade:
         validate_revision_scope(context.scope, packet.scope)
         if packet.query_snapshot_id != context.snapshot.query_snapshot_id:
             raise ContractError(ErrorCode.REVISION_MISMATCH, "causal packet belongs to another query snapshot")
-        missing = tuple(
+        missing: list[str] = []
+        if packet.status is not ExecutionStatus.SUCCEEDED:
+            missing.append("status_not_succeeded")
+        if not packet.coverage_complete:
+            missing.append("coverage_incomplete")
+        missing.extend(
             name
-            for name, rows in (("before", packet.before), ("target", packet.target), ("after", packet.after))
+            for name, rows in (
+                ("before", packet.before),
+                ("target", packet.target),
+                ("after", packet.after),
+            )
             if not rows
         )
-        sufficient = packet.coverage_complete and not packet.gaps and not missing
+        missing.extend(packet.gaps)
+        missing_requirements = tuple(dict.fromkeys(missing))
+        sufficient = not missing_requirements
         return SufficiencyDecision(
             query_snapshot_id=packet.query_snapshot_id,
             scope=packet.scope,
@@ -151,7 +184,7 @@ class EvidenceFacade:
                 else ErrorCode.CAUSAL_EVIDENCE_INCOMPLETE.value
             ),
             evidence_refs=packet.evidence_refs,
-            missing_requirements=tuple(dict.fromkeys((*missing, *packet.gaps))),
+            missing_requirements=missing_requirements,
             provenance=("sufficiency_policy:v1", f"query_snapshot:{packet.query_snapshot_id}"),
         )
 

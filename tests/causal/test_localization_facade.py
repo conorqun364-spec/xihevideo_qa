@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from threading import Barrier, Lock
 from time import sleep
@@ -12,7 +13,7 @@ from xihevideo_causal_qa.query.causal.contracts import (
     QueryRequest,
     build_query_snapshot,
 )
-from xihevideo_causal_qa.runtime.errors import ExecutionStatus
+from xihevideo_causal_qa.runtime.errors import ContractError, ErrorCode, ExecutionStatus
 from xihevideo_causal_qa.services.revision_contracts import GlobalTimeSpan, ScopeContext
 from xihevideo_causal_qa.tools.causal.adapters.action_adapter import ActionLocalizationAdapter
 from xihevideo_causal_qa.tools.causal.adapters.asr_adapter import AsrLocalizationAdapter
@@ -194,7 +195,10 @@ def test_partial_provider_failure_keeps_valid_localization_seed() -> None:
     failed = AsrLocalizationAdapter("asr-provider", unavailable)
 
     result = LocalizationFacade((failed, valid)).locate_video_candidates(
-        LocalizationRequest(request_id="locate-partial"),
+        LocalizationRequest(
+            request_id="locate-partial",
+            locator_roles=("action", "asr"),
+        ),
         make_context(),
     )
 
@@ -221,3 +225,100 @@ def test_localization_output_never_promotes_confirmation_or_answer_fields() -> N
     observation_payload = result.to_observation()
     assert "confirmed" not in observation_payload
     assert "answer" not in observation_payload
+
+
+def test_requested_role_without_adapter_is_an_explicit_coverage_gap() -> None:
+    facade = LocalizationFacade(
+        (
+            ActionLocalizationAdapter(
+                "action-provider",
+                lambda *_: (observation("action", 1_000),),
+            ),
+        )
+    )
+
+    result = facade.locate_video_candidates(
+        LocalizationRequest(
+            request_id="locate-missing-role",
+            locator_roles=("action", "asr"),
+        ),
+        make_context(),
+    )
+
+    assert result.status is ExecutionStatus.PARTIAL
+    assert tuple((gap.locator_role, gap.reason_code) for gap in result.gaps) == (
+        ("asr", "provider_not_configured"),
+    )
+    assert result.to_observation()["coverage"]["complete"] is False
+
+
+@pytest.mark.parametrize(
+    ("payload", "reason_code"),
+    (
+        (
+            observation("action", 1_000) | {"coverage_complete": False},
+            "coverage_incomplete",
+        ),
+        (observation("action", 1_000, score=-1.0), "no_valid_seed"),
+    ),
+)
+def test_requested_role_without_valid_seed_is_an_explicit_gap(payload, reason_code) -> None:
+    facade = LocalizationFacade(
+        (ActionLocalizationAdapter("action-provider", lambda *_: (payload,)),)
+    )
+
+    result = facade.locate_video_candidates(
+        LocalizationRequest(
+            request_id="locate-invalid-seed",
+            locator_roles=("action",),
+        ),
+        make_context(),
+    )
+
+    assert result.status is ExecutionStatus.PROVIDER_UNAVAILABLE
+    assert result.retrieval_seeds == ()
+    assert result.gaps[0].locator_role == "action"
+    assert result.gaps[0].reason_code == reason_code
+
+
+def test_trusted_context_canonicalizes_alias_allowlist_and_provider_versions() -> None:
+    context = replace(
+        make_context(),
+        allowed_tool_names=frozenset({"locate_with_small_model"}),
+        provider_versions={"locate_with_small_model": "localizer-v1"},
+    )
+    facade = LocalizationFacade(
+        (
+            ActionLocalizationAdapter(
+                "action-provider",
+                lambda *_: (observation("action", 1_000),),
+            ),
+        )
+    )
+
+    result = facade.locate_video_candidates(
+        LocalizationRequest(
+            request_id="locate-alias",
+            locator_roles=("action",),
+        ),
+        context,
+    )
+
+    assert context.allowed_tool_names == frozenset({"locate_video_candidates"})
+    assert dict(context.provider_versions) == {
+        "locate_video_candidates": "localizer-v1"
+    }
+    assert result.status is ExecutionStatus.SUCCEEDED
+
+
+def test_trusted_context_rejects_conflicting_alias_provider_versions() -> None:
+    with pytest.raises(ContractError) as exc_info:
+        replace(
+            make_context(),
+            provider_versions={
+                "locate_video_candidates": "localizer-v1",
+                "locate_with_small_model": "localizer-v2",
+            },
+        )
+
+    assert exc_info.value.code is ErrorCode.CONTRACT_INVALID

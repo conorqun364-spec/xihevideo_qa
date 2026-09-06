@@ -202,10 +202,13 @@ class CapabilityPreflightContext:
 @dataclass(frozen=True, slots=True)
 class CapabilityHealthReport:
     snapshot_id: str
+    expected_snapshot_id: str
     available: bool
     fresh: bool
     refresh_required: bool
     index_ready: bool
+    allowed_tool_names: frozenset[str]
+    denied_tool_names: frozenset[str]
     available_tool_names: tuple[str, ...]
     available_roles: frozenset[CausalRole]
     missing_roles: tuple[CausalRole, ...]
@@ -219,6 +222,7 @@ class CapabilityHealthReport:
 
     def __post_init__(self) -> None:
         _require_text("snapshot_id", self.snapshot_id)
+        _require_text("expected_snapshot_id", self.expected_snapshot_id)
         if not all(
             isinstance(value, bool)
             for value in (
@@ -232,7 +236,12 @@ class CapabilityHealthReport:
                 ErrorCode.CONTRACT_INVALID,
                 "capability report state must be boolean",
             )
-        names = tuple(self.available_tool_names)
+        allowed = _canonicalize_names(self.allowed_tool_names)
+        denied = _canonicalize_names(self.denied_tool_names)
+        names = tuple(
+            resolve_canonical_tool(name).canonical_name
+            for name in self.available_tool_names
+        )
         if len(names) != len(set(names)) or any(
             not isinstance(name, str) or not name.strip() for name in names
         ):
@@ -280,20 +289,29 @@ class CapabilityHealthReport:
                 "capability report expiry must follow observation time",
             )
         object.__setattr__(self, "available_tool_names", names)
+        object.__setattr__(self, "allowed_tool_names", allowed)
+        object.__setattr__(self, "denied_tool_names", denied)
         object.__setattr__(self, "available_roles", roles)
         object.__setattr__(self, "missing_roles", missing_roles)
         object.__setattr__(self, "provider_versions", MappingProxyType(versions))
         object.__setattr__(self, "failed_tools", MappingProxyType(failed))
         object.__setattr__(self, "provenance", _freeze_refs(self.provenance))
 
+    def is_fresh(self, now: datetime) -> bool:
+        _require_aware("now", now)
+        return self.observed_at <= now < self.expires_at
+
     def to_trace_payload(self) -> Mapping[str, Any]:
         return freeze_value(
             {
                 "health_snapshot_id": self.snapshot_id,
+                "expected_health_snapshot_id": self.expected_snapshot_id,
                 "available": self.available,
                 "fresh": self.fresh,
                 "refresh_required": self.refresh_required,
                 "index_ready": self.index_ready,
+                "allowed_tool_names": tuple(sorted(self.allowed_tool_names)),
+                "denied_tool_names": tuple(sorted(self.denied_tool_names)),
                 "available_tool_names": self.available_tool_names,
                 "available_roles": tuple(
                     sorted(role.value for role in self.available_roles)
@@ -360,10 +378,13 @@ def preflight_causal_capabilities(
 
     return CapabilityHealthReport(
         snapshot_id=snapshot.snapshot_id,
+        expected_snapshot_id=context.expected_snapshot_id,
         available=error_code is None,
         fresh=fresh,
         refresh_required=refresh_required,
         index_ready=snapshot.index_ready,
+        allowed_tool_names=context.allowed_tool_names,
+        denied_tool_names=context.denied_tool_names,
         available_tool_names=tuple(available_tools),
         available_roles=frozenset(available_roles),
         missing_roles=missing_roles,

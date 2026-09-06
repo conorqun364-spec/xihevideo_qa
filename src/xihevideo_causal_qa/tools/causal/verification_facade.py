@@ -4,7 +4,12 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from xihevideo_causal_qa.query.causal.contracts import BoundaryPrecision
-from xihevideo_causal_qa.runtime.errors import ContractError, ErrorCode, ExecutionStatus
+from xihevideo_causal_qa.runtime.errors import (
+    CausalQAError,
+    ContractError,
+    ErrorCode,
+    ExecutionStatus,
+)
 from xihevideo_causal_qa.services.revision_contracts import GlobalTimeSpan
 from xihevideo_causal_qa.tools.causal.contracts import (
     BoundaryRefinementResult,
@@ -67,13 +72,37 @@ class VerificationFacade:
     ) -> VerificationAggregate:
         if "verify_video_candidate" not in context.allowed_tool_names:
             raise ContractError(ErrorCode.CAUSAL_CAPABILITY_UNAVAILABLE, "verification is not allowed")
-        payloads: list[dict[str, Any]] = []
+        payloads: list[tuple[int, dict[str, Any]]] = []
         gaps: list[str] = []
         for index, provider in enumerate(self._verification_providers):
             try:
-                payloads.append(_validate_payload(provider(request, context), _VERIFICATION_FIELDS))
+                provider_payload = provider(request, context)
             except TimeoutError:
                 gaps.append(f"provider_{index}:timeout")
+                continue
+            except ConnectionError:
+                gaps.append(f"provider_{index}:provider_unavailable")
+                continue
+            except ContractError as exc:
+                if exc.code is ErrorCode.PROVIDER_UNAVAILABLE:
+                    gaps.append(f"provider_{index}:provider_unavailable")
+                    continue
+                raise
+            except CausalQAError as exc:
+                if exc.code in {
+                    ErrorCode.PROVIDER_UNAVAILABLE,
+                    ErrorCode.DEADLINE_EXCEEDED,
+                    ErrorCode.INDEX_NOT_READY,
+                }:
+                    gaps.append(f"provider_{index}:{exc.code.value}")
+                    continue
+                raise
+            except OSError:
+                gaps.append(f"provider_{index}:provider_unavailable")
+                continue
+            payloads.append(
+                (index, _validate_payload(provider_payload, _VERIFICATION_FIELDS))
+            )
         if not payloads:
             raise ContractError(ErrorCode.PROVIDER_UNAVAILABLE, "all verification providers are unavailable")
         event_fields: dict[str, Any] = {}
@@ -83,9 +112,12 @@ class VerificationFacade:
         provenance: set[str] = {"verification_facade:v1"}
         coverage_complete = not gaps
         partial = bool(gaps)
-        for payload in payloads:
+        for index, payload in payloads:
             status = ExecutionStatus(payload["status"])
             partial = partial or status is not ExecutionStatus.SUCCEEDED
+            if status is not ExecutionStatus.SUCCEEDED:
+                gaps.append(f"provider_{index}:status_{status.value}")
+                coverage_complete = False
             event_statuses.append(payload["event_status"])
             for key, value in dict(payload["event_fields"]).items():
                 if key in event_fields and event_fields[key] != value:
@@ -96,7 +128,10 @@ class VerificationFacade:
             evidence_refs.update(tuple(payload["evidence_refs"]))
             provenance.update(tuple(payload["provenance"]))
             coverage_complete = coverage_complete and bool(payload["coverage_complete"])
-        if conflicts or len(set(event_statuses)) != 1 or not coverage_complete:
+            if not payload["coverage_complete"]:
+                gaps.append(f"provider_{index}:coverage_incomplete")
+        coverage_complete = coverage_complete and not gaps
+        if partial or conflicts or len(set(event_statuses)) != 1 or not coverage_complete:
             event_status = "unresolved"
             partial = True
         else:
@@ -111,7 +146,7 @@ class VerificationFacade:
             conflicts=tuple(sorted(conflicts)),
             evidence_refs=tuple(sorted(evidence_refs)),
             coverage_complete=coverage_complete,
-            gaps=tuple(gaps),
+            gaps=tuple(dict.fromkeys(gaps)),
             provenance=tuple(sorted(provenance)),
         )
 

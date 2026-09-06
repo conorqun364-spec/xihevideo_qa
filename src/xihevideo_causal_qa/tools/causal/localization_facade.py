@@ -58,6 +58,20 @@ class LocalizationFacade:
         )
         observations: list[ProviderLocalizationObservation] = []
         gaps: list[ProviderGap] = []
+        adapters_by_role = {
+            adapter.locator_role: adapter for adapter in self._adapters
+        }
+        for role in requested:
+            if role not in adapters_by_role:
+                gaps.append(
+                    ProviderGap(
+                        provider_id="localization-registry",
+                        locator_role=role,
+                        reason_code="provider_not_configured",
+                        retryable=False,
+                    )
+                )
+        completed_batches: dict[str, tuple[ProviderLocalizationObservation, ...]] = {}
         if selected:
             with ThreadPoolExecutor(max_workers=len(selected)) as executor:
                 futures = {
@@ -67,13 +81,26 @@ class LocalizationFacade:
                 for future in as_completed(futures):
                     adapter = futures[future]
                     try:
-                        batch = future.result()
+                        batch = tuple(future.result())
+                        completed_batches[adapter.locator_role] = batch
                         if not batch:
                             gaps.append(
                                 ProviderGap(
                                     provider_id=adapter.provider_id,
                                     locator_role=adapter.locator_role,
                                     reason_code="no_observations",
+                                    retryable=False,
+                                )
+                            )
+                        elif any(
+                            not observation.coverage_complete
+                            for observation in batch
+                        ):
+                            gaps.append(
+                                ProviderGap(
+                                    provider_id=adapter.provider_id,
+                                    locator_role=adapter.locator_role,
+                                    reason_code="coverage_incomplete",
                                     retryable=False,
                                 )
                             )
@@ -105,17 +132,21 @@ class LocalizationFacade:
                                 retryable=True,
                             )
                         )
-        else:
-            gaps.append(
-                ProviderGap(
-                    provider_id="localization-registry",
-                    locator_role="localization",
-                    reason_code="provider_unavailable",
-                    retryable=True,
-                )
-            )
-
         ranked = self._rank_and_suppress(observations)
+        ranked_roles = {
+            observation.locator_role for observation, _score in ranked
+        }
+        gapped_roles = {gap.locator_role for gap in gaps}
+        for role, batch in completed_batches.items():
+            if batch and role not in ranked_roles and role not in gapped_roles:
+                gaps.append(
+                    ProviderGap(
+                        provider_id=adapters_by_role[role].provider_id,
+                        locator_role=role,
+                        reason_code="no_valid_seed",
+                        retryable=False,
+                    )
+                )
         final_observations: list[LocalizationObservation] = []
         seeds = []
         for provider_observation, normalized_score in ranked:
@@ -177,6 +208,8 @@ class LocalizationFacade:
             error_code = ErrorCode.LOCALIZATION_UNAVAILABLE
         return LocalizationResult(
             status=status,
+            query_snapshot_id=context.snapshot.query_snapshot_id,
+            scope=context.scope,
             localization_observations=tuple(final_observations),
             retrieval_seeds=sorted_seeds,
             gaps=tuple(gaps),
@@ -210,9 +243,10 @@ class LocalizationFacade:
                 ):
                     continue
                 kept.append(observation)
-                normalized = min(
-                    1.0,
-                    max(0.0, observation.raw_score) + 1.0 / (60 + rank),
+                normalized = (
+                    min(1.0, observation.raw_score + 1.0 / (60 + rank))
+                    if observation.raw_score > 0.0
+                    else 0.0
                 )
                 if observation.coverage_complete and normalized > 0.0:
                     selected.append((observation, normalized))

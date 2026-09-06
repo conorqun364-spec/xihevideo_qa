@@ -197,13 +197,24 @@ class EmbeddingRetrievalService:
             seed_status = "partial"
 
         candidates = self._fuse_candidates(snapshot, branch_hits, policy)
+        all_branches_failed = (
+            query_status == "failed" and seed_failures == len(qualified)
+        )
         return CandidateSearchResult(
             decision=self._decision(
                 snapshot,
                 qualified,
                 policy,
-                EffectiveEmbeddingPolicy.USE_EMBEDDING,
-                "qualified_retrieval_seed",
+                (
+                    EffectiveEmbeddingPolicy.UNAVAILABLE
+                    if all_branches_failed
+                    else EffectiveEmbeddingPolicy.USE_EMBEDDING
+                ),
+                (
+                    "all_embedding_branches_failed"
+                    if all_branches_failed
+                    else "qualified_retrieval_seed"
+                ),
             ),
             candidates=candidates,
             query_branch_status=query_status,

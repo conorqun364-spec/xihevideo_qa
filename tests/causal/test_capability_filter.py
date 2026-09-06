@@ -1,17 +1,26 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import UTC, datetime
 
 from xihevideo_causal_qa.query.causal.capability_filter import filter_tools_for_intent
 from xihevideo_causal_qa.query.causal.contracts import CausalRole
 from xihevideo_causal_qa.query.intent_router import Intent, QuestionKind, route_intent
 from xihevideo_causal_qa.runtime.errors import ErrorCode
+from xihevideo_causal_qa.services.causal_capability_health import (
+    CapabilityHealthSnapshot,
+    CapabilityPreflightContext,
+    preflight_causal_capabilities,
+)
 from xihevideo_causal_qa.tools.causal.tool_specs import CAUSAL_TOOL_SPECS
 from xihevideo_causal_qa.tools.registry import (
     ToolHealth,
     ToolUseContext,
     assemble_causal_tool_pool,
 )
+
+
+NOW = datetime(2026, 9, 6, 9, 0, tzinfo=UTC)
 
 
 def context_with_all_tools() -> ToolUseContext:
@@ -23,10 +32,34 @@ def context_with_all_tools() -> ToolUseContext:
     )
 
 
+def assemble(context: ToolUseContext):
+    snapshot = CapabilityHealthSnapshot.create(
+        tool_health=context.health_by_tool,
+        index_ready=True,
+        observed_at=NOW,
+        ttl_seconds=30,
+        provenance=("health-probe:v1",),
+    )
+    report = preflight_causal_capabilities(
+        CapabilityPreflightContext(
+            health_snapshot=snapshot,
+            expected_snapshot_id=snapshot.snapshot_id,
+            allowed_tool_names=context.allowed_tool_names,
+            denied_tool_names=context.denied_tool_names,
+            now=NOW,
+        )
+    )
+    return assemble_causal_tool_pool(
+        context,
+        health_report=report,
+        now=NOW,
+    )
+
+
 def test_causal_intent_requires_hard_roles_and_keeps_sufficiency_internal() -> None:
     report = filter_tools_for_intent(
         Intent.CAUSAL,
-        assemble_causal_tool_pool(context_with_all_tools()),
+        assemble(context_with_all_tools()),
     )
 
     assert report.available is True
@@ -49,7 +82,7 @@ def test_missing_causal_evidence_role_reports_exact_capability_gap() -> None:
     )
     report = filter_tools_for_intent(
         Intent.CAUSAL,
-        assemble_causal_tool_pool(replace(context, allowed_tool_names=allowed)),
+        assemble(replace(context, allowed_tool_names=allowed)),
     )
 
     assert report.available is False
@@ -72,7 +105,7 @@ def test_failed_verification_health_and_acl_denied_localization_are_not_backfill
     )
     report = filter_tools_for_intent(
         Intent.CAUSAL,
-        assemble_causal_tool_pool(constrained),
+        assemble(constrained),
     )
 
     assert report.available is False
@@ -91,7 +124,7 @@ def test_missing_sufficiency_code_path_fails_without_claiming_a_missing_hard_rol
     context = context_with_all_tools()
     report = filter_tools_for_intent(
         Intent.CAUSAL,
-        assemble_causal_tool_pool(
+        assemble(
             replace(
                 context,
                 denied_tool_names=frozenset({"check_causal_sufficiency"}),
@@ -108,7 +141,7 @@ def test_missing_sufficiency_code_path_fails_without_claiming_a_missing_hard_rol
 def test_general_intent_never_exposes_causal_tools() -> None:
     report = filter_tools_for_intent(
         Intent.GENERAL,
-        assemble_causal_tool_pool(context_with_all_tools()),
+        assemble(context_with_all_tools()),
     )
 
     assert report.available is True

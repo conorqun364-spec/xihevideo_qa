@@ -140,8 +140,12 @@ def test_verification_preserves_partial_coverage_and_conflicts() -> None:
 
     assert result.status is ExecutionStatus.PARTIAL
     assert result.event_status == "unresolved"
-    assert "event_type" in result.conflicts
     assert result.coverage_complete is False
+    assert result.gaps == (
+        "provider_1:status_partial",
+        "provider_1:coverage_incomplete",
+    )
+    assert "event_type" in result.conflicts
     assert result.scope == make_facade_context().scope
 
 
@@ -219,3 +223,71 @@ def test_temporal_evidence_binds_scope_and_keeps_provider_gap_explicit() -> None
     assert result.scope == make_facade_context().scope
     assert result.gaps == ("audio_provider_unavailable",)
     assert result.after == ()
+
+
+@pytest.mark.parametrize(
+    "status",
+    (
+        ExecutionStatus.PARTIAL,
+        ExecutionStatus.PROVIDER_UNAVAILABLE,
+        ExecutionStatus.FAILED_RETRYABLE,
+        ExecutionStatus.FAILED_TERMINAL,
+    ),
+)
+def test_sufficiency_rejects_complete_packets_with_non_success_status(status) -> None:
+    context = make_facade_context()
+    facade = EvidenceFacade(
+        causal_provider=lambda *_: evidence_payload(),
+        temporal_provider=lambda *_: evidence_payload(),
+    )
+    packet = facade.retrieve_causal_evidence(
+        CausalEvidenceRequest("evidence-status", "occurrence-1"),
+        context,
+    )
+    packet = replace(packet, status=status)
+
+    decision = facade.check_causal_sufficiency(packet, context)
+
+    assert decision.sufficient is False
+    assert decision.reason_code == ErrorCode.CAUSAL_EVIDENCE_INCOMPLETE.value
+    assert "status_not_succeeded" in decision.missing_requirements
+
+
+def test_partial_verifier_cannot_retain_confirmed_event_status() -> None:
+    facade = VerificationFacade(
+        verification_providers=(
+            lambda *_: verification_payload(),
+            lambda *_: verification_payload(status="partial"),
+        ),
+        boundary_provider=lambda *_: boundary_payload(),
+    )
+
+    result = facade.verify_video_candidate(
+        CandidateVerificationRequest("verify-partial-confirmed", "candidate-1"),
+        make_facade_context(),
+    )
+
+    assert result.status is ExecutionStatus.PARTIAL
+    assert result.event_status == "unresolved"
+    assert result.coverage_complete is False
+    assert result.gaps == ("provider_1:status_partial",)
+
+
+def test_verifier_transport_failure_preserves_earlier_payload_as_explicit_gap() -> None:
+    def unavailable(*_args):
+        raise ConnectionError("verifier unavailable")
+
+    facade = VerificationFacade(
+        verification_providers=(lambda *_: verification_payload(), unavailable),
+        boundary_provider=lambda *_: boundary_payload(),
+    )
+
+    result = facade.verify_video_candidate(
+        CandidateVerificationRequest("verify-transport", "candidate-1"),
+        make_facade_context(),
+    )
+
+    assert result.status is ExecutionStatus.PARTIAL
+    assert result.event_status == "unresolved"
+    assert result.evidence_refs == ("artifact:frame-1",)
+    assert result.gaps == ("provider_1:provider_unavailable",)

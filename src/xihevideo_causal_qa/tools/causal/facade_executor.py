@@ -30,7 +30,6 @@ from xihevideo_causal_qa.tools.causal.invocation_contracts import (
     FacadeInvocationOutcome,
     FacadeInvocationRequest,
 )
-from xihevideo_causal_qa.tools.causal.tool_specs import resolve_canonical_tool
 from xihevideo_causal_qa.tools.registry import ToolPool, ToolRegistration
 
 
@@ -149,7 +148,7 @@ class CausalFacadeExecutor:
     def invoke(self, request: FacadeInvocationRequest) -> FacadeInvocationOutcome:
         started_at = self._clock()
         try:
-            registration, handler_input = self._prepare(request)
+            registration, handler_input = self._prepare(request, now=started_at)
             result = registration.handler(handler_input, self._trusted_context)
             observation = coerce_causal_observation(result)
             validation = validate_causal_observation(
@@ -170,20 +169,22 @@ class CausalFacadeExecutor:
                 request=request,
                 started_at=started_at,
                 status=ExecutionStatus.SUCCEEDED,
-                observation=observation,
+                observation=self._audited_observation(observation, request),
                 error_code=None,
                 canonical_name=registration.spec.canonical_name,
             )
         except CausalQAError as exc:
+            status = _failure_status(exc.code)
             return self._outcome(
                 request=request,
                 started_at=started_at,
-                status=_failure_status(exc.code),
-                observation={
-                    "status": _failure_status(exc.code).value,
-                    "error_code": exc.code.value,
-                    "details": exc.details,
-                },
+                status=status,
+                observation=self._failure_observation(
+                    request,
+                    status=status,
+                    error_code=exc.code,
+                    details=exc.details,
+                ),
                 error_code=exc.code,
                 canonical_name=request.canonical_tool_name,
             )
@@ -192,11 +193,15 @@ class CausalFacadeExecutor:
                 request=request,
                 started_at=started_at,
                 status=ExecutionStatus.FAILED_RETRYABLE,
-                observation={
-                    "status": ExecutionStatus.FAILED_RETRYABLE.value,
-                    "error_code": ErrorCode.PROVIDER_UNAVAILABLE.value,
-                    "details": {"exception_type": type(exc).__name__},
-                },
+                observation=self._failure_observation(
+                    request,
+                    status=ExecutionStatus.FAILED_RETRYABLE,
+                    error_code=ErrorCode.PROVIDER_UNAVAILABLE,
+                    details={
+                        "reason_code": "provider_transport_failed",
+                        "exception_type": type(exc).__name__,
+                    },
+                ),
                 error_code=ErrorCode.PROVIDER_UNAVAILABLE,
                 canonical_name=request.canonical_tool_name,
             )
@@ -204,11 +209,22 @@ class CausalFacadeExecutor:
     def _prepare(
         self,
         request: FacadeInvocationRequest,
+        *,
+        now: datetime,
     ) -> tuple[ToolRegistration, object]:
         if not isinstance(request, FacadeInvocationRequest):
             raise ContractError(
                 ErrorCode.CONTRACT_INVALID,
                 "facade executor accepts only typed invocation requests",
+            )
+        if not self._pool.health_is_fresh(now):
+            raise ContractError(
+                ErrorCode.CAUSAL_CAPABILITY_UNAVAILABLE,
+                "facade execution requires a fresh capability health snapshot",
+                details={
+                    "health_snapshot_id": self._pool.health_snapshot_id,
+                    "reason_code": "health_snapshot_expired",
+                },
             )
         registration = self._pool.resolve(request.canonical_tool_name)
         spec = registration.spec
@@ -218,14 +234,29 @@ class CausalFacadeExecutor:
                 "facade tool is unavailable after ACL and health filtering",
                 details={"reasons": registration.unavailability_reasons},
             )
-        allowed_names = {
-            resolve_canonical_tool(name).canonical_name
-            for name in self._trusted_context.allowed_tool_names
-        }
-        if spec.canonical_name not in allowed_names:
+        if spec.canonical_name not in self._trusted_context.allowed_tool_names:
             raise ContractError(
                 ErrorCode.CAUSAL_CAPABILITY_UNAVAILABLE,
                 "facade tool is outside the trusted query allowlist",
+            )
+        expected_provider_version = self._pool.provider_versions.get(
+            spec.canonical_name
+        )
+        trusted_provider_version = self._trusted_context.provider_versions.get(
+            spec.canonical_name
+        )
+        if (
+            expected_provider_version is None
+            or trusted_provider_version != expected_provider_version
+        ):
+            raise ContractError(
+                ErrorCode.CAUSAL_CAPABILITY_UNAVAILABLE,
+                "trusted query provider version does not match capability health",
+                details={
+                    "canonical_tool_name": spec.canonical_name,
+                    "health_snapshot_id": self._pool.health_snapshot_id,
+                    "reason_code": "provider_version_mismatch",
+                },
             )
         if request.phase not in spec.allowed_phases:
             raise ContractError(
@@ -249,6 +280,60 @@ class CausalFacadeExecutor:
         validate_revision_scope(snapshot.scope, request.scope)
         return registration, _build_input(spec.canonical_name, request.input_payload)
 
+    def _audited_observation(
+        self,
+        observation: Mapping[str, Any],
+        request: FacadeInvocationRequest,
+    ) -> Mapping[str, Any]:
+        return {
+            **observation,
+            "query_snapshot_id": request.query_snapshot_id,
+            "scope": request.scope,
+            "health_snapshot_id": self._pool.health_snapshot_id,
+        }
+
+    def _failure_observation(
+        self,
+        request: FacadeInvocationRequest,
+        *,
+        status: ExecutionStatus,
+        error_code: ErrorCode,
+        details: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        resolved_details = dict(details)
+        reason_code = resolved_details.get("reason_code")
+        if not isinstance(reason_code, str) or not reason_code.strip():
+            reason_code = error_code.value
+        reasons = resolved_details.get("reasons")
+        if isinstance(reasons, (tuple, list)) and reasons:
+            gaps = tuple(str(reason) for reason in reasons)
+        else:
+            gaps = (reason_code,)
+        retryable = status in {
+            ExecutionStatus.FAILED_RETRYABLE,
+            ExecutionStatus.NOT_INDEXED,
+        }
+        return {
+            "status": status.value,
+            "query_snapshot_id": request.query_snapshot_id,
+            "scope": request.scope,
+            "health_snapshot_id": self._pool.health_snapshot_id,
+            "coverage": {"complete": False, "gaps": gaps},
+            "provenance": (
+                "facade-executor:v1",
+                f"health-snapshot:{self._pool.health_snapshot_id}",
+            ),
+            "source_refs": (
+                f"health-snapshot:{self._pool.health_snapshot_id}",
+            ),
+            "technical_error": {
+                "error_code": error_code.value,
+                "reason_code": reason_code,
+                "retryable": retryable,
+            },
+            "details": resolved_details,
+        }
+
     def _outcome(
         self,
         *,
@@ -271,6 +356,7 @@ class CausalFacadeExecutor:
                 "facade-executor:v1",
                 f"canonical-tool:{canonical_name}",
                 f"query-snapshot:{request.query_snapshot_id}",
+                f"health-snapshot:{self._pool.health_snapshot_id}",
             ),
         )
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from importlib import import_module
 
 import pytest
 
@@ -17,7 +18,6 @@ from xihevideo_causal_qa.tools.causal.tool_specs import (
     resolve_canonical_tool,
 )
 from xihevideo_causal_qa.tools.registry import (
-    PRODUCTION_CAUSAL_HANDLERS,
     ToolHealth,
     ToolUseContext,
     assemble_causal_tool_pool,
@@ -27,8 +27,11 @@ from tests.causal.test_localization_facade import make_context
 
 
 def valid_localization_observation() -> dict[str, object]:
+    context = make_context()
     return {
         "status": "succeeded",
+        "query_snapshot_id": context.snapshot.query_snapshot_id,
+        "scope": context.scope,
         "localization_observations": (
             {"source_observation_id": "observation-1", "start_ms": 100, "end_ms": 200},
         ),
@@ -139,11 +142,39 @@ def make_invocation(**overrides: object) -> FacadeInvocationRequest:
     return FacadeInvocationRequest.create(**values)
 
 
-def executor_with(handler) -> CausalFacadeExecutor:
-    handlers = dict(PRODUCTION_CAUSAL_HANDLERS)
-    handlers["locate_video_candidates"] = handler
-    pool = assemble_causal_tool_pool(healthy_registry_context(), handlers=handlers)
-    return CausalFacadeExecutor(pool=pool, trusted_context=make_context())
+def executor_with(handler, *, provider_versions=None) -> CausalFacadeExecutor:
+    class LocalizationFacade:
+        def locate_video_candidates(self, request, context):
+            return handler(request, context)
+
+    from tests.causal.test_production_registry import NOW, health_report
+
+    use_context = healthy_registry_context()
+    report = health_report(use_context)
+    composition_type = import_module(
+        "xihevideo_causal_qa.tools.causal.composition"
+    ).CausalToolComposition
+    pool = assemble_causal_tool_pool(
+        use_context,
+        health_report=report,
+        composition=composition_type.create(
+            localization_facade=LocalizationFacade(),
+        ),
+        now=NOW,
+    )
+    trusted = replace(
+        make_context(),
+        provider_versions=(
+            report.provider_versions
+            if provider_versions is None
+            else provider_versions
+        ),
+    )
+    return CausalFacadeExecutor(
+        pool=pool,
+        trusted_context=trusted,
+        clock=lambda: NOW,
+    )
 
 
 def test_facade_executor_resolves_alias_injects_context_and_calls_handler_once() -> None:
@@ -209,3 +240,146 @@ def test_facade_executor_converts_handler_exception_to_retryable_typed_outcome()
     assert outcome.status is ExecutionStatus.FAILED_RETRYABLE
     assert outcome.error_code is ErrorCode.PROVIDER_UNAVAILABLE
     assert not hasattr(executor_with(handler), "ledger")
+
+
+@pytest.mark.parametrize(
+    "status",
+    (
+        ExecutionStatus.PARTIAL,
+        ExecutionStatus.NOT_INDEXED,
+        ExecutionStatus.PROVIDER_UNAVAILABLE,
+        ExecutionStatus.FAILED_RETRYABLE,
+        ExecutionStatus.FAILED_TERMINAL,
+    ),
+)
+def test_non_success_mapping_requires_minimum_auditable_structure(status) -> None:
+    validation = validate_causal_observation(
+        resolve_canonical_tool("locate_video_candidates").spec,
+        {"status": status.value},
+        make_context(),
+    )
+
+    assert validation.valid is False
+    assert {
+        "coverage.complete",
+        "coverage.gaps",
+        "provenance",
+        "source_refs",
+    }.issubset(validation.missing_fields)
+
+
+def auditable_failure_observation(context, **overrides):
+    payload = {
+        "status": ExecutionStatus.FAILED_RETRYABLE.value,
+        "query_snapshot_id": context.snapshot.query_snapshot_id,
+        "scope": context.scope,
+        "coverage": {"complete": False, "gaps": ("provider_transport_failed",)},
+        "provenance": ("handler:localization-v1",),
+        "source_refs": ("provider:action",),
+        "technical_error": {
+            "error_code": ErrorCode.PROVIDER_UNAVAILABLE.value,
+            "reason_code": "provider_transport_failed",
+            "retryable": True,
+        },
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_complete_auditable_non_success_mapping_is_valid() -> None:
+    context = make_context()
+
+    validation = validate_causal_observation(
+        resolve_canonical_tool("locate_video_candidates").spec,
+        auditable_failure_observation(context),
+        context,
+    )
+
+    assert validation.valid is True
+
+
+@pytest.mark.parametrize("identity_field", ("query_snapshot_id", "scope"))
+def test_mapping_observation_identity_must_match_trusted_snapshot_and_scope(
+    identity_field,
+) -> None:
+    context = make_context()
+    identity_update = (
+        {"query_snapshot_id": "snapshot-other"}
+        if identity_field == "query_snapshot_id"
+        else {"scope": replace(context.scope, revision_id="revision-other")}
+    )
+    payload = auditable_failure_observation(context, **identity_update)
+
+    validation = validate_causal_observation(
+        resolve_canonical_tool("locate_video_candidates").spec,
+        payload,
+        context,
+    )
+
+    assert validation.valid is False
+    assert f"identity.{identity_field}" in validation.missing_fields
+
+
+def test_executor_refuses_expired_pool_and_audits_health_snapshot_without_calling_handler() -> None:
+    calls = 0
+
+    class LocalizationFacade:
+        def locate_video_candidates(self, *_args):
+            nonlocal calls
+            calls += 1
+            return valid_localization_observation()
+
+    context = healthy_registry_context()
+    from tests.causal.test_production_registry import NOW, health_report
+
+    report = health_report(context)
+    composition_type = import_module(
+        "xihevideo_causal_qa.tools.causal.composition"
+    ).CausalToolComposition
+    pool = assemble_causal_tool_pool(
+        context,
+        health_report=report,
+        composition=composition_type.create(
+            localization_facade=LocalizationFacade(),
+        ),
+        now=NOW,
+    )
+    trusted = replace(
+        make_context(),
+        provider_versions=report.provider_versions,
+    )
+    executor = CausalFacadeExecutor(
+        pool=pool,
+        trusted_context=trusted,
+        clock=lambda: report.expires_at,
+    )
+
+    outcome = executor.invoke(make_invocation())
+
+    assert calls == 0
+    assert outcome.status is ExecutionStatus.FAILED_TERMINAL
+    assert outcome.error_code is ErrorCode.CAUSAL_CAPABILITY_UNAVAILABLE
+    assert f"health-snapshot:{report.snapshot_id}" in outcome.provenance
+
+
+def test_executor_rejects_trusted_provider_version_mismatch_before_handler() -> None:
+    calls = 0
+
+    def handler(*_args):
+        nonlocal calls
+        calls += 1
+        return valid_localization_observation()
+
+    executor = executor_with(
+        handler,
+        provider_versions={"locate_video_candidates": "unexpected-v2"},
+    )
+
+    outcome = executor.invoke(make_invocation())
+
+    assert calls == 0
+    assert outcome.status is ExecutionStatus.FAILED_TERMINAL
+    assert outcome.error_code is ErrorCode.CAUSAL_CAPABILITY_UNAVAILABLE
+    assert outcome.observation["technical_error"]["reason_code"] == (
+        "provider_version_mismatch"
+    )
