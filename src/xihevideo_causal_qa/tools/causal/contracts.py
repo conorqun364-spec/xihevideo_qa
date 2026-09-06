@@ -401,6 +401,17 @@ class TemporalEvidenceResult:
         object.__setattr__(self, "evidence_refs", _freeze_refs("evidence_refs", self.evidence_refs))
         object.__setattr__(self, "provenance", _freeze_refs("provenance", self.provenance))
 
+    def to_observation(self) -> Mapping[str, Any]:
+        return {
+            "status": self.status.value,
+            "before": self.before,
+            "target": ({"anchor_occurrence_id": self.anchor_occurrence_id},),
+            "after": self.after,
+            "coverage": {"complete": self.coverage_complete, "gaps": self.gaps},
+            "provenance": self.provenance,
+            "source_refs": self.evidence_refs,
+        }
+
 
 @dataclass(frozen=True, slots=True)
 class SufficiencyDecision:
