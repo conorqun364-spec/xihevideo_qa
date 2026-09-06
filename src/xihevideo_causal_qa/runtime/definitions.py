@@ -67,6 +67,107 @@ RESOURCE_BUDGET_KEYS = frozenset(
     }
 )
 
+LEGACY_AGENT_COMPATIBILITY_MATRIX: Mapping[str, Mapping[str, object]] = freeze_value(
+    {
+        "general-purpose": {
+            "legacy_tools": None,
+            "legacy_disallowed_tools": ("agent", "create_event"),
+            "canonical_tools": (
+                "locate_video_candidates",
+                "retrieve_causal_evidence",
+            ),
+            "canonical_roles": ("localization", "causal_evidence"),
+            "max_turns": 100,
+        },
+        "video-review": {
+            "legacy_tools": (
+                "get_video_metadata",
+                "search_events",
+                "get_evidence",
+                "extract_frames",
+                "recognize_video_actions",
+                "recognize_ocr",
+                "crop_clip",
+                "vlm_analyze_clip",
+                "rule_evaluate",
+            ),
+            "legacy_disallowed_tools": ("agent", "create_event"),
+            "canonical_tools": (
+                "locate_video_candidates",
+                "refine_span_boundary",
+                "verify_video_candidate",
+            ),
+            "canonical_roles": (
+                "localization",
+                "boundary_refinement",
+                "verification",
+            ),
+            "max_turns": 100,
+        },
+        "audio-evidence": {
+            "legacy_tools": (
+                "get_video_metadata",
+                "extract_audio",
+                "transcribe_audio",
+                "detect_keywords",
+                "detect_sound_events",
+                "audio_visual_fusion",
+                "search_events",
+                "get_evidence",
+            ),
+            "legacy_disallowed_tools": ("agent", "create_event"),
+            "canonical_tools": (
+                "locate_video_candidates",
+                "retrieve_causal_evidence",
+            ),
+            "canonical_roles": ("localization", "causal_evidence"),
+            "max_turns": 60,
+        },
+        "verification": {
+            "legacy_tools": (
+                "get_video_metadata",
+                "search_events",
+                "get_evidence",
+                "recognize_video_actions",
+                "crop_clip",
+                "vlm_analyze_clip",
+                "rule_evaluate",
+            ),
+            "legacy_disallowed_tools": ("agent", "create_event"),
+            "canonical_tools": ("verify_video_candidate",),
+            "canonical_roles": ("verification",),
+            "max_turns": 80,
+        },
+        "plan": {
+            "legacy_tools": (
+                "get_video_metadata",
+                "search_events",
+                "get_evidence",
+            ),
+            "legacy_disallowed_tools": (
+                "agent",
+                "create_event",
+                "vlm_analyze_clip",
+            ),
+            "canonical_tools": ("locate_video_candidates",),
+            "canonical_roles": ("localization",),
+            "max_turns": 30,
+        },
+        "explore": {
+            "legacy_tools": (
+                "get_video_metadata",
+                "search_events",
+                "get_evidence",
+                "recognize_ocr",
+            ),
+            "legacy_disallowed_tools": ("agent", "create_event"),
+            "canonical_tools": ("locate_video_candidates",),
+            "canonical_roles": ("localization",),
+            "max_turns": 50,
+        },
+    }
+)
+
 _DEFINITION_VALUE_FIELDS = (
     "name",
     "version",
@@ -220,9 +321,11 @@ def _normalize_phases(values: object) -> tuple[CausalPhase, ...]:
 
 
 def _freeze_budget(values: object) -> Mapping[str, int | float]:
-    if not isinstance(values, Mapping) or not values:
-        _definition_error("resource_budget must be a non-empty mapping")
-    normalized: dict[str, int | float] = {}
+    if not isinstance(values, Mapping):
+        _definition_error("resource_budget must be a mapping")
+    normalized: dict[str, int | float] = {
+        key: 0 for key in sorted(RESOURCE_BUDGET_KEYS)
+    }
     for raw_key, value in values.items():
         key = _require_text("resource_budget key", raw_key)
         if key not in RESOURCE_BUDGET_KEYS:
@@ -393,8 +496,8 @@ def _normalize_definition_values(values: Mapping[str, object]) -> dict[str, obje
         ("tokens", token_budget),
         ("wall_time_ms", timeout_ms),
     ):
-        ceiling = resource_budget.get(resource)
-        if ceiling is not None and limit > ceiling:
+        ceiling = resource_budget[resource]
+        if limit > ceiling:
             _definition_error(
                 "explicit agent limits cannot exceed resource_budget",
                 details={"resource": resource, "limit": limit, "ceiling": ceiling},
@@ -572,6 +675,7 @@ class DefinitionContext:
     phase: CausalPhase
     allowed_tools: tuple[str, ...]
     allowed_roles: tuple[CausalRole, ...]
+    permission_policy_id: str
     resource_budget: Mapping[str, int | float]
     current_depth: int
     max_depth: int
@@ -618,6 +722,11 @@ class DefinitionContext:
         object.__setattr__(self, "phase", phase)
         object.__setattr__(
             self,
+            "permission_policy_id",
+            _require_text("permission_policy_id", self.permission_policy_id),
+        )
+        object.__setattr__(
+            self,
             "allowed_tools",
             _normalize_tools("allowed_tools", self.allowed_tools),
         )
@@ -660,7 +769,7 @@ def _budget_expands(
     candidate: Mapping[str, int | float],
     ceiling: Mapping[str, int | float],
 ) -> bool:
-    return any(key not in ceiling or value > ceiling[key] for key, value in candidate.items())
+    return any(candidate[key] > ceiling[key] for key in RESOURCE_BUDGET_KEYS)
 
 
 def _definition_context_issues(
@@ -678,6 +787,8 @@ def _definition_context_issues(
         issues.add("tool_out_of_context")
     if not set(definition.allowed_roles).issubset(context.allowed_roles):
         issues.add("role_out_of_context")
+    if definition.permission_policy_id != context.permission_policy_id:
+        issues.add("permission_policy_out_of_context")
     if _budget_expands(definition.resource_budget, context.resource_budget):
         issues.add("resource_budget_out_of_context")
     if definition.max_depth > context.max_depth or context.current_depth > definition.max_depth:
@@ -688,8 +799,8 @@ def _definition_context_issues(
         ("wall_time_ms", definition.timeout_ms),
     )
     for budget_name, value in numeric_limits:
-        ceiling = context.resource_budget.get(budget_name)
-        if ceiling is not None and value > ceiling:
+        ceiling = context.resource_budget[budget_name]
+        if value > ceiling:
             issues.add(f"{budget_name}_out_of_context")
     return tuple(sorted(issues))
 
@@ -719,7 +830,7 @@ def _builtin_orchestrator(context: DefinitionContext) -> AgentDefinition:
         allowed_roles=roles,
         allowed_phases=allowed_phases,
         scope=context.scope,
-        permission_policy_id="causal-read-only-v1",
+        permission_policy_id=context.permission_policy_id,
         permissions=AgentPermissions(),
         resource_budget=context.resource_budget,
         max_turns=max(1, int(context.resource_budget.get("model_turns", 1))),
@@ -815,6 +926,8 @@ def validate_child_definition(
         reasons.add("tool_expansion")
     if not set(child.allowed_roles).issubset(parent.allowed_roles):
         reasons.add("role_expansion")
+    if child.permission_policy_id != parent.permission_policy_id:
+        reasons.add("permission_policy_expansion")
     if _budget_expands(child.resource_budget, parent.resource_budget):
         reasons.add("resource_budget_expansion")
     if child.max_turns > parent.max_turns:
@@ -855,10 +968,55 @@ def adapt_legacy_agent_definition(
         _definition_error("legacy AgentService definition must be a mapping")
     if not isinstance(context, DefinitionContext):
         _definition_error("legacy adapter requires a DefinitionContext")
-    if "tools" not in legacy or legacy.get("tools") is None:
+    agent_name = _normalize_agent_name(
+        legacy.get("agentType", legacy.get("agent_type"))
+    )
+    compatibility = LEGACY_AGENT_COMPATIBILITY_MATRIX.get(agent_name)
+    if compatibility is None:
         _definition_error(
-            "legacy AgentService definitions require an explicit tools allowlist"
+            "legacy AgentService agent type is not in the frozen compatibility matrix",
+            details={"agent_type": agent_name},
         )
+    if "tools" not in legacy:
+        _definition_error("legacy AgentService definitions must declare tools")
+    expected_legacy_tools = compatibility["legacy_tools"]
+    actual_legacy_tools = legacy["tools"]
+    if expected_legacy_tools is None:
+        tools_match = actual_legacy_tools is None
+    else:
+        tools_match = tuple(
+            _require_text("legacy tools", item)
+            for item in _as_items("legacy tools", actual_legacy_tools, required=True)
+        ) == expected_legacy_tools
+    if not tools_match:
+        _definition_error(
+            "legacy tools do not match the frozen compatibility matrix",
+            details={"agent_type": agent_name},
+        )
+
+    has_camel_disallowed = "disallowedTools" in legacy
+    has_snake_disallowed = "disallowed_tools" in legacy
+    if has_camel_disallowed == has_snake_disallowed:
+        _definition_error(
+            "legacy AgentService definitions must declare one disallowed tools field"
+        )
+    raw_disallowed_tools = legacy[
+        "disallowedTools" if has_camel_disallowed else "disallowed_tools"
+    ]
+    actual_disallowed_tools = tuple(
+        _require_text("legacy disallowed tools", item)
+        for item in _as_items(
+            "legacy disallowed tools",
+            raw_disallowed_tools,
+            required=True,
+        )
+    )
+    if actual_disallowed_tools != compatibility["legacy_disallowed_tools"]:
+        _definition_error(
+            "legacy disallowed tools do not match the frozen compatibility matrix",
+            details={"agent_type": agent_name},
+        )
+
     permission_mode = legacy.get(
         "permissionMode",
         legacy.get("permission_mode", AgentPermissionMode.READ_ONLY.value),
@@ -869,31 +1027,35 @@ def adapt_legacy_agent_definition(
             details={"permission_mode": permission_mode},
         )
 
-    tools = _normalize_tools("tools", legacy["tools"])
-    roles = tuple(
-        sorted({TOOL_ROLE_BY_NAME[tool] for tool in tools}, key=lambda role: role.value)
+    tools = _normalize_tools("tools", compatibility["canonical_tools"])
+    disallowed_tools = tuple(sorted(set(TOOL_ROLE_BY_NAME).difference(tools)))
+    roles = _normalize_roles(compatibility["canonical_roles"])
+    raw_max_turns = legacy.get(
+        "maxTurns",
+        legacy.get("max_turns", compatibility["max_turns"]),
     )
-    raw_max_turns = legacy.get("maxTurns", legacy.get("max_turns", 1))
     max_turns = _require_int("max_turns", raw_max_turns, minimum=1)
-    model_turn_ceiling = context.resource_budget.get("model_turns")
-    if model_turn_ceiling is not None:
-        max_turns = min(max_turns, max(1, int(model_turn_ceiling)))
+    if max_turns > compatibility["max_turns"]:
+        _definition_error(
+            "legacy max_turns exceeds the frozen compatibility ceiling",
+            details={"agent_type": agent_name, "max_turns": max_turns},
+        )
+    max_turns = min(max_turns, int(context.resource_budget["model_turns"]))
+    if max_turns < 1:
+        _definition_error("legacy agent has no model turn budget")
     source = str(legacy.get("source") or "legacy-agent-service").strip()
     definition = AgentDefinition.create(
-        name=legacy.get("agentType", legacy.get("agent_type")),
+        name=agent_name,
         version=version,
         description=legacy.get("description") or "Legacy AgentService worker.",
         model_id=legacy.get("model") or "agent-runtime",
         model_version=legacy.get("modelVersion", legacy.get("model_version", "legacy")),
         tools=tools,
-        disallowed_tools=legacy.get(
-            "disallowedTools",
-            legacy.get("disallowed_tools", ()),
-        ),
+        disallowed_tools=disallowed_tools,
         allowed_roles=roles,
         allowed_phases=(context.phase,),
         scope=context.scope,
-        permission_policy_id="legacy-agent-service-read-only-v1",
+        permission_policy_id=context.permission_policy_id,
         permissions=AgentPermissions(),
         resource_budget=context.resource_budget,
         max_turns=max_turns,
@@ -917,7 +1079,7 @@ def adapt_legacy_agent_definition(
 resolve_legacy_agent_definition = adapt_legacy_agent_definition
 
 
-AGENT_DEFINITION_SCHEMA_SNAPSHOT: Mapping[str, object] = MappingProxyType(
+AGENT_DEFINITION_SCHEMA_SNAPSHOT: Mapping[str, object] = freeze_value(
     {
         "version": AGENT_DEFINITION_SCHEMA_VERSION,
         "output_kinds": tuple(kind.value for kind in AgentOutputKind),
@@ -930,6 +1092,7 @@ AGENT_DEFINITION_SCHEMA_SNAPSHOT: Mapping[str, object] = MappingProxyType(
         "tool_roles": {
             name: role.value for name, role in sorted(TOOL_ROLE_BY_NAME.items())
         },
+        "legacy_compatibility_matrix": LEGACY_AGENT_COMPATIBILITY_MATRIX,
         "legacy_definition_version": LEGACY_AGENT_DEFINITION_VERSION,
         "authoritative_writes": (
             "publish_answer",
@@ -948,6 +1111,7 @@ __all__ = [
     "AGENT_DEFINITION_SCHEMA_SNAPSHOT",
     "AGENT_DEFINITION_SCHEMA_VERSION",
     "BUILTIN_AGENT_DEFINITION_VERSION",
+    "LEGACY_AGENT_COMPATIBILITY_MATRIX",
     "LEGACY_AGENT_DEFINITION_VERSION",
     "AgentDefinition",
     "AgentOutputKind",

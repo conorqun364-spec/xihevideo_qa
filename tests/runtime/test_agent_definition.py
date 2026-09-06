@@ -67,6 +67,7 @@ def make_context(
         "phase": CausalPhase.ANCHOR_LOCALIZE,
         "allowed_tools": ("locate_video_candidates", "verify_video_candidate"),
         "allowed_roles": (CausalRole.LOCALIZATION, CausalRole.VERIFICATION),
+        "permission_policy_id": "causal-read-only-v1",
         "resource_budget": {
             "model_turns": 8,
             "tokens": 4_096,
@@ -148,6 +149,53 @@ def test_definition_explicit_limits_cannot_exceed_its_resource_budget(
     assert getattr(invalid.value, "code", None) is ErrorCode.DEFINITION_INVALID
 
 
+def test_resource_budgets_normalize_every_resource_key_with_zero_defaults() -> None:
+    module = definitions_module()
+    partial_budget = {
+        "model_turns": 8,
+        "tokens": 4_096,
+        "wall_time_ms": 30_000,
+    }
+
+    definition = make_definition(module, resource_budget=partial_budget)
+    context = make_context(
+        module,
+        definitions=(definition,),
+        resource_budget={},
+    )
+
+    assert set(definition.resource_budget) == module.RESOURCE_BUDGET_KEYS
+    assert definition.resource_budget["tool_calls"] == 0
+    assert definition.resource_budget["provider_cost"] == 0
+    assert set(context.resource_budget) == module.RESOURCE_BUDGET_KEYS
+    assert all(value == 0 for value in context.resource_budget.values())
+
+
+@pytest.mark.parametrize(
+    "omitted_resource",
+    ["model_turns", "tokens", "wall_time_ms"],
+)
+def test_omitted_explicit_budget_resources_are_zero_not_unlimited(
+    omitted_resource: str,
+) -> None:
+    module = definitions_module()
+    budget = {
+        "model_turns": 8,
+        "tokens": 4_096,
+        "tool_calls": 8,
+        "provider_cost": 1.0,
+        "media_bytes": 1_024,
+        "gpu_seconds": 10.0,
+        "wall_time_ms": 30_000,
+    }
+    budget.pop(omitted_resource)
+
+    with pytest.raises(ValueError) as invalid:
+        make_definition(module, resource_budget=budget)
+
+    assert getattr(invalid.value, "code", None) is ErrorCode.DEFINITION_INVALID
+
+
 def test_resolve_agent_definition_enforces_version_phase_scope_and_policy() -> None:
     module = definitions_module()
     definition = make_definition(module)
@@ -214,6 +262,25 @@ def test_resolve_agent_definition_enforces_version_phase_scope_and_policy() -> N
         with pytest.raises(ValueError) as missing:
             module.resolve_agent_definition(name, version, context)
         assert getattr(missing.value, "code", None) is ErrorCode.DEFINITION_INVALID
+
+
+def test_resolve_agent_definition_requires_the_context_permission_policy() -> None:
+    module = definitions_module()
+    definition = make_definition(
+        module,
+        permission_policy_id="untrusted-read-only-policy",
+    )
+    context = make_context(module, definitions=(definition,))
+
+    with pytest.raises(ValueError) as denied:
+        module.resolve_agent_definition(
+            "video_qa_orchestrator",
+            "1.0.0",
+            context,
+        )
+
+    assert getattr(denied.value, "code", None) is ErrorCode.DEFINITION_INVALID
+    assert "permission_policy_out_of_context" in denied.value.details["reasons"]
 
 
 @pytest.mark.parametrize(
@@ -323,6 +390,43 @@ def test_child_definition_can_narrow_parent_authority() -> None:
         resource_budget={
             "model_turns": 4,
             "tokens": 2_048,
+            "wall_time_ms": 15_000,
+        },
+        max_turns=4,
+        max_depth=1,
+        timeout_ms=15_000,
+        token_budget=2_048,
+        can_spawn_child=False,
+        output_kind=module.AgentOutputKind.OBSERVATION,
+        is_child=True,
+    )
+
+    decision = module.validate_child_definition(parent, child)
+
+    assert decision.allowed
+    assert decision.error_code is None
+    assert decision.reasons == ()
+    assert set(child.resource_budget) == module.RESOURCE_BUDGET_KEYS
+    assert child.resource_budget["tool_calls"] == 0
+    assert decision.parent_definition_hash == parent.definition_hash
+    assert decision.child_definition_hash == child.definition_hash
+
+
+def test_child_definition_cannot_switch_permission_policy() -> None:
+    module = definitions_module()
+    parent = make_definition(module)
+    child = make_definition(
+        module,
+        name="verification",
+        description="Verify one scoped candidate.",
+        model_id="verification-model",
+        tools=("verify_video_candidate",),
+        allowed_roles=(CausalRole.VERIFICATION,),
+        allowed_phases=(CausalPhase.ANCHOR_CONFIRM,),
+        permission_policy_id="different-read-only-policy",
+        resource_budget={
+            "model_turns": 4,
+            "tokens": 2_048,
             "tool_calls": 4,
             "provider_cost": 0.5,
             "media_bytes": 512,
@@ -340,11 +444,9 @@ def test_child_definition_can_narrow_parent_authority() -> None:
 
     decision = module.validate_child_definition(parent, child)
 
-    assert decision.allowed
-    assert decision.error_code is None
-    assert decision.reasons == ()
-    assert decision.parent_definition_hash == parent.definition_hash
-    assert decision.child_definition_hash == child.definition_hash
+    assert not decision.allowed
+    assert decision.error_code is ErrorCode.DEFINITION_INVALID
+    assert "permission_policy_expansion" in decision.reasons
 
 
 @pytest.mark.parametrize(
@@ -390,35 +492,169 @@ def test_child_definition_cannot_publish_answer_envelopes(output_kind: str) -> N
     assert getattr(forbidden.value, "code", None) is ErrorCode.DEFINITION_INVALID
 
 
-def test_legacy_agent_service_definition_is_adapted_to_an_explicit_version() -> None:
+LEGACY_BUILTIN_PAYLOADS: tuple[dict[str, object], ...] = (
+    {
+        "agentType": "general-purpose",
+        "description": "General-purpose isolated video intelligence subagent.",
+        "tools": None,
+        "disallowedTools": ["agent", "create_event"],
+        "model": "",
+        "permissionMode": "read_only",
+        "maxTurns": 100,
+        "source": "builtin",
+    },
+    {
+        "agentType": "video-review",
+        "description": "Focused visual review subagent for candidate video events.",
+        "tools": [
+            "get_video_metadata",
+            "search_events",
+            "get_evidence",
+            "extract_frames",
+            "recognize_video_actions",
+            "recognize_ocr",
+            "crop_clip",
+            "vlm_analyze_clip",
+            "rule_evaluate",
+        ],
+        "disallowedTools": ["agent", "create_event"],
+        "model": "",
+        "permissionMode": "read_only",
+        "maxTurns": 100,
+        "source": "builtin",
+    },
+    {
+        "agentType": "audio-evidence",
+        "description": "Focused audio/transcript evidence subagent.",
+        "tools": [
+            "get_video_metadata",
+            "extract_audio",
+            "transcribe_audio",
+            "detect_keywords",
+            "detect_sound_events",
+            "audio_visual_fusion",
+            "search_events",
+            "get_evidence",
+        ],
+        "disallowedTools": ["agent", "create_event"],
+        "model": "",
+        "permissionMode": "read_only",
+        "maxTurns": 60,
+        "source": "builtin",
+    },
+    {
+        "agentType": "verification",
+        "description": "Evidence verification subagent.",
+        "tools": [
+            "get_video_metadata",
+            "search_events",
+            "get_evidence",
+            "recognize_video_actions",
+            "crop_clip",
+            "vlm_analyze_clip",
+            "rule_evaluate",
+        ],
+        "disallowedTools": ["agent", "create_event"],
+        "model": "",
+        "permissionMode": "read_only",
+        "maxTurns": 80,
+        "source": "builtin",
+    },
+    {
+        "agentType": "plan",
+        "description": "Planning-only subagent.",
+        "tools": ["get_video_metadata", "search_events", "get_evidence"],
+        "disallowedTools": ["agent", "create_event", "vlm_analyze_clip"],
+        "model": "",
+        "permissionMode": "read_only",
+        "maxTurns": 30,
+        "source": "builtin",
+    },
+    {
+        "agentType": "explore",
+        "description": "Exploration subagent for low-risk context gathering.",
+        "tools": [
+            "get_video_metadata",
+            "search_events",
+            "get_evidence",
+            "recognize_ocr",
+        ],
+        "disallowedTools": ["agent", "create_event"],
+        "model": "",
+        "permissionMode": "read_only",
+        "maxTurns": 50,
+        "source": "builtin",
+    },
+)
+
+LEGACY_CANONICAL_TOOLS = {
+    "general-purpose": (
+        "locate_video_candidates",
+        "retrieve_causal_evidence",
+    ),
+    "video-review": (
+        "locate_video_candidates",
+        "refine_span_boundary",
+        "verify_video_candidate",
+    ),
+    "audio-evidence": (
+        "locate_video_candidates",
+        "retrieve_causal_evidence",
+    ),
+    "verification": ("verify_video_candidate",),
+    "plan": ("locate_video_candidates",),
+    "explore": ("locate_video_candidates",),
+}
+
+
+@pytest.mark.parametrize(
+    "legacy",
+    LEGACY_BUILTIN_PAYLOADS,
+    ids=lambda payload: str(payload["agentType"]),
+)
+def test_real_legacy_builtin_agent_definitions_use_the_frozen_safe_matrix(
+    legacy: dict[str, object],
+) -> None:
     module = definitions_module()
+    agent_type = str(legacy["agentType"])
+    expected_tools = LEGACY_CANONICAL_TOOLS[agent_type]
+    expected_roles = tuple(
+        sorted(
+            {module.TOOL_ROLE_BY_NAME[tool] for tool in expected_tools},
+            key=lambda role: role.value,
+        )
+    )
     context = make_context(
         module,
         definitions=(),
         phase=CausalPhase.ANCHOR_CONFIRM,
-        allowed_tools=("verify_video_candidate",),
-        allowed_roles=(CausalRole.VERIFICATION,),
-    )
-
-    definition = module.adapt_legacy_agent_definition(
-        {
-            "agentType": "video_review_subagent",
-            "description": "Legacy verification worker.",
-            "tools": ["verify_candidate"],
-            "disallowedTools": ["refine_span_boundary"],
-            "model": "legacy-verifier",
-            "permissionMode": "read_only",
-            "maxTurns": 4,
-            "source": "legacy-agent-service",
+        allowed_tools=expected_tools,
+        allowed_roles=expected_roles,
+        resource_budget={
+            "model_turns": 100,
+            "tokens": 4_096,
+            "tool_calls": 100,
+            "provider_cost": 10.0,
+            "media_bytes": 1_024,
+            "gpu_seconds": 100.0,
+            "wall_time_ms": 30_000,
         },
-        context,
     )
 
-    assert definition.name == "video-review"
+    definition = module.adapt_legacy_agent_definition(legacy, context)
+
+    assert set(module.LEGACY_AGENT_COMPATIBILITY_MATRIX) == set(
+        LEGACY_CANONICAL_TOOLS
+    )
+    assert definition.name == agent_type
     assert definition.version == module.LEGACY_AGENT_DEFINITION_VERSION
-    assert definition.tools == ("verify_video_candidate",)
-    assert definition.disallowed_tools == ("refine_span_boundary",)
-    assert definition.allowed_roles == (CausalRole.VERIFICATION,)
+    assert definition.tools == expected_tools
+    assert definition.disallowed_tools == tuple(
+        sorted(set(module.TOOL_ROLE_BY_NAME).difference(expected_tools))
+    )
+    assert definition.allowed_roles == expected_roles
+    assert definition.permission_policy_id == context.permission_policy_id
+    assert definition.max_turns == legacy["maxTurns"]
     assert definition.scope == context.scope
     assert definition.is_child
     assert not definition.can_spawn_child
@@ -430,37 +666,85 @@ def test_legacy_agent_service_definition_is_adapted_to_an_explicit_version() -> 
 @pytest.mark.parametrize(
     "legacy_override",
     [
-        {"tools": None},
-        {"tools": ["*"]},
-        {"tools": ["search_events"]},
+        {"agentType": "unknown-worker"},
+        {
+            "tools": [
+                "get_video_metadata",
+                "search_events",
+                "get_evidence",
+                "extract_frames",
+                "recognize_video_actions",
+                "recognize_ocr",
+                "crop_clip",
+                "vlm_analyze_clip",
+                "rule_evaluate",
+                "delete_event",
+            ]
+        },
+        {
+            "tools": [
+                "get_video_metadata",
+                "search_events",
+                "get_evidence",
+                "extract_frames",
+                "recognize_video_actions",
+                "recognize_ocr",
+                "crop_clip",
+                "vlm_analyze_clip",
+            ]
+        },
+        {"disallowedTools": ["agent"]},
         {"permissionMode": "bubble"},
+        {"maxTurns": 101},
     ],
 )
 def test_legacy_agent_service_adapter_fails_closed(
     legacy_override: dict[str, object],
 ) -> None:
     module = definitions_module()
+    legacy = dict(LEGACY_BUILTIN_PAYLOADS[1])
+    legacy.update(legacy_override)
+    expected_tools = LEGACY_CANONICAL_TOOLS["video-review"]
+    expected_roles = tuple(
+        sorted(
+            {module.TOOL_ROLE_BY_NAME[tool] for tool in expected_tools},
+            key=lambda role: role.value,
+        )
+    )
     context = make_context(
         module,
         definitions=(),
         phase=CausalPhase.ANCHOR_CONFIRM,
-        allowed_tools=("verify_video_candidate",),
-        allowed_roles=(CausalRole.VERIFICATION,),
+        allowed_tools=expected_tools,
+        allowed_roles=expected_roles,
+        resource_budget={
+            "model_turns": 100,
+            "tokens": 4_096,
+            "tool_calls": 100,
+            "provider_cost": 10.0,
+            "media_bytes": 1_024,
+            "gpu_seconds": 100.0,
+            "wall_time_ms": 30_000,
+        },
     )
-    legacy: dict[str, object] = {
-        "agentType": "verification",
-        "description": "Legacy verification worker.",
-        "tools": ["verify_candidate"],
-        "model": "legacy-verifier",
-        "permissionMode": "read_only",
-        "maxTurns": 4,
-    }
-    legacy.update(legacy_override)
 
     with pytest.raises(ValueError) as invalid:
         module.adapt_legacy_agent_definition(legacy, context)
 
     assert getattr(invalid.value, "code", None) is ErrorCode.DEFINITION_INVALID
+
+
+def test_definition_schema_and_legacy_matrix_are_deeply_immutable() -> None:
+    module = definitions_module()
+
+    with pytest.raises(TypeError):
+        module.AGENT_DEFINITION_SCHEMA_SNAPSHOT["version"] = "changed"
+    with pytest.raises(TypeError):
+        module.AGENT_DEFINITION_SCHEMA_SNAPSHOT["tool_roles"][
+            "locate_video_candidates"
+        ] = "changed"
+    with pytest.raises(TypeError):
+        module.LEGACY_AGENT_COMPATIBILITY_MATRIX["plan"]["max_turns"] = 999
 
 
 def test_definition_schema_snapshot_and_runtime_exports_are_stable() -> None:
@@ -491,5 +775,9 @@ def test_definition_schema_snapshot_and_runtime_exports_are_stable() -> None:
     assert runtime.AgentDefinition is module.AgentDefinition
     assert runtime.AgentOutputKind is module.AgentOutputKind
     assert runtime.DefinitionContext is module.DefinitionContext
+    assert (
+        runtime.LEGACY_AGENT_COMPATIBILITY_MATRIX
+        is module.LEGACY_AGENT_COMPATIBILITY_MATRIX
+    )
     assert runtime.resolve_agent_definition is module.resolve_agent_definition
     assert runtime.validate_child_definition is module.validate_child_definition
