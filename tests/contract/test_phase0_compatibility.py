@@ -60,13 +60,19 @@ def test_machine_readable_phase0_report_archives_versions_and_digests() -> None:
     assert report["contracts"] == contract_manifest()
     assert report["migration_versions"] == ["0001"]
     assert report["fixture_digests"] == fixture_digests()
+    discovered = discover_migrations()
+    archived_count = len(report["migration_versions"])
+    archived_migrations = discovered[:archived_count]
+    assert [migration.version for migration in archived_migrations] == report[
+        "migration_versions"
+    ]
     assert report["migrations"] == [
         {
             "version": migration.version,
             "name": migration.name,
             "checksum": migration.checksum,
         }
-        for migration in discover_migrations()
+        for migration in archived_migrations
     ]
     verification = report["verification"]
     assert verification["command"] == (
