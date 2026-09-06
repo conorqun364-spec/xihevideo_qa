@@ -81,7 +81,7 @@ def test_machine_readable_phase0_report_archives_versions_and_digests() -> None:
     assert verification["errors"] == 0
     assert verification["skipped"] == 0
     assert verification["exit_code"] == 0
-    assert verification["verified_on"] == "2026-09-05"
+    assert verification["verified_on"] == "2026-09-06"
 
     artifact = ROOT / verification["artifact"]
     assert artifact.is_file()
