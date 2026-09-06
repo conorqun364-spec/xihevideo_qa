@@ -6,6 +6,11 @@ from enum import Enum
 from typing import Any, Mapping, Sequence
 
 from xihevideo_causal_qa.contracts import freeze_value, sha256_digest
+from xihevideo_causal_qa.contracts.authority_root import (
+    Phase0AuthorityRoot,
+    _is_phase0_root_capability,
+)
+from xihevideo_causal_qa.query.causal.contracts import QuerySnapshot
 from xihevideo_causal_qa.runtime.errors import ContractError, ErrorCode
 from xihevideo_causal_qa.services.revision_contracts import (
     GlobalTimeSpan,
@@ -15,7 +20,7 @@ from xihevideo_causal_qa.services.revision_contracts import (
 )
 
 
-RETRIEVAL_SCHEMA_VERSION = "1.1.0"
+RETRIEVAL_SCHEMA_VERSION = "2.0.0"
 _FORBIDDEN_VECTOR_FIELDS = frozenset(
     {"vector", "embedding", "vector_json", "vector_bytes", "embedding_payload"}
 )
@@ -83,10 +88,12 @@ class QueryEmbeddingContract:
     index_generation: str
     base_index_revision: str
     provenance: tuple[str, ...]
+    authority_id: str = "unbound"
 
     @classmethod
     def create(cls, **values: Any) -> "QueryEmbeddingContract":
         payload = dict(values)
+        payload.setdefault("authority_id", "unbound")
         return cls(
             query_embedding_contract_id=_query_embedding_contract_id(payload),
             **payload,
@@ -105,6 +112,7 @@ class QueryEmbeddingContract:
             "similarity_contract_id",
             "index_generation",
             "base_index_revision",
+            "authority_id",
         ):
             _require_text(name, getattr(self, name))
         if not isinstance(self.scope, ScopeContext):
@@ -228,6 +236,8 @@ class RetrievalSeedSpan:
     quality_score: float
     coverage_complete: bool
     provenance: tuple[str, ...]
+    authority_id: str = "unbound"
+    localization_receipt_id: str = "unbound"
 
     def __post_init__(self) -> None:
         for name in (
@@ -242,6 +252,8 @@ class RetrievalSeedSpan:
             "similarity_contract_id",
             "index_generation",
             "base_index_revision",
+            "authority_id",
+            "localization_receipt_id",
         ):
             _require_text(name, getattr(self, name))
         if isinstance(self.dimension, bool) or not isinstance(self.dimension, int) or self.dimension <= 0:
@@ -259,6 +271,341 @@ class RetrievalSeedSpan:
     @property
     def qualified(self) -> bool:
         return self.coverage_complete and self.quality_score > 0.0
+
+
+def _localization_receipt_id(payload: Mapping[str, Any]) -> str:
+    digest = sha256_digest(payload)
+    return f"localization-receipt-{digest.split(':', 1)[1][:24]}"
+
+
+@dataclass(frozen=True, slots=True)
+class LocalizationObservationReceipt:
+    receipt_id: str
+    authority_id: str
+    query_snapshot_id: str
+    source_observation_id: str
+    scope: ScopeContext
+    span: GlobalTimeSpan
+    channel: str
+    model_id: str
+    model_version: str
+    dimension: int
+    normalization: str
+    metric: str
+    similarity_contract_id: str
+    index_generation: str
+    base_index_revision: str
+    quality_score: float
+    coverage_complete: bool
+    provenance: tuple[str, ...]
+
+    @classmethod
+    def _issue(cls, **values: Any) -> "LocalizationObservationReceipt":
+        payload = dict(values)
+        return cls(receipt_id=_localization_receipt_id(payload), **payload)
+
+    def __post_init__(self) -> None:
+        for name in (
+            "receipt_id",
+            "authority_id",
+            "query_snapshot_id",
+            "source_observation_id",
+            "channel",
+            "model_id",
+            "model_version",
+            "normalization",
+            "metric",
+            "similarity_contract_id",
+            "index_generation",
+            "base_index_revision",
+        ):
+            _require_text(name, getattr(self, name))
+        if not isinstance(self.scope, ScopeContext) or not isinstance(
+            self.span, GlobalTimeSpan
+        ):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "localization receipts require typed scope and global PTS span",
+            )
+        if (
+            isinstance(self.dimension, bool)
+            or not isinstance(self.dimension, int)
+            or self.dimension <= 0
+        ):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "localization receipt dimension must be positive",
+            )
+        if not math.isfinite(self.quality_score) or not 0.0 <= self.quality_score <= 1.0:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "localization receipt quality_score must be within [0, 1]",
+            )
+        if not isinstance(self.coverage_complete, bool):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "localization receipt coverage_complete must be a boolean",
+            )
+        object.__setattr__(self, "provenance", _freeze_provenance(self.provenance))
+        payload = {
+            name: getattr(self, name)
+            for name in self.__dataclass_fields__
+            if name != "receipt_id"
+        }
+        if self.receipt_id != _localization_receipt_id(payload):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "localization receipt identity does not match its contents",
+            )
+
+
+class LocalizationObservationAuthority:
+    def __init__(
+        self,
+        *_args: object,
+        **_kwargs: object,
+    ) -> None:
+        raise ContractError(
+            ErrorCode.CONTRACT_INVALID,
+            "localization observation authorities can only be created by Phase0AuthorityRoot",
+        )
+
+    @classmethod
+    def _create(
+        cls,
+        authority_root: Phase0AuthorityRoot,
+        snapshot: QuerySnapshot,
+        *,
+        authority_id: str,
+        provenance: tuple[str, ...],
+        _capability: object | None = None,
+    ) -> "LocalizationObservationAuthority":
+        if not _is_phase0_root_capability(authority_root, _capability):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "localization observation authority requires an internal root capability",
+            )
+        if type(authority_root) is not Phase0AuthorityRoot:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "localization observation authority requires the exact Phase 0 root",
+            )
+        if not isinstance(snapshot, QuerySnapshot):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "localization observation authority requires a frozen QuerySnapshot",
+            )
+        _require_text("authority_id", authority_id)
+        instance = object.__new__(cls)
+        instance._authority_root = authority_root
+        instance._snapshot = snapshot
+        instance._authority_id = authority_id
+        instance._provenance = _freeze_provenance(provenance)
+        instance._receipts = {}
+        authority_root._register_authority(
+            "localization_observation", instance, _capability=_capability
+        )
+        return instance
+
+    def is_root_issued_authority(self) -> bool:
+        return self._authority_root.owns_authority(
+            "localization_observation", self
+        )
+
+    def issue_receipt(
+        self,
+        *,
+        source_observation_id: str,
+        span: GlobalTimeSpan,
+        channel: str,
+        model_id: str,
+        model_version: str,
+        dimension: int,
+        normalization: str,
+        metric: str,
+        similarity_contract_id: str,
+        index_generation: str,
+        quality_score: float,
+        coverage_complete: bool,
+        provenance: tuple[str, ...],
+    ) -> LocalizationObservationReceipt:
+        if not isinstance(span, GlobalTimeSpan) or not (
+            self._snapshot.search_span.start_ms <= span.start_ms
+            and span.end_ms <= self._snapshot.search_span.end_ms
+        ):
+            raise ContractError(
+                ErrorCode.RETRIEVAL_CONTRACT_MISMATCH,
+                "localization observation is outside the frozen query span",
+            )
+        if index_generation not in self._snapshot.index_generations:
+            raise ContractError(
+                ErrorCode.RETRIEVAL_CONTRACT_MISMATCH,
+                "localization observation uses an inactive query generation",
+            )
+        receipt = LocalizationObservationReceipt._issue(
+            authority_id=self._authority_id,
+            query_snapshot_id=self._snapshot.query_snapshot_id,
+            source_observation_id=source_observation_id,
+            scope=self._snapshot.scope,
+            span=span,
+            channel=channel,
+            model_id=model_id,
+            model_version=model_version,
+            dimension=dimension,
+            normalization=normalization,
+            metric=metric,
+            similarity_contract_id=similarity_contract_id,
+            index_generation=index_generation,
+            base_index_revision=self._snapshot.base_index_revision,
+            quality_score=quality_score,
+            coverage_complete=coverage_complete,
+            provenance=tuple(dict.fromkeys((*self._provenance, *provenance))),
+        )
+        self._receipts[receipt.receipt_id] = receipt
+        return receipt
+
+    def is_issued_receipt(self, receipt: object) -> bool:
+        return (
+            isinstance(receipt, LocalizationObservationReceipt)
+            and receipt.authority_id == self._authority_id
+            and self._receipts.get(receipt.receipt_id) is receipt
+        )
+
+
+class LocalizationSeedAuthority:
+    def __init__(
+        self,
+        *_args: object,
+        **_kwargs: object,
+    ) -> None:
+        raise ContractError(
+            ErrorCode.CONTRACT_INVALID,
+            "localization seed authorities can only be created by Phase0AuthorityRoot",
+        )
+
+    @classmethod
+    def _create(
+        cls,
+        authority_root: Phase0AuthorityRoot,
+        snapshot: QuerySnapshot,
+        *,
+        observation_authority: LocalizationObservationAuthority,
+        authority_id: str,
+        provenance: tuple[str, ...],
+        _capability: object | None = None,
+    ) -> "LocalizationSeedAuthority":
+        if not _is_phase0_root_capability(authority_root, _capability):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "localization seed authority requires an internal root capability",
+            )
+        if type(authority_root) is not Phase0AuthorityRoot:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "localization seed authority requires the exact Phase 0 root",
+            )
+        if not isinstance(snapshot, QuerySnapshot):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "localization seed authority requires a frozen QuerySnapshot",
+            )
+        if type(observation_authority) is not LocalizationObservationAuthority:
+            raise ContractError(
+                ErrorCode.RETRIEVAL_CONTRACT_MISMATCH,
+                "seed authority requires the exact Phase 0 localization observation authority",
+            )
+        if (
+            not observation_authority.is_root_issued_authority()
+            or observation_authority._authority_root is not authority_root
+            or observation_authority._snapshot is not snapshot
+        ):
+            raise ContractError(
+                ErrorCode.RETRIEVAL_CONTRACT_MISMATCH,
+                "seed authority requires a root-issued observation authority for the same snapshot",
+            )
+        _require_text("authority_id", authority_id)
+        instance = object.__new__(cls)
+        instance._authority_root = authority_root
+        instance._snapshot = snapshot
+        instance._observation_authority = observation_authority
+        instance._authority_id = authority_id
+        instance._provenance = _freeze_provenance(provenance)
+        instance._seeds = {}
+        authority_root._register_authority(
+            "localization_seed", instance, _capability=_capability
+        )
+        return instance
+
+    def is_root_issued_authority(self) -> bool:
+        return self._authority_root.owns_authority("localization_seed", self)
+
+    def issue_seed(
+        self,
+        receipt: LocalizationObservationReceipt,
+    ) -> RetrievalSeedSpan:
+        if (
+            not isinstance(receipt, LocalizationObservationReceipt)
+            or not self._observation_authority.is_issued_receipt(receipt)
+        ):
+            raise ContractError(
+                ErrorCode.RETRIEVAL_CONTRACT_MISMATCH,
+                "retrieval seeds require the exact authority-issued localization receipt",
+            )
+        mismatches: list[str] = []
+        if receipt.query_snapshot_id != self._snapshot.query_snapshot_id:
+            mismatches.append("query_snapshot_id")
+        if receipt.base_index_revision != self._snapshot.base_index_revision:
+            mismatches.append("base_index_revision")
+        if receipt.index_generation not in self._snapshot.index_generations:
+            mismatches.append("index_generation")
+        if not (
+            self._snapshot.search_span.start_ms <= receipt.span.start_ms
+            and receipt.span.end_ms <= self._snapshot.search_span.end_ms
+        ):
+            mismatches.append("span")
+        try:
+            validate_revision_scope(self._snapshot.scope, receipt.scope)
+        except RevisionMismatchError as exc:
+            mismatches.extend(exc.details.get("mismatched_fields", ("scope",)))
+        if mismatches:
+            raise ContractError(
+                ErrorCode.RETRIEVAL_CONTRACT_MISMATCH,
+                "localization receipt is bound to another query snapshot",
+                details={"mismatched_fields": tuple(sorted(set(mismatches)))},
+            )
+        seed_id = f"seed-{receipt.receipt_id.split('-', 2)[-1]}"
+        seed = RetrievalSeedSpan(
+            retrieval_seed_id=seed_id,
+            query_snapshot_id=receipt.query_snapshot_id,
+            source_observation_id=receipt.source_observation_id,
+            scope=receipt.scope,
+            span=receipt.span,
+            channel=receipt.channel,
+            model_id=receipt.model_id,
+            model_version=receipt.model_version,
+            dimension=receipt.dimension,
+            normalization=receipt.normalization,
+            metric=receipt.metric,
+            similarity_contract_id=receipt.similarity_contract_id,
+            index_generation=receipt.index_generation,
+            base_index_revision=receipt.base_index_revision,
+            quality_score=receipt.quality_score,
+            coverage_complete=receipt.coverage_complete,
+            provenance=tuple(
+                dict.fromkeys((*receipt.provenance, f"localization_receipt:{receipt.receipt_id}"))
+            ),
+            authority_id=self._authority_id,
+            localization_receipt_id=receipt.receipt_id,
+        )
+        self._seeds[seed.retrieval_seed_id] = seed
+        return seed
+
+    def is_issued_seed(self, seed: object) -> bool:
+        return (
+            isinstance(seed, RetrievalSeedSpan)
+            and seed.authority_id == self._authority_id
+            and self._seeds.get(seed.retrieval_seed_id) is seed
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -677,6 +1024,15 @@ RETRIEVAL_SCHEMA_DIGEST = sha256_digest(
             QueryEmbeddingContract.__dataclass_fields__
         ),
         "seed_fields": tuple(RetrievalSeedSpan.__dataclass_fields__),
+        "localization_receipt_fields": tuple(
+            LocalizationObservationReceipt.__dataclass_fields__
+        ),
+        "localization_authority_boundary": (
+            "Phase0AuthorityRoot",
+            "LocalizationObservationAuthority.issue_receipt",
+            "LocalizationSeedAuthority.issue_seed",
+            "registered_receipt_identity_required",
+        ),
         "provider_hit_fields": tuple(ProviderRetrievalHit.__dataclass_fields__),
         "retrieval_hit_fields": tuple(RetrievalHit.__dataclass_fields__),
         "candidate_fields": tuple(CandidateSpan.__dataclass_fields__),
@@ -700,6 +1056,9 @@ __all__ = [
     "EmbeddingRecord",
     "EmbeddingRecordStatus",
     "EligibilitySelection",
+    "LocalizationObservationAuthority",
+    "LocalizationObservationReceipt",
+    "LocalizationSeedAuthority",
     "ProviderRetrievalHit",
     "QueryEmbeddingContract",
     "RETRIEVAL_SCHEMA_DIGEST",

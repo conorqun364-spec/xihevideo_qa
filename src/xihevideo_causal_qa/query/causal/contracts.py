@@ -7,6 +7,10 @@ from types import MappingProxyType
 from typing import Any, Mapping
 
 from xihevideo_causal_qa.contracts import freeze_value, sha256_digest
+from xihevideo_causal_qa.contracts.authority_root import (
+    Phase0AuthorityRoot,
+    _is_phase0_root_capability,
+)
 from xihevideo_causal_qa.runtime.errors import ContractError, ErrorCode, ExecutionStatus
 from xihevideo_causal_qa.services.revision_contracts import (
     GlobalTimeSpan,
@@ -15,7 +19,7 @@ from xihevideo_causal_qa.services.revision_contracts import (
 )
 
 
-CAUSAL_SCHEMA_VERSION = "1.1.0"
+CAUSAL_SCHEMA_VERSION = "2.0.0"
 
 
 def _require_text(name: str, value: str) -> None:
@@ -477,6 +481,16 @@ class AnswerStatus(str, Enum):
     EVENT_ABSENT = "event_absent"
 
 
+def _event_occurrence_id(payload: Mapping[str, Any]) -> str:
+    digest = sha256_digest(payload)
+    return f"occurrence-{digest.split(':', 1)[1][:24]}"
+
+
+def _event_occurrence_revision_id(payload: Mapping[str, Any]) -> str:
+    digest = sha256_digest(payload)
+    return f"occurrence-revision-{digest.split(':', 1)[1][:24]}"
+
+
 @dataclass(frozen=True, slots=True)
 class ActionObservation:
     observation_id: str
@@ -574,6 +588,10 @@ class EventOccurrence:
     occurrence_revision_id: str
     occurrence_revision: int
     canonical_event_id: str | None
+    verification_authority_id: str
+    query_snapshot_id: str
+    run_id: str
+    trace_id: str
     scope: ScopeContext
     span: GlobalTimeSpan
     action_type: str
@@ -592,10 +610,38 @@ class EventOccurrence:
     provenance: tuple[str, ...]
     created_at: datetime
 
+    @classmethod
+    def _create(cls, **values: Any) -> "EventOccurrence":
+        payload = dict(values)
+        occurrence_identity = {
+            key: payload[key]
+            for key in (
+                "verification_authority_id",
+                "query_snapshot_id",
+                "run_id",
+                "trace_id",
+                "scope",
+                "span",
+                "action_type",
+                "member_observation_ids",
+            )
+        }
+        occurrence_id = _event_occurrence_id(occurrence_identity)
+        revision_identity = {"occurrence_id": occurrence_id, **payload}
+        return cls(
+            occurrence_id=occurrence_id,
+            occurrence_revision_id=_event_occurrence_revision_id(revision_identity),
+            **payload,
+        )
+
     def __post_init__(self) -> None:
         for name in (
             "occurrence_id",
             "occurrence_revision_id",
+            "verification_authority_id",
+            "query_snapshot_id",
+            "run_id",
+            "trace_id",
             "action_type",
             "verification_aggregate_id",
             "base_index_revision",
@@ -669,18 +715,56 @@ class EventOccurrence:
         return sha256_digest(self)
 
 
-@dataclass(frozen=True, slots=True)
+def _answer_envelope_id(payload: Mapping[str, Any]) -> str:
+    digest = sha256_digest(payload)
+    return f"answer-envelope-{digest.split(':', 1)[1][:24]}"
+
+
+@dataclass(frozen=True, slots=True, init=False)
 class AnswerEnvelope:
+    answer_envelope_id: str
+    controller_id: str
+    query_snapshot_id: str
+    run_id: str
+    trace_id: str
+    transition_state_id: str
     answer_status: AnswerStatus
     occurrences: tuple[EventOccurrence, ...]
     scope: ScopeContext
     base_index_revision: str
     index_generations: tuple[str, ...]
-    sufficiency_decision_id: str
+    sufficiency_receipt: SufficiencyReceipt
     provenance: tuple[str, ...]
-    event_absence_proof_id: str | None = None
+    issued_at: datetime
+    event_absence_proof: object | None
+
+    def __init__(self, *_args: object, **_kwargs: object) -> None:
+        raise ContractError(
+            ErrorCode.SUFFICIENCY_FAILED,
+            "answer envelopes can only be issued by CausalTransitionController",
+        )
+
+    @classmethod
+    def _issue(cls, **values: Any) -> "AnswerEnvelope":
+        payload = dict(values)
+        instance = object.__new__(cls)
+        object.__setattr__(instance, "answer_envelope_id", _answer_envelope_id(payload))
+        for name, value in payload.items():
+            object.__setattr__(instance, name, value)
+        instance.__post_init__()
+        return instance
 
     def __post_init__(self) -> None:
+        for name in (
+            "answer_envelope_id",
+            "controller_id",
+            "query_snapshot_id",
+            "run_id",
+            "trace_id",
+            "transition_state_id",
+            "base_index_revision",
+        ):
+            _require_text(name, getattr(self, name))
         try:
             object.__setattr__(self, "answer_status", AnswerStatus(self.answer_status))
         except ValueError as exc:
@@ -688,48 +772,59 @@ class AnswerEnvelope:
                 ErrorCode.CONTRACT_INVALID,
                 "answer_status is not recognized",
             ) from exc
+        if self.answer_status not in {
+            AnswerStatus.ANSWERED,
+            AnswerStatus.ANSWERED_WITH_LIMITATIONS,
+            AnswerStatus.EVENT_ABSENT,
+        }:
+            raise ContractError(
+                ErrorCode.SUFFICIENCY_FAILED,
+                "controller answer issuance only supports evidence-backed terminal answers",
+            )
         if not isinstance(self.scope, ScopeContext):
             raise ContractError(
                 ErrorCode.CONTRACT_INVALID,
                 "answer envelopes require a typed revision scope",
             )
-        _require_text("base_index_revision", self.base_index_revision)
         object.__setattr__(
             self,
             "index_generations",
             _freeze_refs("index_generations", self.index_generations, required=True),
         )
-        _require_text("sufficiency_decision_id", self.sufficiency_decision_id)
+        if not isinstance(self.sufficiency_receipt, SufficiencyReceipt):
+            raise ContractError(
+                ErrorCode.SUFFICIENCY_FAILED,
+                "answer envelopes require the typed controller sufficiency receipt",
+            )
+        receipt = self.sufficiency_receipt
+        if (
+            not receipt.passed
+            or receipt.controller_id != self.controller_id
+            or receipt.query_snapshot_id != self.query_snapshot_id
+            or receipt.run_id != self.run_id
+            or receipt.trace_id != self.trace_id
+            or receipt.scope != self.scope
+            or receipt.base_index_revision != self.base_index_revision
+            or receipt.index_generations != self.index_generations
+        ):
+            raise ContractError(
+                ErrorCode.SUFFICIENCY_FAILED,
+                "answer envelope is not bound to its typed sufficiency receipt",
+            )
         occurrences = tuple(self.occurrences)
-        if self.answer_status in {
+        answered = self.answer_status in {
             AnswerStatus.ANSWERED,
             AnswerStatus.ANSWERED_WITH_LIMITATIONS,
-        } and not occurrences:
+        }
+        if answered and not occurrences:
             raise ContractError(
                 ErrorCode.CANDIDATE_UNVERIFIED,
                 "answered envelopes require at least one confirmed occurrence",
             )
-        if self.answer_status not in {
-            AnswerStatus.ANSWERED,
-            AnswerStatus.ANSWERED_WITH_LIMITATIONS,
-        } and occurrences:
+        if not answered and occurrences:
             raise ContractError(
                 ErrorCode.CANDIDATE_UNVERIFIED,
-                "non-answer terminal envelopes cannot carry event occurrences",
-            )
-        if self.answer_status is AnswerStatus.EVENT_ABSENT:
-            if (
-                not isinstance(self.event_absence_proof_id, str)
-                or not self.event_absence_proof_id.strip()
-            ):
-                raise ContractError(
-                    ErrorCode.INVALID_SEMANTIC_CONVERSION,
-                    "event_absent envelopes require a typed absence proof reference",
-                )
-        elif self.event_absence_proof_id is not None:
-            raise ContractError(
-                ErrorCode.INVALID_SEMANTIC_CONVERSION,
-                "only event_absent envelopes may reference an absence proof",
+                "event_absent envelopes cannot carry event occurrences",
             )
         for occurrence in occurrences:
             if not isinstance(occurrence, EventOccurrence):
@@ -747,6 +842,16 @@ class AnswerEnvelope:
                     "answers may reference only confirmed fresh event occurrences",
                     details={"occurrence_id": occurrence.occurrence_id},
                 )
+            if (
+                occurrence.query_snapshot_id != self.query_snapshot_id
+                or occurrence.run_id != self.run_id
+                or occurrence.trace_id != self.trace_id
+            ):
+                raise ContractError(
+                    ErrorCode.CANDIDATE_UNVERIFIED,
+                    "answer occurrence is bound to another query or trace",
+                    details={"occurrence_id": occurrence.occurrence_id},
+                )
             validate_revision_scope(self.scope, occurrence.scope)
             if (
                 occurrence.base_index_revision != self.base_index_revision
@@ -757,12 +862,50 @@ class AnswerEnvelope:
                     "answer occurrence is bound to another index snapshot",
                     details={"occurrence_id": occurrence.occurrence_id},
                 )
+        if self.answer_status is AnswerStatus.EVENT_ABSENT:
+            from xihevideo_causal_qa.runtime.trace_contracts import EventAbsenceProof
+
+            proof = self.event_absence_proof
+            if not isinstance(proof, EventAbsenceProof):
+                raise ContractError(
+                    ErrorCode.INVALID_SEMANTIC_CONVERSION,
+                    "event_absent envelopes require a resolved typed absence proof",
+                )
+        elif self.event_absence_proof is not None:
+            raise ContractError(
+                ErrorCode.INVALID_SEMANTIC_CONVERSION,
+                "only event_absent envelopes may carry an absence proof",
+            )
         object.__setattr__(self, "occurrences", occurrences)
         object.__setattr__(
             self,
             "provenance",
             _freeze_refs("provenance", self.provenance, required=True),
         )
+        if self.issued_at.tzinfo is None:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "answer envelope issued_at must be timezone-aware",
+            )
+        payload = {
+            name: getattr(self, name)
+            for name in self.__dataclass_fields__
+            if name != "answer_envelope_id"
+        }
+        if self.answer_envelope_id != _answer_envelope_id(payload):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "answer envelope identity does not match its immutable contents",
+            )
+
+    @property
+    def sufficiency_decision_id(self) -> str:
+        return self.sufficiency_receipt.receipt_id
+
+    @property
+    def event_absence_proof_id(self) -> str | None:
+        proof = self.event_absence_proof
+        return getattr(proof, "proof_id", None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -997,6 +1140,127 @@ def build_query_snapshot(request: QueryRequest, policy: PolicySnapshot) -> Query
     )
 
 
+class OccurrenceVerificationAuthority:
+    def __init__(
+        self,
+        *_args: object,
+        **_kwargs: object,
+    ) -> None:
+        raise ContractError(
+            ErrorCode.CONTRACT_INVALID,
+            "occurrence authorities can only be created by Phase0AuthorityRoot",
+        )
+
+    @classmethod
+    def _create(
+        cls,
+        authority_root: Phase0AuthorityRoot,
+        snapshot: QuerySnapshot,
+        *,
+        trace_id: str,
+        authority_id: str,
+        provenance: tuple[str, ...],
+        _capability: object | None = None,
+    ) -> "OccurrenceVerificationAuthority":
+        if not _is_phase0_root_capability(authority_root, _capability):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "occurrence authority requires an internal root capability",
+            )
+        if type(authority_root) is not Phase0AuthorityRoot:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "occurrence authority requires the exact Phase 0 root",
+            )
+        if not isinstance(snapshot, QuerySnapshot):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "occurrence authority requires a frozen QuerySnapshot",
+            )
+        _require_text("trace_id", trace_id)
+        _require_text("authority_id", authority_id)
+        instance = object.__new__(cls)
+        instance._authority_root = authority_root
+        instance._snapshot = snapshot
+        instance._trace_id = trace_id
+        instance._authority_id = authority_id
+        instance._provenance = _freeze_refs("provenance", provenance, required=True)
+        instance._occurrences = {}
+        authority_root._register_authority(
+            "occurrence_verification", instance, _capability=_capability
+        )
+        return instance
+
+    def is_root_issued_authority(self) -> bool:
+        return self._authority_root.owns_authority(
+            "occurrence_verification", self
+        )
+
+    def issue_confirmed_occurrence(
+        self,
+        *,
+        occurrence_revision: int,
+        canonical_event_id: str | None,
+        span: GlobalTimeSpan,
+        action_type: str,
+        subject_refs: tuple[str, ...],
+        object_refs: tuple[str, ...],
+        member_observation_ids: tuple[str, ...],
+        supporting_evidence_ids: tuple[str, ...],
+        contradicting_evidence_ids: tuple[str, ...],
+        verification_aggregate_id: str,
+        boundary_refinement_result_id: str | None,
+        boundary_precision: BoundaryPrecision,
+        created_at: datetime,
+    ) -> EventOccurrence:
+        if not isinstance(span, GlobalTimeSpan) or not (
+            self._snapshot.search_span.start_ms <= span.start_ms
+            and span.end_ms <= self._snapshot.search_span.end_ms
+        ):
+            raise ContractError(
+                ErrorCode.CANDIDATE_UNVERIFIED,
+                "verified occurrence must be within the frozen query search span",
+            )
+        occurrence = EventOccurrence._create(
+            occurrence_revision=occurrence_revision,
+            canonical_event_id=canonical_event_id,
+            verification_authority_id=self._authority_id,
+            query_snapshot_id=self._snapshot.query_snapshot_id,
+            run_id=self._snapshot.run_id,
+            trace_id=self._trace_id,
+            scope=self._snapshot.scope,
+            span=span,
+            action_type=action_type,
+            subject_refs=subject_refs,
+            object_refs=object_refs,
+            member_observation_ids=member_observation_ids,
+            supporting_evidence_ids=supporting_evidence_ids,
+            contradicting_evidence_ids=contradicting_evidence_ids,
+            verification_aggregate_id=verification_aggregate_id,
+            boundary_refinement_result_id=boundary_refinement_result_id,
+            boundary_precision=boundary_precision,
+            verification_status=OccurrenceVerificationStatus.CONFIRMED,
+            stale_status=OccurrenceFreshness.FRESH,
+            base_index_revision=self._snapshot.base_index_revision,
+            index_generations=self._snapshot.index_generations,
+            provenance=tuple(
+                dict.fromkeys(
+                    (*self._provenance, f"query_snapshot:{self._snapshot.query_snapshot_id}")
+                )
+            ),
+            created_at=created_at,
+        )
+        self._occurrences[occurrence.occurrence_revision_id] = occurrence
+        return occurrence
+
+    def is_issued_occurrence(self, occurrence: object) -> bool:
+        return (
+            isinstance(occurrence, EventOccurrence)
+            and occurrence.verification_authority_id == self._authority_id
+            and self._occurrences.get(occurrence.occurrence_revision_id) is occurrence
+        )
+
+
 def _sufficiency_receipt_id(payload: Mapping[str, Any]) -> str:
     digest = sha256_digest(payload)
     return f"sufficiency-receipt-{digest.split(':', 1)[1][:24]}"
@@ -1008,6 +1272,7 @@ class SufficiencyReceipt:
     controller_id: str
     query_snapshot_id: str
     run_id: str
+    trace_id: str
     scope: ScopeContext
     base_index_revision: str
     index_generations: tuple[str, ...]
@@ -1027,6 +1292,7 @@ class SufficiencyReceipt:
             "controller_id",
             "query_snapshot_id",
             "run_id",
+            "trace_id",
             "base_index_revision",
             "transition_state_id",
             "reason_code",
@@ -1101,20 +1367,59 @@ class CausalTransitionController:
         snapshot: QuerySnapshot,
         *,
         controller_id: str,
+        trace_id: str,
+        occurrence_authority: object | None = None,
+        absence_proof_authority: object | None = None,
         provenance: tuple[str, ...],
     ) -> None:
         if not isinstance(snapshot, QuerySnapshot):
             raise ContractError(
                 ErrorCode.CONTRACT_INVALID,
                 "transition controller requires a frozen QuerySnapshot",
-            )
+        )
         _require_text("controller_id", controller_id)
+        _require_text("trace_id", trace_id)
+        if occurrence_authority is not None and (
+            type(occurrence_authority) is not OccurrenceVerificationAuthority
+            or not occurrence_authority.is_root_issued_authority()
+        ):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "occurrence authority must be the exact Phase 0 authority type",
+            )
+        if absence_proof_authority is not None:
+            from xihevideo_causal_qa.runtime.trace_contracts import (
+                EventAbsenceProofAuthority,
+            )
+
+            if (
+                type(absence_proof_authority) is not EventAbsenceProofAuthority
+                or not absence_proof_authority.is_root_issued_authority()
+            ):
+                raise ContractError(
+                    ErrorCode.CONTRACT_INVALID,
+                    "absence proof authority must be the exact Phase 0 authority type",
+                )
+        if (
+            occurrence_authority is not None
+            and absence_proof_authority is not None
+            and occurrence_authority._authority_root
+            is not absence_proof_authority._authority_root
+        ):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "answer authorities must be issued by one Phase 0 authority root",
+            )
         self._snapshot = snapshot
         self._controller_id = controller_id
+        self._trace_id = trace_id
+        self._occurrence_authority = occurrence_authority
+        self._absence_proof_authority = absence_proof_authority
         self._provenance = _freeze_refs("provenance", provenance, required=True)
         self._states: dict[str, TransitionState] = {}
         self._consumed_state_ids: set[str] = set()
         self._receipts: dict[str, SufficiencyReceipt] = {}
+        self._answer_envelopes: dict[str, AnswerEnvelope] = {}
 
     def initial_state(self) -> TransitionState:
         state = TransitionState._create(
@@ -1228,6 +1533,7 @@ class CausalTransitionController:
             controller_id=self._controller_id,
             query_snapshot_id=self._snapshot.query_snapshot_id,
             run_id=self._snapshot.run_id,
+            trace_id=self._trace_id,
             scope=self._snapshot.scope,
             base_index_revision=self._snapshot.base_index_revision,
             index_generations=self._snapshot.index_generations,
@@ -1279,6 +1585,7 @@ class CausalTransitionController:
             or receipt.controller_id != self._controller_id
             or receipt.query_snapshot_id != self._snapshot.query_snapshot_id
             or receipt.run_id != self._snapshot.run_id
+            or receipt.trace_id != self._trace_id
             or receipt.scope != self._snapshot.scope
             or receipt.base_index_revision != self._snapshot.base_index_revision
             or receipt.index_generations != self._snapshot.index_generations
@@ -1292,6 +1599,164 @@ class CausalTransitionController:
                 "sufficiency receipt is failed, stale, or bound to another query state",
             )
         return self._commit_transition(state, action, target)
+
+    def issue_answer_envelope(
+        self,
+        state: TransitionState,
+        receipt: SufficiencyReceipt,
+        *,
+        answer_status: AnswerStatus,
+        occurrences: tuple[EventOccurrence, ...] = (),
+        event_absence_proof: object | None = None,
+        provenance: tuple[str, ...],
+    ) -> AnswerEnvelope:
+        if (
+            not isinstance(state, TransitionState)
+            or self._states.get(state.state_id) is not state
+            or state.state_id in self._consumed_state_ids
+            or state.current_phase is not CausalPhase.ANSWER_COMPOSE
+        ):
+            raise ContractError(
+                ErrorCode.SUFFICIENCY_FAILED,
+                "answer issuance requires the live controller answer_compose state",
+            )
+        if (
+            not isinstance(receipt, SufficiencyReceipt)
+            or self._receipts.get(receipt.receipt_id) is not receipt
+            or not receipt.passed
+            or receipt.controller_id != self._controller_id
+            or receipt.query_snapshot_id != self._snapshot.query_snapshot_id
+            or receipt.run_id != self._snapshot.run_id
+            or receipt.trace_id != self._trace_id
+            or receipt.scope != self._snapshot.scope
+            or receipt.base_index_revision != self._snapshot.base_index_revision
+            or receipt.index_generations != self._snapshot.index_generations
+            or receipt.transition_state_id != state.previous_state_id
+        ):
+            raise ContractError(
+                ErrorCode.SUFFICIENCY_FAILED,
+                "answer issuance requires the exact live sufficiency receipt",
+            )
+        resolved_status = AnswerStatus(answer_status)
+        resolved_occurrences = tuple(occurrences)
+        receipt_evidence = set(receipt.evidence_refs)
+        if resolved_status in {
+            AnswerStatus.ANSWERED,
+            AnswerStatus.ANSWERED_WITH_LIMITATIONS,
+        }:
+            authority = self._occurrence_authority
+            if authority is None or not resolved_occurrences:
+                raise ContractError(
+                    ErrorCode.CANDIDATE_UNVERIFIED,
+                    "answered envelopes require verifier-issued occurrences",
+                )
+            for occurrence in resolved_occurrences:
+                if not authority.is_issued_occurrence(occurrence):
+                    raise ContractError(
+                        ErrorCode.CANDIDATE_UNVERIFIED,
+                        "occurrence was not issued by the configured verifier authority",
+                    )
+                if (
+                    occurrence.query_snapshot_id != self._snapshot.query_snapshot_id
+                    or occurrence.run_id != self._snapshot.run_id
+                    or occurrence.trace_id != self._trace_id
+                    or occurrence.scope != self._snapshot.scope
+                    or occurrence.base_index_revision != self._snapshot.base_index_revision
+                    or occurrence.index_generations != self._snapshot.index_generations
+                ):
+                    raise ContractError(
+                        ErrorCode.CANDIDATE_UNVERIFIED,
+                        "verified occurrence is bound to another query snapshot",
+                    )
+                occurrence_evidence = set(
+                    (*occurrence.supporting_evidence_ids, *occurrence.contradicting_evidence_ids)
+                )
+                if not occurrence_evidence.issubset(receipt_evidence):
+                    raise ContractError(
+                        ErrorCode.SUFFICIENCY_FAILED,
+                        "sufficiency receipt does not cover the occurrence evidence",
+                    )
+            if event_absence_proof is not None:
+                raise ContractError(
+                    ErrorCode.INVALID_SEMANTIC_CONVERSION,
+                    "present-event answers cannot carry an absence proof",
+                )
+        elif resolved_status is AnswerStatus.EVENT_ABSENT:
+            if resolved_occurrences:
+                raise ContractError(
+                    ErrorCode.CANDIDATE_UNVERIFIED,
+                    "event_absent envelopes cannot carry event occurrences",
+                )
+            authority = self._absence_proof_authority
+            if authority is None or not authority.is_issued_absence_proof(
+                event_absence_proof
+            ):
+                raise ContractError(
+                    ErrorCode.INVALID_SEMANTIC_CONVERSION,
+                    "absence proof was not issued by the configured trace authority",
+                )
+            proof = event_absence_proof
+            if (
+                getattr(proof, "query_snapshot_id", None)
+                != self._snapshot.query_snapshot_id
+                or getattr(proof, "run_id", None) != self._snapshot.run_id
+                or getattr(proof, "trace_id", None) != self._trace_id
+                or getattr(proof, "scope", None) != self._snapshot.scope
+                or getattr(proof, "span", None) != self._snapshot.search_span
+                or getattr(proof, "base_index_revision", None)
+                != self._snapshot.base_index_revision
+                or getattr(proof, "index_generations", None)
+                != self._snapshot.index_generations
+            ):
+                raise ContractError(
+                    ErrorCode.INVALID_SEMANTIC_CONVERSION,
+                    "absence proof is bound to another query, trace, or index snapshot",
+                )
+            proof_evidence = set(
+                (
+                    *getattr(proof, "coverage_evidence_ids", ()),
+                    *getattr(proof, "verifier_evidence_ids", ()),
+                )
+            )
+            if not proof_evidence.issubset(receipt_evidence):
+                raise ContractError(
+                    ErrorCode.SUFFICIENCY_FAILED,
+                    "sufficiency receipt does not cover the absence proof evidence",
+                )
+        else:
+            raise ContractError(
+                ErrorCode.SUFFICIENCY_FAILED,
+                "unsupported answer status for controller issuance",
+            )
+        envelope = AnswerEnvelope._issue(
+            controller_id=self._controller_id,
+            query_snapshot_id=self._snapshot.query_snapshot_id,
+            run_id=self._snapshot.run_id,
+            trace_id=self._trace_id,
+            transition_state_id=state.state_id,
+            answer_status=resolved_status,
+            occurrences=resolved_occurrences,
+            scope=self._snapshot.scope,
+            base_index_revision=self._snapshot.base_index_revision,
+            index_generations=self._snapshot.index_generations,
+            sufficiency_receipt=receipt,
+            provenance=tuple(
+                dict.fromkeys(
+                    (*self._provenance, *provenance, f"transition_state:{state.state_id}")
+                )
+            ),
+            issued_at=receipt.decided_at,
+            event_absence_proof=event_absence_proof,
+        )
+        self._consumed_state_ids.add(state.state_id)
+        self._answer_envelopes[envelope.answer_envelope_id] = envelope
+        return envelope
+
+    def is_issued_answer(self, envelope: object) -> bool:
+        return (
+            isinstance(envelope, AnswerEnvelope)
+            and self._answer_envelopes.get(envelope.answer_envelope_id) is envelope
+        )
 
     def _state_rejection(
         self,
@@ -1416,6 +1881,7 @@ CAUSAL_SCHEMA_DIGEST = sha256_digest(
         "sufficiency_receipt_fields": tuple(SufficiencyReceipt.__dataclass_fields__),
         "transition_state_rule": "controller_registered_and_consumed_once",
         "answer_compose_rule": "matching_controller_issued_sufficiency_receipt",
+        "answer_authority_root_rule": "Phase0AuthorityRoot_registered_same_root",
         "canonical_tool_aliases": dict(CANONICAL_TOOL_ALIASES),
         "required_success_fields": {
             role.value: tuple(sorted(fields))
@@ -1452,6 +1918,7 @@ __all__ = [
     "ObservationValidation",
     "ObservationStatus",
     "OccurrenceFreshness",
+    "OccurrenceVerificationAuthority",
     "OccurrenceVerificationStatus",
     "PolicySnapshot",
     "QueryRequest",

@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum
+from inspect import signature
 from typing import Mapping, Protocol, runtime_checkable
 
 from xihevideo_causal_qa.contracts import freeze_value, sha256_digest
@@ -10,7 +11,7 @@ from xihevideo_causal_qa.runtime.errors import ContractError, ErrorCode
 from xihevideo_causal_qa.services.revision_contracts import ScopeContext
 
 
-ARTIFACT_SCHEMA_VERSION = "1.0.0"
+ARTIFACT_SCHEMA_VERSION = "2.0.0"
 
 
 def _require_text(name: str, value: str) -> None:
@@ -266,6 +267,80 @@ class CleanupReport:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class ArtifactRetentionSnapshot:
+    artifact_id: str
+    scope: ScopeContext
+    ref_count: int
+    active_lease_ids: tuple[str, ...]
+    answer_reference_ids: tuple[str, ...]
+    audit_freeze_ids: tuple[str, ...]
+    retention_until: datetime | None
+    observed_at: datetime
+    provenance: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        _require_text("artifact_id", self.artifact_id)
+        if not isinstance(self.scope, ScopeContext):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "artifact retention snapshots require a typed revision scope",
+            )
+        if isinstance(self.ref_count, bool) or not isinstance(self.ref_count, int) or self.ref_count < 0:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "artifact retention ref_count must be a non-negative integer",
+            )
+        for name in (
+            "active_lease_ids",
+            "answer_reference_ids",
+            "audit_freeze_ids",
+        ):
+            refs = tuple(getattr(self, name))
+            if len(refs) != len(set(refs)) or any(
+                not isinstance(item, str) or not item.strip() for item in refs
+            ):
+                raise ContractError(
+                    ErrorCode.CONTRACT_INVALID,
+                    f"{name} must contain unique non-empty references",
+                )
+            object.__setattr__(self, name, refs)
+        if self.retention_until is not None and self.retention_until.tzinfo is None:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "retention_until must be timezone-aware",
+            )
+        if self.observed_at.tzinfo is None:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "observed_at must be timezone-aware",
+            )
+        object.__setattr__(self, "provenance", _freeze_refs("provenance", self.provenance))
+
+    @property
+    def protected(self) -> bool:
+        return bool(
+            self.ref_count
+            or self.active_lease_ids
+            or self.answer_reference_ids
+            or self.audit_freeze_ids
+            or (
+                self.retention_until is not None
+                and self.retention_until > self.observed_at
+            )
+        )
+
+
+@runtime_checkable
+class ArtifactRetentionReader(Protocol):
+    def read_retention(
+        self,
+        artifact_id: str,
+        *,
+        observed_at: datetime,
+    ) -> ArtifactRetentionSnapshot: ...
+
+
 @runtime_checkable
 class ArtifactStorePort(Protocol):
     def put(self, payload: bytes, reference: ArtifactRef) -> ArtifactRef: ...
@@ -279,6 +354,11 @@ class ArtifactStorePort(Protocol):
     def release_lease(self, lease: ArtifactLease) -> ArtifactLease: ...
 
 
+ARTIFACT_RETENTION_READER_SIGNATURE = str(
+    signature(ArtifactRetentionReader.read_retention)
+)
+
+
 ARTIFACT_SCHEMA_DIGEST = sha256_digest(
     {
         "version": ARTIFACT_SCHEMA_VERSION,
@@ -286,6 +366,10 @@ ARTIFACT_SCHEMA_DIGEST = sha256_digest(
         "artifact_ref_fields": tuple(ArtifactRef.__dataclass_fields__),
         "artifact_lease_fields": tuple(ArtifactLease.__dataclass_fields__),
         "cleanup_report_fields": tuple(CleanupReport.__dataclass_fields__),
+        "artifact_retention_fields": tuple(
+            ArtifactRetentionSnapshot.__dataclass_fields__
+        ),
+        "artifact_retention_reader_signature": ARTIFACT_RETENTION_READER_SIGNATURE,
         "store_port_methods": (
             "put",
             "read",
@@ -300,9 +384,12 @@ ARTIFACT_SCHEMA_DIGEST = sha256_digest(
 __all__ = [
     "ARTIFACT_SCHEMA_DIGEST",
     "ARTIFACT_SCHEMA_VERSION",
+    "ARTIFACT_RETENTION_READER_SIGNATURE",
     "ArtifactKind",
     "ArtifactLease",
     "ArtifactRef",
+    "ArtifactRetentionReader",
+    "ArtifactRetentionSnapshot",
     "ArtifactStorePort",
     "CleanupReport",
 ]

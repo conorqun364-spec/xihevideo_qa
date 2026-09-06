@@ -10,12 +10,28 @@ and resolves duplicate ownership in the imported phase plans.
 
 ## Frozen Baseline
 
+- The immutable Batch 2 baseline is the annotated tag
+  `batch2-phase0-baseline-v1`. The tag must never be moved or reused; a Phase 0
+  contract change requires a new reviewed tag with an incremented suffix.
+- Phase 1, Phase 3A, and Phase 4A worktrees must resolve that tag to the same
+  commit before implementation begins and record the resolved commit in their
+  phase verification report.
 - Phase 0 owns `src\xihevideo_causal_qa\runtime\errors.py` and freezes every
   Batch 2 error code before worktrees are created. Phase 1, Phase 3A, and Phase
   4A must not modify `runtime\errors.py`.
 - Phase 0 owns `src\xihevideo_causal_qa\storage\artifact_contracts.py` with
-  `ArtifactRef`, `ArtifactLease`, `CleanupReport`, and `ArtifactStorePort`.
-  Parallel phases import these types and do not redefine them.
+  `ArtifactRef`, `ArtifactLease`, `CleanupReport`, `ArtifactStorePort`,
+  `ArtifactRetentionSnapshot`, and `ArtifactRetentionReader`. Parallel phases
+  import these types and do not redefine them.
+- Phase 0 owns
+  `src\xihevideo_causal_qa\tools\causal\invocation_contracts.py` with
+  `FacadeInvocationRequest`, `FacadeInvocationOutcome`, and `FacadeInvoker`.
+  Phase 1 implements the single-call facade side and Phase 4A consumes the port;
+  neither parallel branch changes the shared DTOs.
+- Phase 0 owns `Phase0AuthorityRoot`. Query-scoped localization, occurrence,
+  coverage, verifier, and absence-proof authorities are root-issued capabilities;
+  Batch 2 branches must not directly construct leaf authority classes or create a
+  second issuance root inside a facade/runtime handler.
 - All three branches start from the same reviewed Phase 0 commit. Interface
   changes require a new baseline commit and a fresh review before branch work
   resumes.
@@ -74,7 +90,9 @@ snapshot with lineage to the old run; it never reuses or mutates the old one.
 - Phase 1 has no migration.
 - Phase 3A owns only `0002_media_timeline.sql`.
 - Phase 4A owns only `0003_agent_runtime.sql`; its branch database is disposable
-  because `0002` is absent until merge.
+  because `0002` is absent until merge. `0003` must be independently applicable
+  after `0001`: it stores media and artifact identities as scalar references and
+  must not declare foreign keys to tables owned by `0002`.
 - Merge order is Phase 1, Phase 3A, then Phase 4A. After merge, migration tests
   must run from a clean database in lexical order `0001`, `0002`, `0003`.
 - Phase-local tests may use ports/fixtures for sibling phases. Cross-phase

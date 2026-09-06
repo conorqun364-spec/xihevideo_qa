@@ -47,7 +47,7 @@ def test_artifact_ref_is_content_addressed_and_scope_bound() -> None:
 
 
 def test_artifact_contract_has_a_versioned_schema_digest() -> None:
-    assert ARTIFACT_SCHEMA_VERSION == "1.0.0"
+    assert ARTIFACT_SCHEMA_VERSION == "2.0.0"
     assert ARTIFACT_SCHEMA_DIGEST.startswith("sha256:")
 
 

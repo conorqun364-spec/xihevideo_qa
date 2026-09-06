@@ -6,6 +6,8 @@ from xihevideo_causal_qa.storage.artifact_contracts import (
     ArtifactKind,
     ArtifactLease,
     ArtifactRef,
+    ArtifactRetentionReader,
+    ArtifactRetentionSnapshot,
     ArtifactStorePort,
     CleanupReport,
 )
@@ -16,6 +18,8 @@ __all__ = [
     "ArtifactKind",
     "ArtifactLease",
     "ArtifactRef",
+    "ArtifactRetentionReader",
+    "ArtifactRetentionSnapshot",
     "ArtifactStorePort",
     "CleanupReport",
 ]

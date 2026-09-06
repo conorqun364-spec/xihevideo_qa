@@ -26,6 +26,11 @@ Shared non-SQL interfaces are assigned by
    unknown applied versions, and checksum mismatch.
 7. SQLite is the local/test adapter. Production DDL remains PostgreSQL-oriented;
    neither adapter may store float embedding arrays in metadata tables.
+8. A migration developed in a parallel Batch 2 branch must apply after `0001`
+   without its sibling migration. In particular, `0003_agent_runtime.sql`
+   stores media and artifact IDs as scalar references and must not reference
+   tables owned by `0002_media_timeline.sql`; cross-domain foreign keys require
+   a later integration migration.
 
 ## Version allocation
 
@@ -49,5 +54,7 @@ Shared non-SQL interfaces are assigned by
 - Batch 2 Phase 1 must not add or modify SQL migrations.
 - Batch 2 Phase 3A may add only `0002_media_timeline.sql`.
 - Batch 2 Phase 4A may add only `0003_agent_runtime.sql`.
-- A Phase 4A worktree database is disposable while `0002` is absent. The merged
-  clean-database gate must apply `0001`, `0002`, and `0003` in lexical order.
+- Phase 4A branch gate: apply `0001` then `0003` to a disposable clean database,
+  proving `0003` has no dependency on `0002` tables.
+- Post-merge gate: apply `0001`, `0002`, and `0003` from a clean database in
+  lexical order, then repeat discovery/application and verify all checksums.

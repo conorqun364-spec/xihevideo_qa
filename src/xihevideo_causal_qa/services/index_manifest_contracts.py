@@ -19,7 +19,7 @@ from xihevideo_causal_qa.services.revision_contracts import (
 )
 
 
-INDEX_SCHEMA_VERSION = "1.1.0"
+INDEX_SCHEMA_VERSION = "2.0.0"
 
 
 def _require_text(name: str, value: str) -> None:
@@ -307,6 +307,21 @@ def validate_index_visibility(record: EmbeddingRecord, manifest: IndexManifest) 
 
 def build_query_embedding_contract(
     manifest: IndexManifest,
+    *,
+    authority: "IndexManifestAuthority | None" = None,
+) -> QueryEmbeddingContract:
+    if authority is None:
+        raise IndexVisibilityError(
+            ErrorCode.INDEX_NOT_READY,
+            "query embedding contracts require the active index authority",
+        )
+    return authority.issue_query_embedding_contract(manifest.manifest_id)
+
+
+def _build_query_embedding_contract(
+    manifest: IndexManifest,
+    *,
+    authority_id: str,
 ) -> QueryEmbeddingContract:
     issues: list[str] = []
     if manifest.status is not IndexManifestStatus.READY:
@@ -326,6 +341,7 @@ def build_query_embedding_contract(
             details={"issues": tuple(issues)},
         )
     return QueryEmbeddingContract.create(
+        authority_id=authority_id,
         manifest_id=manifest.manifest_id,
         manifest_digest=manifest.digest(),
         scope=manifest.scope,
@@ -357,6 +373,7 @@ class ManifestValidationReceipt:
     issues: tuple[str, ...]
     validated_at: datetime
     provenance: tuple[str, ...]
+    authority_id: str = "unbound"
 
     @classmethod
     def create(
@@ -372,8 +389,10 @@ class ManifestValidationReceipt:
         issues: tuple[str, ...],
         validated_at: datetime,
         provenance: tuple[str, ...],
+        authority_id: str = "unbound",
     ) -> "ManifestValidationReceipt":
         identity_payload = {
+            "authority_id": authority_id,
             "manifest_id": manifest_id,
             "scope": scope,
             "base_index_revision": base_index_revision,
@@ -399,6 +418,7 @@ class ManifestValidationReceipt:
             "index_generation",
             "manifest_digest",
             "snapshot_digest",
+            "authority_id",
         ):
             _require_text(name, getattr(self, name))
         if not isinstance(self.scope, ScopeContext):
@@ -427,6 +447,7 @@ class ManifestValidationReceipt:
         object.__setattr__(self, "issues", issues)
         object.__setattr__(self, "provenance", _freeze_provenance(self.provenance))
         identity_payload = {
+            "authority_id": self.authority_id,
             "manifest_id": self.manifest_id,
             "scope": self.scope,
             "base_index_revision": self.base_index_revision,
@@ -457,6 +478,23 @@ def validate_manifest_integrity(
     records: Sequence[EmbeddingRecord],
     entries: Sequence[VectorIndexEntry],
     snapshot: MilvusGenerationSnapshot,
+) -> ManifestValidationReceipt:
+    return _validate_manifest_integrity(
+        manifest,
+        records,
+        entries,
+        snapshot,
+        authority_id="unbound",
+    )
+
+
+def _validate_manifest_integrity(
+    manifest: IndexManifest,
+    records: Sequence[EmbeddingRecord],
+    entries: Sequence[VectorIndexEntry],
+    snapshot: MilvusGenerationSnapshot,
+    *,
+    authority_id: str,
 ) -> ManifestValidationReceipt:
     issues: list[str] = []
     if manifest.status is not IndexManifestStatus.VALIDATING:
@@ -579,6 +617,7 @@ def validate_manifest_integrity(
         "validated_at": validated_at,
     }
     return ManifestValidationReceipt.create(
+        authority_id=authority_id,
         provenance=tuple(
             dict.fromkeys(
                 (*manifest.provenance, *snapshot.provenance, "manifest_validator:v1")
@@ -638,7 +677,7 @@ class IndexPublishResult:
     error_code: ErrorCode | None
 
 
-def compare_and_swap_active_index(
+def _compare_and_swap_active_index(
     current: BaseIndexRevision | None,
     expected_active_revision: str | None,
     candidate: BaseIndexRevision,
@@ -761,6 +800,234 @@ def compare_and_swap_active_index(
     )
 
 
+class IndexManifestAuthority:
+    def __init__(
+        self,
+        authority_id: str,
+        *,
+        active_revisions: Sequence[BaseIndexRevision] = (),
+    ) -> None:
+        _require_text("authority_id", authority_id)
+        self._authority_id = authority_id
+        self._validations: dict[
+            str,
+            tuple[
+                ManifestValidationReceipt,
+                IndexManifest,
+                MilvusGenerationSnapshot,
+            ],
+        ] = {}
+        self._active_manifests: dict[str, IndexManifest] = {}
+        self._active_by_channel: dict[tuple[str, str], IndexManifest] = {}
+        self._active_revisions: dict[str, BaseIndexRevision] = {}
+        for revision in active_revisions:
+            if not isinstance(revision, BaseIndexRevision) or (
+                revision.status is not BaseIndexStatus.ACTIVE
+            ):
+                raise ContractError(
+                    ErrorCode.CONTRACT_INVALID,
+                    "restored index revisions must be typed active revisions",
+                )
+            scope_digest = revision.scope.digest()
+            if scope_digest in self._active_revisions:
+                raise ContractError(
+                    ErrorCode.CONTRACT_INVALID,
+                    "only one active index revision may be restored per scope",
+                )
+            self._active_revisions[scope_digest] = revision
+        self._query_contracts: dict[str, QueryEmbeddingContract] = {}
+
+    def validate_manifest_integrity(
+        self,
+        manifest: IndexManifest,
+        records: Sequence[EmbeddingRecord],
+        entries: Sequence[VectorIndexEntry],
+        snapshot: MilvusGenerationSnapshot,
+    ) -> ManifestValidationReceipt:
+        receipt = _validate_manifest_integrity(
+            manifest,
+            records,
+            entries,
+            snapshot,
+            authority_id=self._authority_id,
+        )
+        self._validations[receipt.receipt_id] = (receipt, manifest, snapshot)
+        return receipt
+
+    def compare_and_swap_active_index(
+        self,
+        current: BaseIndexRevision | None,
+        expected_active_revision: str | None,
+        candidate: BaseIndexRevision,
+        validation_receipts: Sequence[ManifestValidationReceipt],
+        *,
+        manifests: Mapping[str, IndexManifest] | None = None,
+        snapshots: Mapping[str, MilvusGenerationSnapshot] | None = None,
+    ) -> IndexPublishResult:
+        receipts = tuple(validation_receipts)
+        manifest_map = dict(manifests or {})
+        snapshot_map = dict(snapshots or {})
+        scope_digest = candidate.scope.digest()
+        registered_current = self._active_revisions.get(scope_digest)
+        registered_current_id = (
+            registered_current.base_index_revision
+            if registered_current is not None
+            else None
+        )
+        if (
+            current is not registered_current
+            or expected_active_revision != registered_current_id
+            or candidate.predecessor != registered_current_id
+        ):
+            return IndexPublishResult(
+                published=False,
+                active_revision=registered_current,
+                previous_revision=registered_current,
+                error_code=ErrorCode.CAS_CONFLICT,
+            )
+        if (
+            len(candidate.required_manifest_ids)
+            != len(set(candidate.required_manifest_ids))
+            or len(candidate.index_generations) != len(set(candidate.index_generations))
+            or len(candidate.required_manifest_ids) != len(candidate.index_generations)
+        ):
+            return IndexPublishResult(
+                published=False,
+                active_revision=current,
+                previous_revision=current,
+                error_code=ErrorCode.INDEX_NOT_READY,
+            )
+        published_generations = {
+            manifest.index_generation for manifest in manifest_map.values()
+        }
+        if published_generations != set(candidate.index_generations):
+            return IndexPublishResult(
+                published=False,
+                active_revision=current,
+                previous_revision=current,
+                error_code=ErrorCode.INDEX_NOT_READY,
+            )
+        for receipt in receipts:
+            registered = self._validations.get(receipt.receipt_id)
+            if (
+                registered is None
+                or registered[0] is not receipt
+                or receipt.authority_id != self._authority_id
+                or manifest_map.get(receipt.manifest_id) is not registered[1]
+                or snapshot_map.get(receipt.manifest_id) is not registered[2]
+            ):
+                return IndexPublishResult(
+                    published=False,
+                    active_revision=current,
+                    previous_revision=current,
+                    error_code=ErrorCode.INDEX_NOT_READY,
+                )
+        result = _compare_and_swap_active_index(
+            registered_current,
+            expected_active_revision,
+            candidate,
+            receipts,
+            manifests=manifest_map,
+            snapshots=snapshot_map,
+        )
+        if not result.published:
+            return result
+        assert result.active_revision is not None
+        self._active_revisions[scope_digest] = result.active_revision
+        for channel_key, previous in tuple(self._active_by_channel.items()):
+            if channel_key[0] != scope_digest:
+                continue
+            self._active_by_channel.pop(channel_key, None)
+            self._active_manifests.pop(previous.manifest_id, None)
+        for receipt in receipts:
+            staged = manifest_map[receipt.manifest_id]
+            active = replace(
+                staged,
+                status=IndexManifestStatus.READY,
+                publish_status=IndexPublishStatus.ACTIVE,
+                published_at=receipt.validated_at,
+            )
+            channel_key = (active.scope.digest(), active.channel)
+            self._active_by_channel[channel_key] = active
+            self._active_manifests[active.manifest_id] = active
+        return result
+
+    def issue_query_embedding_contract(
+        self,
+        manifest_id: str,
+    ) -> QueryEmbeddingContract:
+        _require_text("manifest_id", manifest_id)
+        manifest = self._active_manifests.get(manifest_id)
+        if manifest is None:
+            raise IndexVisibilityError(
+                ErrorCode.INDEX_NOT_READY,
+                "query embedding contract manifest is not currently active",
+                details={"manifest_id": manifest_id},
+            )
+        contract = _build_query_embedding_contract(
+            manifest,
+            authority_id=self._authority_id,
+        )
+        existing = self._query_contracts.get(contract.query_embedding_contract_id)
+        if existing is not None:
+            if existing != contract:
+                raise IndexVisibilityError(
+                    ErrorCode.CONTRACT_INVALID,
+                    "query embedding contract identity collision",
+                    details={"manifest_id": manifest_id},
+                )
+            return existing
+        self._query_contracts[contract.query_embedding_contract_id] = contract
+        return contract
+
+    def is_active_query_embedding_contract(self, contract: object) -> bool:
+        if not isinstance(contract, QueryEmbeddingContract):
+            return False
+        registered = self._query_contracts.get(contract.query_embedding_contract_id)
+        active = self._active_manifests.get(contract.manifest_id)
+        return (
+            registered is contract
+            and active is not None
+            and contract.authority_id == self._authority_id
+            and contract.manifest_digest == active.digest()
+            and contract.base_index_revision == active.base_index_revision
+            and contract.index_generation == active.index_generation
+        )
+
+
+def compare_and_swap_active_index(
+    current: BaseIndexRevision | None,
+    expected_active_revision: str | None,
+    candidate: BaseIndexRevision,
+    validation_receipts: Sequence[ManifestValidationReceipt],
+    *,
+    manifests: Mapping[str, IndexManifest] | None = None,
+    snapshots: Mapping[str, MilvusGenerationSnapshot] | None = None,
+    authority: IndexManifestAuthority | None = None,
+) -> IndexPublishResult:
+    if authority is None:
+        return IndexPublishResult(
+            published=False,
+            active_revision=current,
+            previous_revision=current,
+            error_code=(
+                ErrorCode.CAS_CONFLICT
+                if (current.base_index_revision if current is not None else None)
+                != expected_active_revision
+                or candidate.predecessor != expected_active_revision
+                else ErrorCode.INDEX_NOT_READY
+            ),
+        )
+    return authority.compare_and_swap_active_index(
+        current,
+        expected_active_revision,
+        candidate,
+        validation_receipts,
+        manifests=manifests,
+        snapshots=snapshots,
+    )
+
+
 INDEX_SCHEMA_DIGEST = sha256_digest(
     {
         "version": INDEX_SCHEMA_VERSION,
@@ -774,6 +1041,8 @@ INDEX_SCHEMA_DIGEST = sha256_digest(
         "validation_source_state": IndexManifestStatus.VALIDATING.value,
         "online_visibility": ("ready", "loaded", "active"),
         "cas_requires_all_validation_receipts": True,
+        "cas_authority_rule": "registered_receipt_object_identity",
+        "query_contract_rule": "currently_active_authority_manifest_only",
     }
 )
 
@@ -784,6 +1053,7 @@ __all__ = [
     "INDEX_SCHEMA_DIGEST",
     "INDEX_SCHEMA_VERSION",
     "IndexManifest",
+    "IndexManifestAuthority",
     "IndexManifestStatus",
     "IndexPublishResult",
     "IndexPublishStatus",

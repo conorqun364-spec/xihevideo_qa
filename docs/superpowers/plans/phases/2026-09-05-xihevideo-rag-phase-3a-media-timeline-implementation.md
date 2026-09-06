@@ -30,7 +30,7 @@
 ### 阶段目标
 
 1. 让同一 source checksum 幂等地产生一个不可变 source revision。
-2. 让任务策略在创建时冻结，并能计算稳定 `config_hash`、`sampling_profile_hash` 与 `timeline_version`。
+2. 消费 Phase 0 已冻结的任务策略快照，并把其 ID、hash 与媒体 revision 绑定，不在本阶段重建策略 schema。
 3. 对 CFR、VFR、B-frame、负起始 PTS 和 stream-copy 偏移提供单调、可重放的局部到全局映射。
 4. 让 `PhysicalSegment` 成为可重建、可清理的派生缓存，而不是新的媒体权威。
 5. 在 required stage 未完成、CAS 冲突或映射校验失败时保持旧 active revision 不变。
@@ -68,7 +68,7 @@
 
 ---
 
-### Task 3A.1: 冻结媒体契约与 ProcessingPolicySnapshot
+### Task 3A.1: 消费 Phase 0 媒体契约并冻结 Phase 3A 时间轴扩展
 
 **Files:**
 - Create: `E:\code\my\_code\xihevideo_causal_qa\src\xihevideo_causal_qa\media\timeline.py`
@@ -77,9 +77,7 @@
 - Test: `E:\code\my\_code\xihevideo_causal_qa\tests\media\test_timeline_contracts.py`
 
 **Interfaces:**
-- `MediaRevisionRecord.bind(revision: OriginalVideoRevision, storage_key: str, duration_ms: int, source_timebase: str, created_at: datetime) -> MediaRevisionRecord`
-- `ProcessingPolicySnapshot.freeze(raw_policy: Mapping[str, Any]) -> ProcessingPolicySnapshot`
-- `ProcessingPolicySnapshot.digest() -> str`
+- `MediaRevisionRecord.bind(revision: OriginalVideoRevision, policy: ProcessingPolicySnapshot, storage_key: str, duration_ms: int, source_timebase: str, created_at: datetime) -> MediaRevisionRecord`
 - `LocalTimeSpan(start_ms: int, end_ms: int, time_basis: TimeBasis)` accepts only physical-segment or analysis-window local basis and rejects empty ranges.
 - `TimelineContext.require(revision_id: str, source_checksum: str, timeline_version: str) -> None` raises `RevisionMismatchError` on any mismatch.
 
@@ -88,6 +86,7 @@
 ```text
 MediaRevisionRecord:
   revision: Phase0 OriginalVideoRevision
+  policy_snapshot_id / policy_config_hash / sampling_profile_hash: imported Phase0 ProcessingPolicySnapshot identity
   storage_key: str
   duration_ms: int
   source_timebase: str
@@ -95,24 +94,17 @@ MediaRevisionRecord:
 
 MediaRevisionStatus (repository metadata only): staged|active|stale|invalid
 
-ProcessingPolicySnapshot:
-  policy_snapshot_id: str
-  frame_sampling_method: fps_change|curvestream
-  scan_resolution / scan_step_ms
-  motion_peak_method / motion_peak_algorithm_version
-  motion_peak_percentile / motion_peak_z_threshold
-  motion_peak_min_distance_seconds / motion_peak_merge_window_seconds
-  smart_segment_min/max_seconds
-  sampling_profile_hash / strategy_version
-  config_hash: str
+Processing policy fields and validation remain exclusively defined by Phase 0
+`services\revision_contracts.py`. Phase 3A persists only the frozen identity and
+hashes required to prove which policy produced a media revision.
 ```
 
-**Failure/degrade/retry/rollback:** 非法枚举、负 duration、空 checksum、空 timebase 或缺少版本字段直接 `contract_invalid`；不能默认采用 `curvestream` 或当前系统配置。相同 canonical payload 重试必须返回相同 digest；策略变化只能生成新 snapshot，不能修改旧 snapshot。回滚只允许让 active pointer 回到上一已验证 snapshot，不删除历史 snapshot。
+**Failure/degrade/retry/rollback:** 非法枚举、负 duration、空 checksum、空 timebase、缺少版本字段，或非 Phase 0 typed policy snapshot 直接 `contract_invalid`；不能默认采用 `curvestream` 或当前系统配置。策略变化必须先由 Phase 0 API 生成新 snapshot，再创建新的媒体绑定；Phase 3A 不修改旧 snapshot。回滚只允许让 active pointer 回到上一已验证 revision，不删除历史 snapshot。
 
 **Concrete tests:**
 
-- `test_policy_snapshot_rejects_xiherag_auto_and_hybrid`：传入 `auto`/`hybrid`，期望 `contract_invalid`。
-- `test_policy_snapshot_digest_is_stable_after_key_reordering`：同一字段不同输入顺序得到同一 `config_hash`。
+- `test_media_revision_record_requires_phase0_policy_snapshot`：普通 mapping 或伪造对象不能替代 typed snapshot。
+- `test_media_revision_record_preserves_phase0_policy_identity`：绑定后 ID 和两个 hash 与输入 snapshot 完全一致。
 - `test_local_time_span_is_half_open_non_empty_and_not_global`：`[100,100)`、负起点和 original-global basis 均拒绝。
 - `test_timeline_context_rejects_mismatched_revision_or_timeline`：三种 mismatch 均产生稳定错误码。
 
@@ -120,7 +112,7 @@ ProcessingPolicySnapshot:
 
 - [ ] **Step 1: Write the failing tests** named above and assert exact exception/error code, not just a truthy result.
 - [ ] **Step 2: Run** `pytest tests/media/test_timeline_contracts.py -q`; expected: FAIL because contracts are absent.
-- [ ] **Step 3: Import Phase 0 revision/policy types and add only MediaRevisionRecord, repository lifecycle enum, local-time/mapping dataclasses and canonical digest validation.**
+- [ ] **Step 3: Import Phase 0 revision/policy types and add only MediaRevisionRecord, repository lifecycle enum, local-time/mapping dataclasses and canonical digest validation; do not redefine or modify ProcessingPolicySnapshot.**
 - [ ] **Step 4: Run** `pytest tests/media/test_timeline_contracts.py -q`; expected: PASS with four tests.
 - [ ] **Step 5: Commit** `git add src/xihevideo_causal_qa/media tests/media/test_timeline_contracts.py && git commit -m "feat: freeze media revision and timeline contracts"`.
 
@@ -302,7 +294,7 @@ ProcessingPolicySnapshot:
 
 Phase 3A 完成必须同时满足：
 
-- [ ] 同一 `(video_id, source_checksum)` 只生成一个不可变 revision；媒体变化不会覆盖旧 revision。
+- [ ] 同一 `(tenant_id, organization_id, video_id, source_checksum)` 只生成一个不可变 revision；媒体变化不会覆盖旧 revision，跨租户或组织记录不会碰撞。
 - [ ] active pointer 只通过 CAS 切换；required stage 未完成或 CAS 冲突时旧 active revision 保持可读。
 - [ ] CFR、VFR、B-frame、负起始 PTS 和 stream-copy 偏移均能生成单调、可重放的全局映射。
 - [ ] requested start 与 actual first PTS 不一致时，映射使用 actual PTS；禁止平均 FPS 和请求切点替代实际时间。

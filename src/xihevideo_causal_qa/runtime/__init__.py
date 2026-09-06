@@ -10,10 +10,15 @@ _TRACE_EXPORTS = frozenset(
     {
         "AbsenceQuestionType",
         "EventAbsenceProof",
+        "EventAbsenceProofAuthority",
+        "SearchCoverageAuthority",
+        "SearchCoverageReceipt",
         "QueryTrace",
         "QueryTraceEvent",
         "SemanticOutcome",
         "TraceEventKind",
+        "VerifierExclusionAuthority",
+        "VerifierExclusionReceipt",
     }
 )
 
@@ -31,9 +36,14 @@ __all__ = [
     "ContractError",
     "ErrorCode",
     "EventAbsenceProof",
+    "EventAbsenceProofAuthority",
     "ExecutionStatus",
     "QueryTrace",
     "QueryTraceEvent",
     "SemanticOutcome",
+    "SearchCoverageAuthority",
+    "SearchCoverageReceipt",
     "TraceEventKind",
+    "VerifierExclusionAuthority",
+    "VerifierExclusionReceipt",
 ]

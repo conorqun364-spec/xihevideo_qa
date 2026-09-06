@@ -15,6 +15,7 @@
 - 全局时间使用原视频 PTS 的半开区间 `[start_ms, end_ms)`。
 - 每个对象绑定 `video_id/source_checksum/revision_id/timeline_version/provenance`；索引对象额外绑定 `base_index_revision/index_generation`。
 - `ActionObservation` 是 append-only 观察；`EventOccurrence` 才是回答与因果推理单元。
+- Localization seed、verified occurrence、search coverage、verifier exclusion 与 absence proof authority 必须由同一受信 `Phase0AuthorityRoot` 按 QuerySnapshot/trace 创建；叶子 authority 禁止公开构造。
 - `QuerySnapshot.original_user_query_text` 不能被 rewrite 替换；Query 与每个 `RetrievalSeedSpan` 独立编码、召回、校准和排名。
 - PostgreSQL schema 不得包含实际浮点向量数组；Milvus 不 ready 时不得写回 SQLite/LEANN/sidecar。
 
@@ -39,6 +40,7 @@
 | 版本/存储契约 | `src\xihevideo_causal_qa\services\index_manifest_contracts.py`、`services\migrations.py`、`migrations\0001_contract_baseline.sql` | 无 | `tests\indexing\test_storage_contract.py`、`test_migrations.py` |
 | Trace/错误 | `src\xihevideo_causal_qa\runtime\trace_contracts.py`、`runtime\errors.py` | `src\xihevideo_causal_qa\runtime\__init__.py` | `tests\runtime\test_trace_contracts.py` |
 | Artifact 共享边界 | `src\xihevideo_causal_qa\storage\artifact_contracts.py` | `src\xihevideo_causal_qa\storage\__init__.py` | `tests\storage\test_artifact_contracts.py` |
+| Batch 2 invocation/retention 共享边界 | `src\xihevideo_causal_qa\tools\causal\invocation_contracts.py`、Phase 0 `ArtifactRetentionReader`/`ArtifactRetentionSnapshot` | `src\xihevideo_causal_qa\storage\artifact_contracts.py` | `tests\contract\test_batch2_shared_contracts.py` |
 | Fixture/兼容 | `tests\fixtures\phase0_contract_fixtures.py`、`schema_compatibility.json` | 无 | `tests\contract\test_phase0_compatibility.py` |
 
 ## Interfaces and data contracts
@@ -53,7 +55,7 @@ validate_index_visibility(record: EmbeddingRecord, manifest: IndexManifest) -> N
 build_query_snapshot(request: QueryRequest, policy: PolicySnapshot) -> QuerySnapshot
 ```
 
-`EmbeddingRecord` 只含 `embedding_record_id`、Milvus `vector_primary_key`、模型/维度/metric/normalization、scope、generation、状态、provenance；禁止 `vector: list[float]`。`IndexManifest` 必须含 collection/partition、row_count、digest、schema_version、generation、readiness。`EmbeddingDecision` 必须区分 `requested_policy` 与 `effective_policy`。`QueryTrace` 必须记录 Decision/Action/Observation 引用，不保存模型私有思维链。
+`EmbeddingRecord` 只含 `embedding_record_id`、Milvus `vector_primary_key`、模型/维度/metric/normalization、scope、generation、状态、provenance；禁止 `vector: list[float]`。`IndexManifest` 必须含 collection/partition、row_count、digest、schema_version、generation、readiness。`EmbeddingDecision` 必须区分 `requested_policy` 与 `effective_policy`。每个 `QueryTraceEvent` 必须绑定 `query_snapshot_id`，`QueryTrace` 必须记录 Decision/Action/Observation 引用，不保存模型私有思维链。
 
 状态和错误至少包含：`pending/running/succeeded/failed_retryable/failed_terminal/cancelled`、`provider_unavailable/not_indexed/partial/searched_complete/stale/invalid/orphaned`、`causal_capability_unavailable/localization_unavailable/embedding_before_localization/candidate_unverified/causal_evidence_incomplete/sufficiency_failed`。
 
@@ -166,7 +168,7 @@ build_query_snapshot(request: QueryRequest, policy: PolicySnapshot) -> QuerySnap
 - [ ] Step 1: 为 happy path、跨 revision、Milvus projection pending、causal missing role、embedding-before-localization 建立 fixture。
 - [ ] Step 2: 运行 `pytest tests/contract/test_phase0_compatibility.py -q`。
 - [ ] Step 3: 加入 schema version compatibility matrix，明确可读旧版本和拒绝写入版本。
-- [ ] Step 4: 运行全体 Phase 0 测试并生成 machine-readable report。
+- [ ] Step 4: 运行冻结 Phase 0 套件并生成 JUnit 与 machine-readable report；该冻结命令必须通过 `--deselect` 排除读取报告自身的 `test_machine_readable_phase0_report_archives_versions_and_digests`，避免 JUnit 哈希自引用。
 - [ ] Step 5: 由架构评审确认每个字段只有一个语义。
 
 失败/降级/回滚：fixture digest 不一致阻止下游阶段；不允许通过删除失败 fixture 来“修复”门禁。
@@ -178,8 +180,11 @@ build_query_snapshot(request: QueryRequest, policy: PolicySnapshot) -> QuerySnap
 - [ ] Query 与 Seed 的独立字段、兼容性门禁、动态阈值和 seed vote cap 已冻结。
 - [ ] 所有对象具备 revision/timeline/provenance；local time 不会泄漏到答案。
 - [ ] replay envelope 不依赖 provider；技术失败不会被表达为 `event_absent`。
+- [ ] 叶子 authority 只能由 `Phase0AuthorityRoot` 创建并登记；absence proof 同时绑定 query snapshot、run、trace、scope、span、index 和 evidence。
 - [ ] `0001_contract_baseline.sql` 在干净数据库、重复执行、历史 checksum mismatch 和未知版本场景均通过。
 - [ ] Phase 0 测试报告、schema digest 和评审记录已归档。
+- [ ] JUnit 与报告生成后，单独运行归档校验测试；随后运行不写 JUnit 的完整 Phase 0 suite，确认归档校验也在最终回归中通过。
+- [ ] `FacadeInvocationRequest/Outcome/FacadeInvoker` 与 `ArtifactRetentionReader/Snapshot` 由 Phase 0 冻结，Batch 2 分支只消费、不修改。
 - [ ] `uv run pytest tests/media tests/causal tests/retrieval tests/indexing tests/runtime tests/storage tests/contract -q` 全部通过且 JUnit artifact 与报告 SHA-256 一致。
 
 ## 主计划对应关系

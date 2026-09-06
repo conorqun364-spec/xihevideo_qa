@@ -32,6 +32,21 @@ def _phase_file(marker: str) -> Path:
     return matches[0]
 
 
+def _write_paths(text: str) -> set[str]:
+    paths: set[str] = set()
+    for line in text.splitlines():
+        match = re.match(r"\s*-\s*(?:Create|Modify):\s*(.+)", line)
+        if match is None:
+            continue
+        for raw_path in re.findall(r"`([^`]+)`", match.group(1)):
+            normalized = raw_path.replace("/", "\\").lower()
+            marker = "\\src\\xihevideo_causal_qa\\"
+            if marker in normalized:
+                normalized = "src\\xihevideo_causal_qa\\" + normalized.split(marker, 1)[1]
+            paths.add(normalized)
+    return paths
+
+
 def test_migration_ownership_is_complete_and_unique() -> None:
     text = _read(PLANS / "2026-09-05-xihevideo-causal-qa-migration-ownership.md")
 
@@ -52,12 +67,29 @@ def test_batch_two_parallel_phases_have_disjoint_write_ownership() -> None:
     phase3a = _read(_phase_file("phase-3a"))
     phase4a = _read(_phase_file("phase-4a"))
 
-    assert not re.search(r"000\d_[a-z0-9_]+\.sql", phase1)
-    assert "storage\\media_repository.py" in phase3a
-    assert "migrations\\0002_media_timeline.sql" in phase3a
-    assert "runtime\\repository.py" in phase4a
-    assert "migrations\\0003_agent_runtime.sql" in phase4a
-    assert "storage\\media_repository.py`、`0002_media_timeline.sql`" in phase4a
+    write_sets = {
+        "phase1": _write_paths(phase1),
+        "phase3a": _write_paths(phase3a),
+        "phase4a": _write_paths(phase4a),
+    }
+
+    assert write_sets["phase1"]
+    assert write_sets["phase3a"]
+    assert write_sets["phase4a"]
+    assert write_sets["phase1"].isdisjoint(write_sets["phase3a"])
+    assert write_sets["phase1"].isdisjoint(write_sets["phase4a"])
+    assert write_sets["phase3a"].isdisjoint(write_sets["phase4a"])
+
+    assert not any("\\migrations\\" in path for path in write_sets["phase1"])
+    assert (
+        "src\\xihevideo_causal_qa\\migrations\\0002_media_timeline.sql"
+        in write_sets["phase3a"]
+    )
+    assert (
+        "src\\xihevideo_causal_qa\\migrations\\0003_agent_runtime.sql"
+        in write_sets["phase4a"]
+    )
+    assert not any("0002_media_timeline.sql" in path for path in write_sets["phase4a"])
 
 
 def test_batch_two_shared_interfaces_and_execution_ownership_are_frozen() -> None:
@@ -67,11 +99,19 @@ def test_batch_two_shared_interfaces_and_execution_ownership_are_frozen() -> Non
     phase1 = _read(_phase_file("phase-1"))
     phase3a = _read(_phase_file("phase-3a"))
     phase4a = _read(_phase_file("phase-4a"))
+    phase0 = _read(_phase_file("phase-0"))
 
     assert "storage\\artifact_contracts.py" in ownership
+    assert "tools\\causal\\invocation_contracts.py" in ownership
+    assert "ArtifactRetentionReader" in ownership
     assert "Phase 1 facade invocation" in ownership
     assert "Phase 4A runtime lifecycle" in ownership
     assert "reserve_run_identity → QueryRequest → QuerySnapshot → AgentRun" in ownership
+    assert "batch2-phase0-baseline-v1" in ownership
+    assert "must never be moved" in ownership
+
+    assert "tools\\causal\\invocation_contracts.py" in phase0
+    assert "ArtifactRetentionReader" in phase0
 
     assert "tools\\causal\\facade_executor.py" in phase1
     assert "tools\\executor.py" not in phase1
@@ -81,10 +121,16 @@ def test_batch_two_shared_interfaces_and_execution_ownership_are_frozen() -> Non
     assert "MediaRevisionRecord" in phase3a
     assert "immutable_status" not in phase3a
     assert "(tenant_id, organization_id, video_id, source_checksum)" in phase3a
+    assert "ProcessingPolicySnapshot.freeze(" not in phase3a
     assert "Modify: `E:\\code\\my\\_code\\xihevideo_causal_qa\\src\\xihevideo_causal_qa\\media\\__init__.py`" in phase3a
 
     assert "runtime\\tool_executor.py" in phase4a
     assert "reserve_run_identity" in phase4a
+    assert "RunRequestDraft" in phase4a
+    assert "start_agent_run(request, definition, snapshot)" not in phase4a
+    assert "must not reference tables owned by `0002_media_timeline.sql`" in phase4a
+    assert "Branch migration gate" in phase4a
+    assert "Post-merge migration gate" in phase4a
     assert "does not own artifact byte deletion or GC" in phase4a
     for plan in (phase1, phase3a, phase4a):
         assert "must not modify `runtime\\errors.py`" in plan

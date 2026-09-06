@@ -6,7 +6,11 @@ from enum import Enum
 from typing import Any, Mapping
 
 from xihevideo_causal_qa.contracts import freeze_value, sha256_digest
-from xihevideo_causal_qa.query.causal.contracts import CausalPhase
+from xihevideo_causal_qa.contracts.authority_root import (
+    Phase0AuthorityRoot,
+    _is_phase0_root_capability,
+)
+from xihevideo_causal_qa.query.causal.contracts import CausalPhase, QuerySnapshot
 from xihevideo_causal_qa.runtime.errors import ContractError, ErrorCode, ExecutionStatus
 from xihevideo_causal_qa.services.revision_contracts import (
     GlobalTimeSpan,
@@ -15,7 +19,7 @@ from xihevideo_causal_qa.services.revision_contracts import (
 )
 
 
-TRACE_SCHEMA_VERSION = "1.1.0"
+TRACE_SCHEMA_VERSION = "2.0.0"
 _PRIVATE_REASONING_KEYS = frozenset(
     {
         "chain_of_thought",
@@ -122,9 +126,394 @@ def _event_absence_proof_id(payload: Mapping[str, Any]) -> str:
     return f"event-absence-proof-{digest.split(':', 1)[1][:24]}"
 
 
+def _search_coverage_receipt_id(payload: Mapping[str, Any]) -> str:
+    digest = sha256_digest(payload)
+    return f"search-coverage-receipt-{digest.split(':', 1)[1][:24]}"
+
+
+def _verifier_exclusion_receipt_id(payload: Mapping[str, Any]) -> str:
+    digest = sha256_digest(payload)
+    return f"verifier-exclusion-receipt-{digest.split(':', 1)[1][:24]}"
+
+
 @dataclass(frozen=True, slots=True)
+class SearchCoverageReceipt:
+    receipt_id: str
+    authority_id: str
+    query_snapshot_id: str
+    trace_id: str
+    run_id: str
+    scope: ScopeContext
+    span: GlobalTimeSpan
+    base_index_revision: str
+    index_generations: tuple[str, ...]
+    searched_complete: bool
+    gap_ranges: tuple[GlobalTimeSpan, ...]
+    evidence_ids: tuple[str, ...]
+    provenance: tuple[str, ...]
+    created_at: datetime
+
+    @classmethod
+    def create(cls, **values: Any) -> "SearchCoverageReceipt":
+        payload = dict(values)
+        return cls(receipt_id=_search_coverage_receipt_id(payload), **payload)
+
+    def __post_init__(self) -> None:
+        for name in (
+            "receipt_id",
+            "authority_id",
+            "query_snapshot_id",
+            "trace_id",
+            "run_id",
+            "base_index_revision",
+        ):
+            _require_text(name, getattr(self, name))
+        if not isinstance(self.scope, ScopeContext) or not isinstance(
+            self.span, GlobalTimeSpan
+        ):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "coverage receipts require typed scope and global PTS span",
+            )
+        if not isinstance(self.searched_complete, bool):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "searched_complete must be a boolean",
+            )
+        if not isinstance(self.gap_ranges, tuple) or any(
+            not isinstance(gap, GlobalTimeSpan) for gap in self.gap_ranges
+        ):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "gap_ranges must contain typed GlobalTimeSpan values",
+            )
+        if any(
+            gap.start_ms < self.span.start_ms or gap.end_ms > self.span.end_ms
+            for gap in self.gap_ranges
+        ):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "coverage gap ranges must remain within the searched span",
+            )
+        object.__setattr__(
+            self,
+            "index_generations",
+            _freeze_refs("index_generations", self.index_generations, required=True),
+        )
+        object.__setattr__(
+            self,
+            "evidence_ids",
+            _freeze_refs("evidence_ids", self.evidence_ids, required=True),
+        )
+        object.__setattr__(
+            self,
+            "provenance",
+            _freeze_refs("provenance", self.provenance, required=True),
+        )
+        if self.created_at.tzinfo is None:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "coverage receipt created_at must be timezone-aware",
+            )
+        payload = {
+            name: getattr(self, name)
+            for name in self.__dataclass_fields__
+            if name != "receipt_id"
+        }
+        if self.receipt_id != _search_coverage_receipt_id(payload):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "coverage receipt identity does not match its contents",
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class VerifierExclusionReceipt:
+    receipt_id: str
+    authority_id: str
+    verifier_id: str
+    query_snapshot_id: str
+    trace_id: str
+    run_id: str
+    scope: ScopeContext
+    span: GlobalTimeSpan
+    base_index_revision: str
+    index_generations: tuple[str, ...]
+    verification_aggregate_id: str
+    evidence_ids: tuple[str, ...]
+    verification_status: ExecutionStatus
+    explicitly_excluded: bool
+    provenance: tuple[str, ...]
+    created_at: datetime
+
+    @classmethod
+    def create(cls, **values: Any) -> "VerifierExclusionReceipt":
+        payload = dict(values)
+        return cls(receipt_id=_verifier_exclusion_receipt_id(payload), **payload)
+
+    def __post_init__(self) -> None:
+        for name in (
+            "receipt_id",
+            "authority_id",
+            "verifier_id",
+            "query_snapshot_id",
+            "trace_id",
+            "run_id",
+            "base_index_revision",
+            "verification_aggregate_id",
+        ):
+            _require_text(name, getattr(self, name))
+        if not isinstance(self.scope, ScopeContext) or not isinstance(
+            self.span, GlobalTimeSpan
+        ):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "verifier receipts require typed scope and global PTS span",
+            )
+        try:
+            object.__setattr__(
+                self,
+                "verification_status",
+                ExecutionStatus(self.verification_status),
+            )
+        except ValueError as exc:
+            raise ContractError(
+                ErrorCode.INVALID_SEMANTIC_CONVERSION,
+                "verifier receipt has an unsupported execution status",
+            ) from exc
+        if not isinstance(self.explicitly_excluded, bool):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "explicitly_excluded must be a boolean",
+            )
+        object.__setattr__(
+            self,
+            "index_generations",
+            _freeze_refs("index_generations", self.index_generations, required=True),
+        )
+        object.__setattr__(
+            self,
+            "evidence_ids",
+            _freeze_refs("evidence_ids", self.evidence_ids, required=True),
+        )
+        object.__setattr__(
+            self,
+            "provenance",
+            _freeze_refs("provenance", self.provenance, required=True),
+        )
+        if self.created_at.tzinfo is None:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "verifier receipt created_at must be timezone-aware",
+            )
+        payload = {
+            name: getattr(self, name)
+            for name in self.__dataclass_fields__
+            if name != "receipt_id"
+        }
+        if self.receipt_id != _verifier_exclusion_receipt_id(payload):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "verifier receipt identity does not match its contents",
+            )
+
+
+class SearchCoverageAuthority:
+    def __init__(
+        self,
+        *_args: object,
+        **_kwargs: object,
+    ) -> None:
+        raise ContractError(
+            ErrorCode.CONTRACT_INVALID,
+            "coverage authorities can only be created by Phase0AuthorityRoot",
+        )
+
+    @classmethod
+    def _create(
+        cls,
+        authority_root: Phase0AuthorityRoot,
+        snapshot: QuerySnapshot,
+        *,
+        trace_id: str,
+        authority_id: str,
+        provenance: tuple[str, ...],
+        _capability: object | None = None,
+    ) -> "SearchCoverageAuthority":
+        if not _is_phase0_root_capability(authority_root, _capability):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "coverage authority requires an internal root capability",
+            )
+        if type(authority_root) is not Phase0AuthorityRoot:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "coverage authority requires the exact Phase 0 root",
+            )
+        if not isinstance(snapshot, QuerySnapshot):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "coverage authority requires a frozen QuerySnapshot",
+            )
+        _require_text("trace_id", trace_id)
+        _require_text("authority_id", authority_id)
+        instance = object.__new__(cls)
+        instance._authority_root = authority_root
+        instance._snapshot = snapshot
+        instance._trace_id = trace_id
+        instance._authority_id = authority_id
+        instance._provenance = _freeze_refs("provenance", provenance, required=True)
+        instance._receipts = {}
+        authority_root._register_authority(
+            "search_coverage", instance, _capability=_capability
+        )
+        return instance
+
+    def is_root_issued_authority(self) -> bool:
+        return self._authority_root.owns_authority("search_coverage", self)
+
+    def issue(
+        self,
+        *,
+        searched_complete: bool,
+        gap_ranges: tuple[GlobalTimeSpan, ...],
+        evidence_ids: tuple[str, ...],
+        created_at: datetime,
+    ) -> SearchCoverageReceipt:
+        receipt = SearchCoverageReceipt.create(
+            authority_id=self._authority_id,
+            query_snapshot_id=self._snapshot.query_snapshot_id,
+            trace_id=self._trace_id,
+            run_id=self._snapshot.run_id,
+            scope=self._snapshot.scope,
+            span=self._snapshot.search_span,
+            base_index_revision=self._snapshot.base_index_revision,
+            index_generations=self._snapshot.index_generations,
+            searched_complete=searched_complete,
+            gap_ranges=gap_ranges,
+            evidence_ids=evidence_ids,
+            provenance=tuple(
+                dict.fromkeys(
+                    (*self._provenance, f"query_snapshot:{self._snapshot.query_snapshot_id}")
+                )
+            ),
+            created_at=created_at,
+        )
+        self._receipts[receipt.receipt_id] = receipt
+        return receipt
+
+    def is_issued_receipt(self, receipt: object) -> bool:
+        return (
+            type(receipt) is SearchCoverageReceipt
+            and self._receipts.get(receipt.receipt_id) is receipt
+        )
+
+
+class VerifierExclusionAuthority:
+    def __init__(
+        self,
+        *_args: object,
+        **_kwargs: object,
+    ) -> None:
+        raise ContractError(
+            ErrorCode.CONTRACT_INVALID,
+            "verifier authorities can only be created by Phase0AuthorityRoot",
+        )
+
+    @classmethod
+    def _create(
+        cls,
+        authority_root: Phase0AuthorityRoot,
+        snapshot: QuerySnapshot,
+        *,
+        trace_id: str,
+        authority_id: str,
+        verifier_id: str,
+        provenance: tuple[str, ...],
+        _capability: object | None = None,
+    ) -> "VerifierExclusionAuthority":
+        if not _is_phase0_root_capability(authority_root, _capability):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "verifier authority requires an internal root capability",
+            )
+        if type(authority_root) is not Phase0AuthorityRoot:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "verifier authority requires the exact Phase 0 root",
+            )
+        if not isinstance(snapshot, QuerySnapshot):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "verifier authority requires a frozen QuerySnapshot",
+            )
+        for name, value in (
+            ("trace_id", trace_id),
+            ("authority_id", authority_id),
+            ("verifier_id", verifier_id),
+        ):
+            _require_text(name, value)
+        instance = object.__new__(cls)
+        instance._authority_root = authority_root
+        instance._snapshot = snapshot
+        instance._trace_id = trace_id
+        instance._authority_id = authority_id
+        instance._verifier_id = verifier_id
+        instance._provenance = _freeze_refs("provenance", provenance, required=True)
+        instance._receipts = {}
+        authority_root._register_authority(
+            "verifier_exclusion", instance, _capability=_capability
+        )
+        return instance
+
+    def is_root_issued_authority(self) -> bool:
+        return self._authority_root.owns_authority("verifier_exclusion", self)
+
+    def issue(
+        self,
+        *,
+        verification_aggregate_id: str,
+        evidence_ids: tuple[str, ...],
+        verification_status: ExecutionStatus,
+        explicitly_excluded: bool,
+        created_at: datetime,
+    ) -> VerifierExclusionReceipt:
+        receipt = VerifierExclusionReceipt.create(
+            authority_id=self._authority_id,
+            verifier_id=self._verifier_id,
+            query_snapshot_id=self._snapshot.query_snapshot_id,
+            trace_id=self._trace_id,
+            run_id=self._snapshot.run_id,
+            scope=self._snapshot.scope,
+            span=self._snapshot.search_span,
+            base_index_revision=self._snapshot.base_index_revision,
+            index_generations=self._snapshot.index_generations,
+            verification_aggregate_id=verification_aggregate_id,
+            evidence_ids=evidence_ids,
+            verification_status=verification_status,
+            explicitly_excluded=explicitly_excluded,
+            provenance=tuple(
+                dict.fromkeys(
+                    (*self._provenance, f"query_snapshot:{self._snapshot.query_snapshot_id}")
+                )
+            ),
+            created_at=created_at,
+        )
+        self._receipts[receipt.receipt_id] = receipt
+        return receipt
+
+    def is_issued_receipt(self, receipt: object) -> bool:
+        return (
+            type(receipt) is VerifierExclusionReceipt
+            and self._receipts.get(receipt.receipt_id) is receipt
+        )
+
+
+@dataclass(frozen=True, slots=True, init=False)
 class EventAbsenceProof:
     proof_id: str
+    authority_id: str
+    query_snapshot_id: str
     trace_id: str
     run_id: str
     question_type: AbsenceQuestionType
@@ -133,6 +522,7 @@ class EventAbsenceProof:
     base_index_revision: str
     index_generations: tuple[str, ...]
     coverage_receipt_id: str
+    verifier_receipt_id: str
     verifier_id: str
     verification_aggregate_id: str
     coverage_evidence_ids: tuple[str, ...]
@@ -144,18 +534,32 @@ class EventAbsenceProof:
     provenance: tuple[str, ...]
     created_at: datetime
 
+    def __init__(self, *_args: object, **_kwargs: object) -> None:
+        raise ContractError(
+            ErrorCode.INVALID_SEMANTIC_CONVERSION,
+            "event absence proofs can only be issued by EventAbsenceProofAuthority",
+        )
+
     @classmethod
-    def create(cls, **values: Any) -> "EventAbsenceProof":
+    def _issue(cls, **values: Any) -> "EventAbsenceProof":
         payload = dict(values)
-        return cls(proof_id=_event_absence_proof_id(payload), **payload)
+        instance = object.__new__(cls)
+        object.__setattr__(instance, "proof_id", _event_absence_proof_id(payload))
+        for name, value in payload.items():
+            object.__setattr__(instance, name, value)
+        instance.__post_init__()
+        return instance
 
     def __post_init__(self) -> None:
         for name in (
             "proof_id",
+            "authority_id",
+            "query_snapshot_id",
             "trace_id",
             "run_id",
             "base_index_revision",
             "coverage_receipt_id",
+            "verifier_receipt_id",
             "verifier_id",
             "verification_aggregate_id",
         ):
@@ -261,9 +665,182 @@ class EventAbsenceProof:
         return sha256_digest(self)
 
 
+class EventAbsenceProofAuthority:
+    def __init__(
+        self,
+        *_args: object,
+        **_kwargs: object,
+    ) -> None:
+        raise ContractError(
+            ErrorCode.CONTRACT_INVALID,
+            "absence proof authorities can only be created by Phase0AuthorityRoot",
+        )
+
+    @classmethod
+    def _create(
+        cls,
+        authority_root: Phase0AuthorityRoot,
+        snapshot: QuerySnapshot,
+        *,
+        trace_id: str,
+        authority_id: str,
+        verifier_id: str,
+        coverage_authority: SearchCoverageAuthority,
+        verifier_authority: VerifierExclusionAuthority,
+        provenance: tuple[str, ...],
+        _capability: object | None = None,
+    ) -> "EventAbsenceProofAuthority":
+        if not _is_phase0_root_capability(authority_root, _capability):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "absence proof authority requires an internal root capability",
+            )
+        if type(authority_root) is not Phase0AuthorityRoot:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "absence proof authority requires the exact Phase 0 root",
+            )
+        if not isinstance(snapshot, QuerySnapshot):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "absence proof authority requires a frozen QuerySnapshot",
+            )
+        for name, value in (
+            ("trace_id", trace_id),
+            ("authority_id", authority_id),
+            ("verifier_id", verifier_id),
+        ):
+            _require_text(name, value)
+        if type(coverage_authority) is not SearchCoverageAuthority:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "absence proof authority requires the exact Phase 0 coverage authority",
+            )
+        if type(verifier_authority) is not VerifierExclusionAuthority:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "absence proof authority requires the exact Phase 0 verifier authority",
+            )
+        if (
+            not coverage_authority.is_root_issued_authority()
+            or not verifier_authority.is_root_issued_authority()
+            or coverage_authority._authority_root is not authority_root
+            or verifier_authority._authority_root is not authority_root
+            or coverage_authority._snapshot is not snapshot
+            or verifier_authority._snapshot is not snapshot
+            or coverage_authority._trace_id != trace_id
+            or verifier_authority._trace_id != trace_id
+        ):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "absence proof evidence authorities must share one root and query trace",
+            )
+        if verifier_authority._verifier_id != verifier_id:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "absence proof verifier_id must match the configured verifier authority",
+            )
+        instance = object.__new__(cls)
+        instance._authority_root = authority_root
+        instance._snapshot = snapshot
+        instance._trace_id = trace_id
+        instance._authority_id = authority_id
+        instance._verifier_id = verifier_id
+        instance._coverage_authority = coverage_authority
+        instance._verifier_authority = verifier_authority
+        instance._provenance = _freeze_refs("provenance", provenance, required=True)
+        instance._proofs = {}
+        authority_root._register_authority(
+            "event_absence_proof", instance, _capability=_capability
+        )
+        return instance
+
+    def is_root_issued_authority(self) -> bool:
+        return self._authority_root.owns_authority("event_absence_proof", self)
+
+    def issue(
+        self,
+        *,
+        question_type: AbsenceQuestionType,
+        coverage_receipt: SearchCoverageReceipt,
+        verifier_receipt: VerifierExclusionReceipt,
+        created_at: datetime,
+    ) -> EventAbsenceProof:
+        if not self._coverage_authority.is_issued_receipt(coverage_receipt):
+            raise ContractError(
+                ErrorCode.INVALID_SEMANTIC_CONVERSION,
+                "absence proof requires the exact registered coverage receipt",
+            )
+        if not self._verifier_authority.is_issued_receipt(verifier_receipt):
+            raise ContractError(
+                ErrorCode.INVALID_SEMANTIC_CONVERSION,
+                "absence proof requires the exact registered verifier receipt",
+            )
+        receipt_issues: list[str] = []
+        expected_values = {
+            "query_snapshot_id": self._snapshot.query_snapshot_id,
+            "trace_id": self._trace_id,
+            "run_id": self._snapshot.run_id,
+            "scope": self._snapshot.scope,
+            "span": self._snapshot.search_span,
+            "base_index_revision": self._snapshot.base_index_revision,
+            "index_generations": self._snapshot.index_generations,
+        }
+        for name, expected in expected_values.items():
+            if getattr(coverage_receipt, name) != expected:
+                receipt_issues.append(f"coverage_{name}_mismatch")
+            if getattr(verifier_receipt, name) != expected:
+                receipt_issues.append(f"verifier_{name}_mismatch")
+        if verifier_receipt.verifier_id != self._verifier_id:
+            receipt_issues.append("verifier_id_mismatch")
+        if receipt_issues:
+            raise ContractError(
+                ErrorCode.INVALID_SEMANTIC_CONVERSION,
+                "absence evidence receipts are bound to another query or trace",
+                details={"issues": tuple(receipt_issues)},
+            )
+        proof = EventAbsenceProof._issue(
+            authority_id=self._authority_id,
+            query_snapshot_id=self._snapshot.query_snapshot_id,
+            trace_id=self._trace_id,
+            run_id=self._snapshot.run_id,
+            question_type=question_type,
+            scope=self._snapshot.scope,
+            span=self._snapshot.search_span,
+            base_index_revision=self._snapshot.base_index_revision,
+            index_generations=self._snapshot.index_generations,
+            coverage_receipt_id=coverage_receipt.receipt_id,
+            verifier_receipt_id=verifier_receipt.receipt_id,
+            verifier_id=self._verifier_id,
+            verification_aggregate_id=verifier_receipt.verification_aggregate_id,
+            coverage_evidence_ids=coverage_receipt.evidence_ids,
+            verifier_evidence_ids=verifier_receipt.evidence_ids,
+            searched_complete=coverage_receipt.searched_complete,
+            gap_ranges=coverage_receipt.gap_ranges,
+            verification_status=verifier_receipt.verification_status,
+            explicitly_excluded=verifier_receipt.explicitly_excluded,
+            provenance=tuple(
+                dict.fromkeys(
+                    (*self._provenance, f"query_snapshot:{self._snapshot.query_snapshot_id}")
+                )
+            ),
+            created_at=created_at,
+        )
+        self._proofs[proof.proof_id] = proof
+        return proof
+
+    def is_issued_absence_proof(self, proof: object) -> bool:
+        return (
+            isinstance(proof, EventAbsenceProof)
+            and proof.authority_id == self._authority_id
+            and self._proofs.get(proof.proof_id) is proof
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class QueryTraceEvent:
     event_id: str
+    query_snapshot_id: str
     trace_id: str
     run_id: str
     sequence_no: int
@@ -289,6 +866,7 @@ class QueryTraceEvent:
     def __post_init__(self) -> None:
         for name in (
             "event_id",
+            "query_snapshot_id",
             "trace_id",
             "run_id",
             "base_index_revision",
@@ -352,6 +930,8 @@ class QueryTraceEvent:
             if not isinstance(proof, EventAbsenceProof):
                 absence_issues.append("typed_absence_proof_missing")
             else:
+                if proof.query_snapshot_id != self.query_snapshot_id:
+                    absence_issues.append("query_snapshot_id_mismatch")
                 if proof.trace_id != self.trace_id:
                     absence_issues.append("trace_id_mismatch")
                 if proof.run_id != self.run_id:
@@ -404,16 +984,21 @@ class QueryTrace:
             return
         trace_id = events[0].trace_id
         run_id = events[0].run_id
+        query_snapshot_id = events[0].query_snapshot_id
         previous_sequence = 0
         scope = events[0].scope
         base_index_revision = events[0].base_index_revision
         index_generations = events[0].index_generations
         seen_event_ids: set[str] = set()
         for event in events:
-            if event.trace_id != trace_id or event.run_id != run_id:
+            if (
+                event.query_snapshot_id != query_snapshot_id
+                or event.trace_id != trace_id
+                or event.run_id != run_id
+            ):
                 raise ContractError(
                     ErrorCode.CONTRACT_INVALID,
-                    "all trace events must share trace_id and run_id",
+                    "all trace events must share query_snapshot_id, trace_id and run_id",
                 )
             if event.event_id in seen_event_ids:
                 raise ContractError(
@@ -448,6 +1033,8 @@ TRACE_SCHEMA_DIGEST = sha256_digest(
     {
         "version": TRACE_SCHEMA_VERSION,
         "event_fields": tuple(QueryTraceEvent.__dataclass_fields__),
+        "coverage_receipt_fields": tuple(SearchCoverageReceipt.__dataclass_fields__),
+        "verifier_receipt_fields": tuple(VerifierExclusionReceipt.__dataclass_fields__),
         "absence_proof_fields": tuple(EventAbsenceProof.__dataclass_fields__),
         "absence_question_types": tuple(item.value for item in AbsenceQuestionType),
         "event_kinds": tuple(item.value for item in TraceEventKind),
@@ -455,11 +1042,14 @@ TRACE_SCHEMA_DIGEST = sha256_digest(
         "private_reasoning_fields": tuple(sorted(_PRIVATE_REASONING_KEYS)),
         "technical_failure_semantic_rule": "nested event_absent values are forbidden",
         "event_absent_proof_rule": (
+            "Phase0AuthorityRoot",
             "existence_or_exhaustive",
             "searched_complete",
             "gap_free",
             "verifier_succeeded",
             "explicitly_excluded",
+            "registered_coverage_receipt_identity",
+            "registered_verifier_receipt_identity",
         ),
     }
 )
@@ -470,8 +1060,13 @@ __all__ = [
     "QueryTraceEvent",
     "AbsenceQuestionType",
     "EventAbsenceProof",
+    "EventAbsenceProofAuthority",
+    "SearchCoverageAuthority",
+    "SearchCoverageReceipt",
     "SemanticOutcome",
     "TRACE_SCHEMA_DIGEST",
     "TRACE_SCHEMA_VERSION",
     "TraceEventKind",
+    "VerifierExclusionAuthority",
+    "VerifierExclusionReceipt",
 ]

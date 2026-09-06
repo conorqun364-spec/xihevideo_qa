@@ -111,6 +111,7 @@ def test_transition_controller_consumes_state_and_shared_fallback_budget() -> No
     controller = causal_contracts.CausalTransitionController(
         make_snapshot(),
         controller_id="controller-1",
+        trace_id="trace-1",
         provenance=("query-engine:controller-1",),
     )
     anchor_rank = advance_model_actions(
@@ -145,6 +146,7 @@ def test_answer_compose_consumes_identity_bound_controller_receipt() -> None:
     controller = causal_contracts.CausalTransitionController(
         snapshot,
         controller_id="controller-1",
+        trace_id="trace-1",
         provenance=("query-engine:controller-1",),
     )
     evidence_assemble = advance_model_actions(
@@ -183,6 +185,7 @@ def test_answer_compose_consumes_identity_bound_controller_receipt() -> None:
     other_controller = causal_contracts.CausalTransitionController(
         snapshot,
         controller_id="controller-2",
+        trace_id="trace-2",
         provenance=("query-engine:controller-2",),
     )
     other_evidence = advance_model_actions(
@@ -226,6 +229,7 @@ def test_controller_rejects_untyped_state_before_reading_its_phase() -> None:
     controller = causal_contracts.CausalTransitionController(
         make_snapshot(),
         controller_id="controller-1",
+        trace_id="trace-1",
         provenance=("query-engine:controller-1",),
     )
 

@@ -11,6 +11,7 @@ from xihevideo_causal_qa.retrieval.contracts import (
     CandidateSpan,
     EffectiveEmbeddingPolicy,
     EmbeddingDecision,
+    LocalizationSeedAuthority,
     ProviderRetrievalHit,
     QueryEmbeddingContract,
     RequestedEmbeddingPolicy,
@@ -20,6 +21,7 @@ from xihevideo_causal_qa.retrieval.contracts import (
     select_eligible_hits,
 )
 from xihevideo_causal_qa.runtime.errors import CausalQAError, ErrorCode
+from xihevideo_causal_qa.services.index_manifest_contracts import IndexManifestAuthority
 from xihevideo_causal_qa.services.revision_contracts import (
     RevisionMismatchError,
     validate_revision_scope,
@@ -47,8 +49,29 @@ class EmbeddingRetrievalService:
         port: EmbeddingSearchPort,
         *,
         query_contracts: Sequence[QueryEmbeddingContract] = (),
+        manifest_authority: object | None = None,
+        seed_authority: object | None = None,
     ) -> None:
+        if manifest_authority is not None and type(
+            manifest_authority
+        ) is not IndexManifestAuthority:
+            raise RetrievalContractMismatch(
+                ErrorCode.RETRIEVAL_CONTRACT_MISMATCH,
+                "manifest authority must be the exact Phase 0 index authority type",
+            )
+        if seed_authority is not None and type(
+            seed_authority
+        ) is not LocalizationSeedAuthority or (
+            seed_authority is not None
+            and not seed_authority.is_root_issued_authority()
+        ):
+            raise RetrievalContractMismatch(
+                ErrorCode.RETRIEVAL_CONTRACT_MISMATCH,
+                "seed authority must be the exact Phase 0 localization seed authority type",
+            )
         self._port = port
+        self._manifest_authority = manifest_authority
+        self._seed_authority = seed_authority
         contracts = tuple(query_contracts)
         if any(not isinstance(contract, QueryEmbeddingContract) for contract in contracts):
             raise RetrievalContractMismatch(
@@ -82,6 +105,8 @@ class EmbeddingRetrievalService:
             for seed in seeds
             if isinstance(seed, RetrievalSeedSpan)
             and seed.qualified
+            and self._seed_authority is not None
+            and self._seed_authority.is_issued_seed(seed)
             and self._belongs_to_snapshot(snapshot, seed)
         )
         if not qualified:
@@ -230,6 +255,10 @@ class EmbeddingRetrievalService:
     ) -> dict[str, QueryEmbeddingContract]:
         matching: dict[str, QueryEmbeddingContract] = {}
         for contract in self._query_contracts:
+            if self._manifest_authority is None or not self._manifest_authority.is_active_query_embedding_contract(
+                contract
+            ):
+                continue
             if contract.base_index_revision != snapshot.base_index_revision:
                 continue
             if contract.index_generation not in snapshot.index_generations:

@@ -28,6 +28,11 @@
 
 **Migration ownership:** Phase 4A 独占 `src\xihevideo_causal_qa\migrations\0003_agent_runtime.sql`。本阶段使用 `runtime\repository.py`，不得修改 Phase 3A 的 `storage\media_repository.py`、`0002_media_timeline.sql` 或稳定 migration runner。
 
+`0003_agent_runtime.sql` must be independently applicable immediately after
+`0001_contract_baseline.sql` and must not reference tables owned by `0002_media_timeline.sql`.
+Media and artifact linkage is stored as immutable scalar IDs plus scope/digest
+fields; any cross-domain foreign key is deferred to a later integration migration.
+
 ## 文件责任地图
 
 | 责任 | Create | Modify | Test |
@@ -42,7 +47,7 @@
 ## Interfaces
 
 ```text
-start_agent_run(request, definition, snapshot) -> AgentRun
+start_agent_run(request: RunRequestDraft, definition, policy) -> AgentRun
 reserve_run_identity(request_id) -> RunIdentity
 append_action(run_id, action) -> LedgerEntry
 begin_tool_call(run_id, spec, input_digest) -> ToolCallHandle
@@ -52,6 +57,11 @@ replay_run(run_id, mode="read_only") -> ReplayResult
 reexecute_run(run_id, overrides) -> AgentRun
 supervisor_reconcile(now) -> list[RecoveryAction]
 ```
+
+`RunRequestDraft` contains the validated `QueryRequest` inputs except `run_id`.
+`start_agent_run` reserves one identity, constructs the canonical `QueryRequest`
+with that ID, calls Phase 0 `build_query_snapshot`, and only then persists
+`AgentRun`. It never accepts a prebuilt snapshot alongside an unbound request.
 
 创建顺序固定为 `reserve_run_identity → QueryRequest → QuerySnapshot → AgentRun`。`run_id` 在构建 snapshot 前预留，AgentRun 必须复用该 ID；reexecute 预留新 ID 并重建 snapshot，禁止反向修改旧 snapshot。
 
@@ -201,7 +211,9 @@ QueryEngine.execute_step(...) -> LedgerEntry + ModelObservation
 
 失败/降级/回滚：runtime 接入失败时 feature flag 保持关闭，旧 AgentService 继续服务；不得在半接入状态下启用新 causal path。
 
-分支门禁只运行 Phase 0 + runtime fixtures；Phase 1/2 真实 registry/controller 集成是合并后门禁。Phase 4A worktree 中带 `0001,0003` 的测试数据库必须是一次性的，不能保留或升级；合并后从空库按 `0001,0002,0003` 重跑。
+**Branch migration gate:** 分支只运行 Phase 0 + runtime fixtures，并在一次性空库上按 `0001,0003` 应用、重复应用和 checksum mismatch 测试；数据库不能保留或升级。Phase 1/2 真实 registry/controller 集成不属于此门禁。
+
+**Post-merge migration gate:** 合并 Phase 3A 后，从空库按 `0001,0002,0003` 完整重跑，再执行真实 registry/controller 与 media/artifact integration；不得用分支数据库替代该门禁。
 
 ## 阶段退出门禁
 

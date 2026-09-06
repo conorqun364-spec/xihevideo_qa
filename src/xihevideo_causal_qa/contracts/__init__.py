@@ -91,6 +91,10 @@ def contract_manifest() -> dict[str, dict[str, str]]:
         ARTIFACT_SCHEMA_DIGEST,
         ARTIFACT_SCHEMA_VERSION,
     )
+    from xihevideo_causal_qa.tools.causal.invocation_contracts import (
+        FACADE_INVOCATION_SCHEMA_DIGEST,
+        FACADE_INVOCATION_SCHEMA_VERSION,
+    )
 
     return {
         "artifact": {
@@ -99,6 +103,10 @@ def contract_manifest() -> dict[str, dict[str, str]]:
         },
         "causal": {"version": CAUSAL_SCHEMA_VERSION, "digest": CAUSAL_SCHEMA_DIGEST},
         "errors": {"version": ERROR_SCHEMA_VERSION, "digest": ERROR_SCHEMA_DIGEST},
+        "facade_invocation": {
+            "version": FACADE_INVOCATION_SCHEMA_VERSION,
+            "digest": FACADE_INVOCATION_SCHEMA_DIGEST,
+        },
         "index": {"version": INDEX_SCHEMA_VERSION, "digest": INDEX_SCHEMA_DIGEST},
         "retrieval": {
             "version": RETRIEVAL_SCHEMA_VERSION,
@@ -112,11 +120,27 @@ def contract_manifest() -> dict[str, dict[str, str]]:
     }
 
 
+def __getattr__(name: str) -> object:
+    if name in {"Phase0AuthorityRoot", "create_phase0_authority_root"}:
+        from xihevideo_causal_qa.contracts.authority_root import (
+            Phase0AuthorityRoot,
+            create_phase0_authority_root,
+        )
+
+        return {
+            "Phase0AuthorityRoot": Phase0AuthorityRoot,
+            "create_phase0_authority_root": create_phase0_authority_root,
+        }[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 __all__ = [
     "SCHEMA_VERSION",
+    "Phase0AuthorityRoot",
     "canonical_json",
     "contract_manifest",
     "freeze_value",
     "sha256_digest",
     "to_canonical_data",
+    "create_phase0_authority_root",
 ]

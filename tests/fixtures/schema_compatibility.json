@@ -1,33 +1,37 @@
 {
-  "schema_version": "1.1.0",
+  "schema_version": "2.0.0",
   "contracts": {
     "artifact": {
-      "version": "1.0.0",
-      "digest": "sha256:d43cdcc4b8955bfea86deccc27a0ccbe18c5a928a7f8dcadcb74bba065937c24"
+      "version": "2.0.0",
+      "digest": "sha256:a2c58f0bd427617903654cbe689a2e3012f2a9ae224515d8b37b5799a84e96fb"
     },
     "causal": {
-      "version": "1.1.0",
-      "digest": "sha256:5653f057d5a1508c4a04c65ae0eab3a17932b79b404846a57a538f79cec1f28c"
+      "version": "2.0.0",
+      "digest": "sha256:3d9c4b617668fc3bdd577618886047fc6f00720869e4028e8763f83fab5bf3ba"
     },
     "errors": {
       "version": "1.1.0",
       "digest": "sha256:94705af9b76aa0c56ff2cac5b8a521c7ae05e215535d8665d9768b6003622cd4"
     },
+    "facade_invocation": {
+      "version": "1.0.0",
+      "digest": "sha256:d2000c8d06d407fec9f743f13d157be66c92949e7910dd09e22cb6908dfca10a"
+    },
     "index": {
-      "version": "1.1.0",
-      "digest": "sha256:091f94e89201502608ebc1726b66b661dcd8e3c7c2899643a7492d8c8f551f02"
+      "version": "2.0.0",
+      "digest": "sha256:406f3847ef646a28fc5bc2d722addcdc4b324cc0ffbd61a5420db2850c2df13c"
     },
     "retrieval": {
-      "version": "1.1.0",
-      "digest": "sha256:bec1a6d3716daa1f9b73f6a0e7597233b077002ee2c12b621e2dc522e6326ca5"
+      "version": "2.0.0",
+      "digest": "sha256:5d724715f9b45dfed2027980f6e15b8d871a63595a48809dd577a06205e3ed20"
     },
     "revision": {
       "version": "1.0.0",
       "digest": "sha256:5a82f611ce38b39b36f9c048f9e338b32523940f1ced56fe21c89e5cd03474e5"
     },
     "trace": {
-      "version": "1.1.0",
-      "digest": "sha256:d9799c2654126273a18501395a7317ae680a4562f359761294b219bd65e717a0"
+      "version": "2.0.0",
+      "digest": "sha256:cd4de0f65ddf493230d54522b7a62b82d207ae3ef60e9c7dcafdb5e3c0c3a6f2"
     }
   },
   "fixture_digests": {
@@ -37,6 +41,6 @@
     "milvus_projection_pending": "sha256:904cbf59703261d876f3330fac46ed9faba32f1b5b5fef9eee5b2fe0bd0828f0",
     "stale_revision": "sha256:6e8a1eb9dec4a5023410b75c6536cc1dac0658c1b880678e70b08f835864c7cd"
   },
-  "readable_versions": ["1.0.0", "1.1.0"],
-  "writable_version": "1.1.0"
+  "readable_versions": ["2.0.0"],
+  "writable_version": "2.0.0"
 }
