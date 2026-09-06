@@ -1,0 +1,43 @@
+{
+  "program_version": {
+    "version": "7.1.1"
+  },
+  "streams": [
+    {
+      "index": 0,
+      "codec_name": "h264",
+      "codec_type": "video",
+      "time_base": "1/90000",
+      "start_pts": -4500,
+      "nb_read_frames": "4",
+      "nb_read_packets": "4",
+      "width": 1280,
+      "height": 720
+    }
+  ],
+  "packets": [
+    {
+      "stream_index": 0,
+      "pts": 0,
+      "duration": 3003
+    },
+    {
+      "stream_index": 0,
+      "pts": 3003,
+      "duration": 6006
+    },
+    {
+      "stream_index": 0,
+      "pts": 9009,
+      "duration": 3003
+    },
+    {
+      "stream_index": 0,
+      "pts": 12012,
+      "duration": 3003
+    }
+  ],
+  "format": {
+    "duration": "0.166833"
+  }
+}
