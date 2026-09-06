@@ -157,6 +157,65 @@ class LocalizationRequest:
 
 
 @dataclass(frozen=True, slots=True)
+class EmbeddingSearchRequest:
+    request_id: str
+
+    def __post_init__(self) -> None:
+        _require_text("request_id", self.request_id)
+
+
+@dataclass(frozen=True, slots=True)
+class ExpansionRequest:
+    request_id: str
+    retrieval_seed_ids: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        _require_text("request_id", self.request_id)
+        seed_ids = _freeze_refs("retrieval_seed_ids", self.retrieval_seed_ids, required=False)
+        if len(seed_ids) != len(set(seed_ids)):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "retrieval seed ids must be unique",
+            )
+        object.__setattr__(self, "retrieval_seed_ids", seed_ids)
+
+
+@dataclass(frozen=True, slots=True)
+class EmbeddingInvocationAudit:
+    request_id: str
+    canonical_tool_name: str
+    query_snapshot_id: str
+    original_query_digest: str
+    index_generations: tuple[str, ...]
+    retrieval_seed_ids: tuple[str, ...]
+    gap_reasons: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        for name in (
+            "request_id",
+            "canonical_tool_name",
+            "query_snapshot_id",
+            "original_query_digest",
+        ):
+            _require_text(name, getattr(self, name))
+        object.__setattr__(
+            self,
+            "index_generations",
+            _freeze_refs("index_generations", self.index_generations),
+        )
+        object.__setattr__(
+            self,
+            "retrieval_seed_ids",
+            _freeze_refs("retrieval_seed_ids", self.retrieval_seed_ids, required=False),
+        )
+        object.__setattr__(
+            self,
+            "gap_reasons",
+            _freeze_refs("gap_reasons", self.gap_reasons, required=False),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class ProviderGap:
     provider_id: str
     locator_role: str
@@ -305,6 +364,9 @@ class LocalizationResult:
 
 __all__ = [
     "CanonicalToolRef",
+    "EmbeddingInvocationAudit",
+    "EmbeddingSearchRequest",
+    "ExpansionRequest",
     "LocalizationObservation",
     "LocalizationRequest",
     "LocalizationResult",
