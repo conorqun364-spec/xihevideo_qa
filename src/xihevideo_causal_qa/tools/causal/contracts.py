@@ -1,8 +1,24 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Mapping
 
-from xihevideo_causal_qa.runtime.errors import ContractError, ErrorCode
+from xihevideo_causal_qa.contracts import freeze_value
+from xihevideo_causal_qa.contracts.authority_root import Phase0AuthorityRoot
+from xihevideo_causal_qa.query.causal.contracts import QuerySnapshot
+from xihevideo_causal_qa.retrieval.contracts import (
+    LocalizationObservationAuthority,
+    LocalizationSeedAuthority,
+    RetrievalSeedSpan,
+)
+from xihevideo_causal_qa.runtime.errors import (
+    ContractError,
+    ErrorCode,
+    ExecutionStatus,
+)
+from xihevideo_causal_qa.services.revision_contracts import GlobalTimeSpan, ScopeContext
 from xihevideo_causal_qa.tools.base import CanonicalToolSpec
 
 
@@ -25,4 +41,274 @@ class CanonicalToolRef:
             )
 
 
-__all__ = ["CanonicalToolRef"]
+def _require_text(name: str, value: str) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise ContractError(
+            ErrorCode.CONTRACT_INVALID,
+            f"{name} must be a non-empty string",
+            details={"field": name},
+        )
+
+
+def _freeze_refs(name: str, values: tuple[str, ...], *, required: bool = True) -> tuple[str, ...]:
+    refs = tuple(values)
+    if required and not refs:
+        raise ContractError(
+            ErrorCode.CONTRACT_INVALID,
+            f"{name} must contain at least one reference",
+        )
+    if any(not isinstance(value, str) or not value.strip() for value in refs):
+        raise ContractError(
+            ErrorCode.CONTRACT_INVALID,
+            f"{name} must contain non-empty references",
+        )
+    return refs
+
+
+@dataclass(frozen=True, slots=True)
+class TrustedQueryContext:
+    snapshot: QuerySnapshot
+    authority_root: Phase0AuthorityRoot
+    localization_observation_authority: LocalizationObservationAuthority
+    localization_seed_authority: LocalizationSeedAuthority
+    allowed_tool_names: frozenset[str]
+    allowed_locator_roles: frozenset[str]
+    provider_versions: Mapping[str, str]
+    created_at: datetime
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.snapshot, QuerySnapshot):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "trusted query context requires a frozen QuerySnapshot",
+            )
+        if type(self.authority_root) is not Phase0AuthorityRoot:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "trusted query context requires the exact Phase 0 authority root",
+            )
+        if (
+            type(self.localization_observation_authority)
+            is not LocalizationObservationAuthority
+            or not self.authority_root.owns_authority(
+                "localization_observation",
+                self.localization_observation_authority,
+            )
+            or self.localization_observation_authority._snapshot is not self.snapshot
+        ):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "trusted context requires a root-issued localization authority",
+            )
+        if (
+            type(self.localization_seed_authority) is not LocalizationSeedAuthority
+            or not self.authority_root.owns_authority(
+                "localization_seed",
+                self.localization_seed_authority,
+            )
+            or self.localization_seed_authority._snapshot is not self.snapshot
+        ):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "trusted context requires a root-issued seed authority",
+            )
+        tool_names = frozenset(self.allowed_tool_names)
+        locator_roles = frozenset(self.allowed_locator_roles)
+        if any(not isinstance(value, str) or not value.strip() for value in tool_names):
+            raise ContractError(ErrorCode.CONTRACT_INVALID, "allowed tool names must be non-empty")
+        if any(not isinstance(value, str) or not value.strip() for value in locator_roles):
+            raise ContractError(ErrorCode.CONTRACT_INVALID, "allowed locator roles must be non-empty")
+        versions = dict(self.provider_versions)
+        if any(
+            not isinstance(key, str)
+            or not key.strip()
+            or not isinstance(value, str)
+            or not value.strip()
+            for key, value in versions.items()
+        ):
+            raise ContractError(ErrorCode.CONTRACT_INVALID, "provider versions must be explicit")
+        if self.created_at.tzinfo is None:
+            raise ContractError(ErrorCode.CONTRACT_INVALID, "trusted context time must be aware")
+        object.__setattr__(self, "allowed_tool_names", tool_names)
+        object.__setattr__(self, "allowed_locator_roles", locator_roles)
+        object.__setattr__(self, "provider_versions", freeze_value(versions))
+
+    @property
+    def scope(self) -> ScopeContext:
+        return self.snapshot.scope
+
+
+@dataclass(frozen=True, slots=True)
+class LocalizationRequest:
+    request_id: str
+    locator_roles: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        _require_text("request_id", self.request_id)
+        roles = tuple(self.locator_roles)
+        if len(roles) != len(set(roles)) or any(
+            not isinstance(role, str) or not role.strip() for role in roles
+        ):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "locator roles must be unique non-empty names",
+            )
+        object.__setattr__(self, "locator_roles", roles)
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderGap:
+    provider_id: str
+    locator_role: str
+    reason_code: str
+    retryable: bool
+
+    def __post_init__(self) -> None:
+        for name in ("provider_id", "locator_role", "reason_code"):
+            _require_text(name, getattr(self, name))
+        if not isinstance(self.retryable, bool):
+            raise ContractError(ErrorCode.CONTRACT_INVALID, "retryable must be boolean")
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderLocalizationObservation:
+    provider_id: str
+    locator_role: str
+    source_observation_id: str
+    span: GlobalTimeSpan
+    subject: str
+    object_ref: str | None
+    raw_score: float
+    channel: str
+    model_id: str
+    model_version: str
+    dimension: int
+    normalization: str
+    metric: str
+    similarity_contract_id: str
+    index_generation: str
+    coverage_complete: bool
+    source_checksum: str
+    provenance: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        for name in (
+            "provider_id",
+            "locator_role",
+            "source_observation_id",
+            "subject",
+            "channel",
+            "model_id",
+            "model_version",
+            "normalization",
+            "metric",
+            "similarity_contract_id",
+            "index_generation",
+            "source_checksum",
+        ):
+            _require_text(name, getattr(self, name))
+        if self.object_ref is not None:
+            _require_text("object_ref", self.object_ref)
+        if not isinstance(self.span, GlobalTimeSpan):
+            raise ContractError(ErrorCode.CONTRACT_INVALID, "localization span must be global PTS")
+        if not math.isfinite(self.raw_score):
+            raise ContractError(ErrorCode.CONTRACT_INVALID, "raw_score must be finite")
+        if isinstance(self.dimension, bool) or not isinstance(self.dimension, int) or self.dimension <= 0:
+            raise ContractError(ErrorCode.CONTRACT_INVALID, "dimension must be positive")
+        if not isinstance(self.coverage_complete, bool):
+            raise ContractError(ErrorCode.CONTRACT_INVALID, "coverage_complete must be boolean")
+        object.__setattr__(self, "provenance", _freeze_refs("provenance", self.provenance))
+
+
+@dataclass(frozen=True, slots=True)
+class LocalizationObservation:
+    source_observation_id: str
+    locator_role: str
+    scope: ScopeContext
+    span: GlobalTimeSpan
+    subject: str
+    object_ref: str | None
+    raw_score: float
+    normalized_score: float
+    coverage_complete: bool
+    source_checksum: str
+    receipt_id: str
+    provenance: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        for name in (
+            "source_observation_id",
+            "locator_role",
+            "subject",
+            "source_checksum",
+            "receipt_id",
+        ):
+            _require_text(name, getattr(self, name))
+        if not isinstance(self.scope, ScopeContext) or not isinstance(self.span, GlobalTimeSpan):
+            raise ContractError(ErrorCode.CONTRACT_INVALID, "localization observations require typed scope and span")
+        if not math.isfinite(self.raw_score) or not 0.0 <= self.normalized_score <= 1.0:
+            raise ContractError(ErrorCode.CONTRACT_INVALID, "localization scores are invalid")
+        object.__setattr__(self, "provenance", _freeze_refs("provenance", self.provenance))
+
+
+@dataclass(frozen=True, slots=True)
+class LocalizationResult:
+    status: ExecutionStatus
+    localization_observations: tuple[LocalizationObservation, ...]
+    retrieval_seeds: tuple[RetrievalSeedSpan, ...]
+    gaps: tuple[ProviderGap, ...]
+    error_code: ErrorCode | None
+    provenance: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "status", ExecutionStatus(self.status))
+        object.__setattr__(self, "localization_observations", tuple(self.localization_observations))
+        object.__setattr__(self, "retrieval_seeds", tuple(self.retrieval_seeds))
+        object.__setattr__(self, "gaps", tuple(self.gaps))
+        object.__setattr__(self, "provenance", _freeze_refs("provenance", self.provenance))
+        if self.status is ExecutionStatus.PROVIDER_UNAVAILABLE:
+            if self.error_code is not ErrorCode.LOCALIZATION_UNAVAILABLE:
+                raise ContractError(ErrorCode.CONTRACT_INVALID, "unavailable localization requires a stable error")
+        elif self.error_code is not None:
+            raise ContractError(ErrorCode.CONTRACT_INVALID, "usable localization cannot carry a terminal error")
+
+    def to_observation(self) -> Mapping[str, Any]:
+        source_refs = tuple(
+            item.receipt_id for item in self.localization_observations
+        ) or tuple(f"provider_gap:{gap.provider_id}" for gap in self.gaps)
+        return {
+            "status": self.status.value,
+            "localization_observations": tuple(
+                {
+                    "source_observation_id": item.source_observation_id,
+                    "locator_role": item.locator_role,
+                    "start_ms": item.span.start_ms,
+                    "end_ms": item.span.end_ms,
+                    "subject": item.subject,
+                    "object_ref": item.object_ref,
+                    "raw_score": item.raw_score,
+                    "normalized_score": item.normalized_score,
+                    "coverage_complete": item.coverage_complete,
+                    "receipt_id": item.receipt_id,
+                }
+                for item in self.localization_observations
+            ),
+            "retrieval_seeds": tuple(seed.retrieval_seed_id for seed in self.retrieval_seeds),
+            "coverage": {
+                "complete": not self.gaps,
+                "gaps": tuple(gap.reason_code for gap in self.gaps),
+            },
+            "provenance": self.provenance,
+            "source_refs": source_refs or ("localization:no-provider",),
+        }
+
+
+__all__ = [
+    "CanonicalToolRef",
+    "LocalizationObservation",
+    "LocalizationRequest",
+    "LocalizationResult",
+    "ProviderGap",
+    "ProviderLocalizationObservation",
+    "TrustedQueryContext",
+]
