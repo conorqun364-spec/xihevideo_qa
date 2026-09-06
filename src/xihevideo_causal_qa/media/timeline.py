@@ -128,11 +128,21 @@ class MediaRevisionRecord:
                 "duration_ms must be a non-negative integer",
                 details={"field": "duration_ms"},
             )
-        if (
-            not isinstance(self.created_at, datetime)
-            or self.created_at.tzinfo is None
-            or self.created_at.utcoffset() is None
-        ):
+        if not isinstance(self.created_at, datetime) or self.created_at.tzinfo is None:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "created_at must be a timezone-aware datetime",
+                details={"field": "created_at"},
+            )
+        try:
+            utc_offset = self.created_at.utcoffset()
+        except (TypeError, ValueError, RuntimeError) as exc:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "created_at must be a timezone-aware datetime",
+                details={"field": "created_at"},
+            ) from exc
+        if utc_offset is None:
             raise ContractError(
                 ErrorCode.CONTRACT_INVALID,
                 "created_at must be a timezone-aware datetime",

@@ -51,6 +51,14 @@ class PseudoAwareTimezone(tzinfo):
         return None
 
 
+class ExplodingTimezone(tzinfo):
+    def __init__(self, exception_type: type[Exception]) -> None:
+        self._exception_type = exception_type
+
+    def utcoffset(self, dt: datetime | None) -> None:
+        raise self._exception_type("cannot determine UTC offset")
+
+
 def bind_record(
     policy: object | None = None,
     **overrides: object,
@@ -160,6 +168,19 @@ def test_media_revision_record_normalizes_equivalent_source_timebase() -> None:
 def test_media_revision_record_rejects_non_aware_created_at(
     created_at: datetime,
 ) -> None:
+    with pytest.raises(ContractError) as exc_info:
+        bind_record(created_at=created_at)
+
+    assert exc_info.value.code is ErrorCode.CONTRACT_INVALID
+    assert exc_info.value.details["field"] == "created_at"
+
+
+@pytest.mark.parametrize("exception_type", (TypeError, ValueError, RuntimeError))
+def test_media_revision_record_wraps_created_at_offset_errors(
+    exception_type: type[Exception],
+) -> None:
+    created_at = CREATED_AT.replace(tzinfo=ExplodingTimezone(exception_type))
+
     with pytest.raises(ContractError) as exc_info:
         bind_record(created_at=created_at)
 
