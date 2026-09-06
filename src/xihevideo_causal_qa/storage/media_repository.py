@@ -13,7 +13,7 @@ from xihevideo_causal_qa.media.timeline import (
     MediaRevisionStatus,
     TimelineContext,
 )
-from xihevideo_causal_qa.runtime.errors import ErrorCode
+from xihevideo_causal_qa.runtime.errors import ContractError, ErrorCode
 from xihevideo_causal_qa.services.revision_contracts import (
     OriginalVideoRevision,
     ProcessingPolicySnapshot,
@@ -80,10 +80,49 @@ class MediaRepository:
         *,
         storage_checksum_reader: Callable[[str], str],
     ) -> None:
+        self._ensure_foreign_keys(connection)
         self._connection = connection
         self._storage_checksum_reader = storage_checksum_reader
-        if not connection.in_transaction:
-            connection.execute("PRAGMA foreign_keys = ON")
+
+    @staticmethod
+    def _ensure_foreign_keys(connection: sqlite3.Connection) -> None:
+        try:
+            row = connection.execute("PRAGMA foreign_keys").fetchone()
+        except sqlite3.DatabaseError as exc:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "media repository requires SQLite foreign key enforcement",
+                details={
+                    "foreign_keys": None,
+                    "in_transaction": connection.in_transaction,
+                },
+            ) from exc
+
+        foreign_keys = 0 if row is None else int(row[0])
+        if foreign_keys != 1 and not connection.in_transaction:
+            try:
+                connection.execute("PRAGMA foreign_keys = ON")
+                row = connection.execute("PRAGMA foreign_keys").fetchone()
+            except sqlite3.DatabaseError as exc:
+                raise ContractError(
+                    ErrorCode.CONTRACT_INVALID,
+                    "media repository requires SQLite foreign key enforcement",
+                    details={
+                        "foreign_keys": foreign_keys,
+                        "in_transaction": connection.in_transaction,
+                    },
+                ) from exc
+            foreign_keys = 0 if row is None else int(row[0])
+
+        if foreign_keys != 1:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "media repository requires SQLite foreign key enforcement",
+                details={
+                    "foreign_keys": foreign_keys,
+                    "in_transaction": connection.in_transaction,
+                },
+            )
 
     def read_storage_checksum(self, storage_key: str) -> str:
         return self._storage_checksum_reader(storage_key)

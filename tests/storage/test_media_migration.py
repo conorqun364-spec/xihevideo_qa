@@ -55,6 +55,27 @@ def unique_indexes(connection: sqlite3.Connection, table: str) -> set[tuple[str,
     return indexes
 
 
+def foreign_key_shapes(
+    connection: sqlite3.Connection,
+    table: str,
+) -> set[tuple[str, tuple[str, ...], tuple[str, ...]]]:
+    grouped: dict[int, list[tuple[int, str, str, str]]] = {}
+    for row in connection.execute(f"PRAGMA foreign_key_list({table})"):
+        grouped.setdefault(row[0], []).append((row[1], row[2], row[3], row[4]))
+
+    shapes: set[tuple[str, tuple[str, ...], tuple[str, ...]]] = set()
+    for columns in grouped.values():
+        ordered = sorted(columns)
+        shapes.add(
+            (
+                ordered[0][1],
+                tuple(column[2] for column in ordered),
+                tuple(column[3] for column in ordered),
+            )
+        )
+    return shapes
+
+
 def test_media_migration_applies_after_0001_and_is_repeatable() -> None:
     migrations = discover_migrations()
     assert [migration.name for migration in migrations] == [
@@ -131,6 +152,9 @@ def test_media_migration_contains_complete_phase_owned_metadata_schema() -> None
         },
         "original_pts_mappings": {
             "pts_mapping_id",
+            "tenant_id",
+            "organization_id",
+            "video_id",
             "original_video_revision_id",
             "physical_segment_id",
             "analysis_window_id",
@@ -150,6 +174,9 @@ def test_media_migration_contains_complete_phase_owned_metadata_schema() -> None
         },
         "analysis_window_mappings": {
             "analysis_window_mapping_id",
+            "tenant_id",
+            "organization_id",
+            "video_id",
             "original_video_revision_id",
             "physical_segment_id",
             "analysis_window_id",
@@ -190,6 +217,9 @@ def test_media_migration_contains_complete_phase_owned_metadata_schema() -> None
         "physical_segments": {
             "physical_segment_id",
             "artifact_id",
+            "tenant_id",
+            "organization_id",
+            "video_id",
             "original_video_revision_id",
             "analysis_window_id",
             "processing_shard_id",
@@ -216,6 +246,9 @@ def test_media_migration_contains_complete_phase_owned_metadata_schema() -> None
         "artifact_leases": {
             "lease_id",
             "artifact_id",
+            "tenant_id",
+            "organization_id",
+            "video_id",
             "owner_id",
             "acquired_at",
             "expires_at",
@@ -224,6 +257,9 @@ def test_media_migration_contains_complete_phase_owned_metadata_schema() -> None
         "active_artifact_references": {
             "reference_id",
             "artifact_id",
+            "tenant_id",
+            "organization_id",
+            "video_id",
             "reference_type",
             "owner_id",
             "created_at",
@@ -246,18 +282,100 @@ def test_media_migration_contains_complete_phase_owned_metadata_schema() -> None
             assert "VECTOR" not in column.upper()
 
 
+def test_media_migration_scope_qualifies_derived_metadata_foreign_keys() -> None:
+    connection = sqlite3.connect(":memory:")
+    connection.execute("PRAGMA foreign_keys = ON")
+    MigrationRunner().apply(connection)
+    scope_columns = ("tenant_id", "organization_id", "video_id")
+
+    expected_shapes = {
+        "media_revision_publications": {
+            (
+                "original_video_revisions",
+                (*scope_columns, "expected_previous_revision_id"),
+                (*scope_columns, "revision_id"),
+            ),
+        },
+        "physical_segments": {
+            (
+                "physical_artifacts",
+                (*scope_columns, "artifact_id"),
+                (*scope_columns, "artifact_id"),
+            ),
+        },
+        "analysis_window_mappings": {
+            (
+                "physical_segments",
+                (*scope_columns, "physical_segment_id"),
+                (*scope_columns, "physical_segment_id"),
+            ),
+        },
+        "original_pts_mappings": {
+            (
+                "physical_segments",
+                (*scope_columns, "physical_segment_id"),
+                (*scope_columns, "physical_segment_id"),
+            ),
+            (
+                "analysis_window_mappings",
+                (*scope_columns, "analysis_window_id", "timestamp_mapping_version"),
+                (*scope_columns, "analysis_window_id", "timestamp_mapping_version"),
+            ),
+        },
+        "artifact_leases": {
+            (
+                "physical_artifacts",
+                (*scope_columns, "artifact_id"),
+                (*scope_columns, "artifact_id"),
+            ),
+        },
+        "active_artifact_references": {
+            (
+                "physical_artifacts",
+                (*scope_columns, "artifact_id"),
+                (*scope_columns, "artifact_id"),
+            ),
+        },
+    }
+    for table, expected in expected_shapes.items():
+        assert expected <= foreign_key_shapes(connection, table)
+
+    assert (*scope_columns, "artifact_id") in unique_indexes(
+        connection,
+        "physical_artifacts",
+    )
+    assert (*scope_columns, "physical_segment_id") in unique_indexes(
+        connection,
+        "physical_segments",
+    )
+    assert (
+        *scope_columns,
+        "analysis_window_id",
+        "timestamp_mapping_version",
+    ) in unique_indexes(connection, "analysis_window_mappings")
+    assert (
+        *scope_columns,
+        "analysis_window_id",
+        "local_pts",
+        "timestamp_mapping_version",
+    ) in unique_indexes(connection, "original_pts_mappings")
+
+
 def insert_revision(
     connection: sqlite3.Connection,
     *,
     revision_id: str,
     organization_id: str,
     source_checksum: str,
+    tenant_id: str = "tenant-1",
+    video_id: str = "video-1",
 ) -> None:
     connection.execute(
         "INSERT INTO original_videos("
         "tenant_id, organization_id, video_id, created_at, updated_at"
-        ") VALUES (?, ?, ?, ?, ?)",
-        ("tenant-1", organization_id, "video-1", "created", "created"),
+        ") VALUES (?, ?, ?, ?, ?) "
+        "ON CONFLICT(tenant_id, organization_id, video_id) DO NOTHING",
+        (tenant_id, organization_id, video_id, "created", "created"),
     )
     connection.execute(
         "INSERT INTO original_video_revisions("
@@ -269,9 +387,9 @@ def insert_revision(
         ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             revision_id,
-            "tenant-1",
+            tenant_id,
             organization_id,
-            "video-1",
+            video_id,
             source_checksum,
             source_checksum,
             f"sha256:fingerprint-{revision_id}",
@@ -279,7 +397,7 @@ def insert_revision(
             "policy-1",
             "sha256:policy",
             "sha256:sampling",
-            f"original/tenant-1/{organization_id}/video-1/source.mp4",
+            f"original/{tenant_id}/{organization_id}/{video_id}/{revision_id}.mp4",
             1000,
             "1/90000",
             "staged",
@@ -348,3 +466,375 @@ def test_media_revision_source_identity_is_scope_qualified_and_immutable() -> No
     assert connection.execute(
         "SELECT COUNT(*) FROM original_video_revisions"
     ).fetchone() == (2,)
+
+
+def insert_artifact(
+    connection: sqlite3.Connection,
+    *,
+    scope: tuple[str, str, str],
+    revision_id: str,
+    source_checksum: str,
+    artifact_id: str,
+) -> None:
+    connection.execute(
+        "INSERT INTO physical_artifacts("
+        "artifact_id, artifact_kind, tenant_id, organization_id, video_id, "
+        "original_video_revision_id, source_checksum, timeline_version, "
+        "storage_key, content_digest, size_bytes, media_type, source_refs_json, "
+        "provenance_json, cleanup_status, created_at, status_updated_at"
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            artifact_id,
+            "source_video",
+            *scope,
+            revision_id,
+            source_checksum,
+            f"timeline-{revision_id}",
+            f"artifacts/{artifact_id}.mp4",
+            f"sha256:{'d' * 64}",
+            128,
+            "video/mp4",
+            "[]",
+            "[]",
+            "retained",
+            "created",
+            "created",
+        ),
+    )
+
+
+def insert_segment(
+    connection: sqlite3.Connection,
+    *,
+    scope: tuple[str, str, str],
+    revision_id: str,
+    source_checksum: str,
+    physical_segment_id: str,
+    artifact_id: str | None,
+) -> None:
+    connection.execute(
+        "INSERT INTO physical_segments("
+        "physical_segment_id, artifact_id, tenant_id, organization_id, video_id, "
+        "original_video_revision_id, policy_snapshot_id, plan_version, "
+        "source_checksum, timeline_version, storage_key, requested_start_ms, "
+        "requested_end_ms, source_timebase, timestamp_mapping_version, "
+        "cache_status, provenance_json, created_at, status_updated_at"
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            physical_segment_id,
+            artifact_id,
+            *scope,
+            revision_id,
+            "policy-1",
+            "plan-1",
+            source_checksum,
+            f"timeline-{revision_id}",
+            f"segments/{physical_segment_id}.mp4",
+            0,
+            1000,
+            "1/90000",
+            "mapping-1",
+            "ready",
+            "[]",
+            "created",
+            "created",
+        ),
+    )
+
+
+def insert_analysis_window_mapping(
+    connection: sqlite3.Connection,
+    *,
+    scope: tuple[str, str, str],
+    revision_id: str,
+    source_checksum: str,
+    mapping_id: str,
+    physical_segment_id: str | None,
+    analysis_window_id: str,
+) -> None:
+    connection.execute(
+        "INSERT INTO analysis_window_mappings("
+        "analysis_window_mapping_id, tenant_id, organization_id, video_id, "
+        "original_video_revision_id, physical_segment_id, analysis_window_id, "
+        "local_start_ms, local_end_ms, global_start_ms, global_end_ms, "
+        "timeline_origin_ms, source_checksum, timeline_version, source_timebase, "
+        "timestamp_mapping_version, mapping_status, provenance_json, created_at"
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            mapping_id,
+            *scope,
+            revision_id,
+            physical_segment_id,
+            analysis_window_id,
+            0,
+            1000,
+            0,
+            1000,
+            0,
+            source_checksum,
+            f"timeline-{revision_id}",
+            "1/90000",
+            "mapping-1",
+            "ready",
+            "[]",
+            "created",
+        ),
+    )
+
+
+def insert_pts_mapping(
+    connection: sqlite3.Connection,
+    *,
+    scope: tuple[str, str, str],
+    revision_id: str,
+    pts_mapping_id: str,
+    physical_segment_id: str | None,
+    analysis_window_id: str | None,
+    local_pts: int,
+) -> None:
+    connection.execute(
+        "INSERT INTO original_pts_mappings("
+        "pts_mapping_id, tenant_id, organization_id, video_id, "
+        "original_video_revision_id, physical_segment_id, analysis_window_id, "
+        "local_pts, local_timebase, original_pts, source_timebase, local_ms, "
+        "global_ms, requested_start_ms, actual_first_decode_pts_ms, "
+        "mapping_error_ms, timestamp_mapping_version, mapping_status, "
+        "provenance_json, created_at"
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            pts_mapping_id,
+            *scope,
+            revision_id,
+            physical_segment_id,
+            analysis_window_id,
+            local_pts,
+            "1/90000",
+            local_pts,
+            "1/90000",
+            0,
+            0,
+            0,
+            0,
+            0,
+            "mapping-1",
+            "exact",
+            "[]",
+            "created",
+        ),
+    )
+
+
+def migrated_scoped_graph(
+    connection: sqlite3.Connection,
+) -> tuple[
+    tuple[str, str, str],
+    str,
+    str,
+    tuple[tuple[tuple[str, str, str], str, str], ...],
+]:
+    connection.execute("PRAGMA foreign_keys = ON")
+    MigrationRunner().apply(connection)
+    connection.execute(
+        "INSERT INTO processing_policy_snapshots("
+        "policy_snapshot_id, policy_version, settings_json, config_hash, "
+        "sampling_profile_hash, created_at"
+        ") VALUES (?, ?, ?, ?, ?, ?)",
+        ("policy-1", "1.0.0", "{}", "sha256:policy", "sha256:sampling", "created"),
+    )
+
+    source_scope = ("tenant-a", "org-a", "video-a")
+    source_revision_id = "revision-source"
+    source_checksum = f"sha256:{'a' * 64}"
+    insert_revision(
+        connection,
+        revision_id=source_revision_id,
+        tenant_id=source_scope[0],
+        organization_id=source_scope[1],
+        video_id=source_scope[2],
+        source_checksum=source_checksum,
+    )
+    insert_artifact(
+        connection,
+        scope=source_scope,
+        revision_id=source_revision_id,
+        source_checksum=source_checksum,
+        artifact_id="artifact-source",
+    )
+    insert_segment(
+        connection,
+        scope=source_scope,
+        revision_id=source_revision_id,
+        source_checksum=source_checksum,
+        physical_segment_id="segment-source",
+        artifact_id="artifact-source",
+    )
+    insert_analysis_window_mapping(
+        connection,
+        scope=source_scope,
+        revision_id=source_revision_id,
+        source_checksum=source_checksum,
+        mapping_id="window-mapping-source",
+        physical_segment_id="segment-source",
+        analysis_window_id="window-source",
+    )
+    insert_pts_mapping(
+        connection,
+        scope=source_scope,
+        revision_id=source_revision_id,
+        pts_mapping_id="pts-source",
+        physical_segment_id="segment-source",
+        analysis_window_id="window-source",
+        local_pts=0,
+    )
+    connection.execute(
+        "INSERT INTO artifact_leases("
+        "lease_id, tenant_id, organization_id, video_id, artifact_id, owner_id, "
+        "acquired_at, expires_at"
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        ("lease-source", *source_scope, "artifact-source", "worker-1", "now", "later"),
+    )
+    connection.execute(
+        "INSERT INTO active_artifact_references("
+        "reference_id, tenant_id, organization_id, video_id, artifact_id, "
+        "reference_type, owner_id, created_at"
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            "reference-source",
+            *source_scope,
+            "artifact-source",
+            "analysis_window",
+            "window-source",
+            "created",
+        ),
+    )
+
+    foreign_scopes = (
+        (("tenant-b", "org-a", "video-a"), "revision-tenant-b", f"sha256:{'b' * 64}"),
+        (("tenant-a", "org-b", "video-a"), "revision-org-b", f"sha256:{'c' * 64}"),
+        (("tenant-a", "org-a", "video-b"), "revision-video-b", f"sha256:{'e' * 64}"),
+    )
+    for scope, revision_id, checksum in foreign_scopes:
+        insert_revision(
+            connection,
+            revision_id=revision_id,
+            tenant_id=scope[0],
+            organization_id=scope[1],
+            video_id=scope[2],
+            source_checksum=checksum,
+        )
+    connection.commit()
+    return source_scope, source_revision_id, source_checksum, foreign_scopes
+
+
+def test_valid_scope_qualified_media_graph_has_no_foreign_key_violations() -> None:
+    connection = sqlite3.connect(":memory:")
+    migrated_scoped_graph(connection)
+
+    assert tuple(connection.execute("PRAGMA foreign_key_check")) == ()
+
+
+@pytest.mark.parametrize("foreign_scope_index", range(3))
+def test_cross_scope_media_metadata_references_are_rejected(
+    foreign_scope_index: int,
+) -> None:
+    connection = sqlite3.connect(":memory:")
+    _, source_revision_id, _, foreign_scopes = migrated_scoped_graph(connection)
+    foreign_scope, foreign_revision_id, foreign_checksum = foreign_scopes[
+        foreign_scope_index
+    ]
+    suffix = str(foreign_scope_index)
+
+    with pytest.raises(sqlite3.IntegrityError):
+        insert_segment(
+            connection,
+            scope=foreign_scope,
+            revision_id=foreign_revision_id,
+            source_checksum=foreign_checksum,
+            physical_segment_id=f"segment-cross-artifact-{suffix}",
+            artifact_id="artifact-source",
+        )
+
+    with pytest.raises(sqlite3.IntegrityError):
+        insert_analysis_window_mapping(
+            connection,
+            scope=foreign_scope,
+            revision_id=foreign_revision_id,
+            source_checksum=foreign_checksum,
+            mapping_id=f"window-cross-segment-{suffix}",
+            physical_segment_id="segment-source",
+            analysis_window_id=f"window-cross-segment-{suffix}",
+        )
+
+    with pytest.raises(sqlite3.IntegrityError):
+        insert_pts_mapping(
+            connection,
+            scope=foreign_scope,
+            revision_id=foreign_revision_id,
+            pts_mapping_id=f"pts-cross-segment-{suffix}",
+            physical_segment_id="segment-source",
+            analysis_window_id=None,
+            local_pts=10 + foreign_scope_index,
+        )
+
+    with pytest.raises(sqlite3.IntegrityError):
+        insert_pts_mapping(
+            connection,
+            scope=foreign_scope,
+            revision_id=foreign_revision_id,
+            pts_mapping_id=f"pts-cross-window-{suffix}",
+            physical_segment_id=None,
+            analysis_window_id="window-source",
+            local_pts=20 + foreign_scope_index,
+        )
+
+    with pytest.raises(sqlite3.IntegrityError):
+        connection.execute(
+            "INSERT INTO artifact_leases("
+            "lease_id, tenant_id, organization_id, video_id, artifact_id, "
+            "owner_id, acquired_at, expires_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                f"lease-cross-{suffix}",
+                *foreign_scope,
+                "artifact-source",
+                "worker-cross",
+                "now",
+                "later",
+            ),
+        )
+
+    with pytest.raises(sqlite3.IntegrityError):
+        connection.execute(
+            "INSERT INTO active_artifact_references("
+            "reference_id, tenant_id, organization_id, video_id, artifact_id, "
+            "reference_type, owner_id, created_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                f"reference-cross-{suffix}",
+                *foreign_scope,
+                "artifact-source",
+                "analysis_window",
+                "window-cross",
+                "created",
+            ),
+        )
+
+    with pytest.raises(sqlite3.IntegrityError):
+        connection.execute(
+            "INSERT INTO media_revision_publications("
+            "publication_id, publication_sequence, tenant_id, organization_id, "
+            "video_id, expected_previous_revision_id, previous_revision_id, "
+            "active_revision_id, published_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                f"publication-cross-{suffix}",
+                100 + foreign_scope_index,
+                *foreign_scope,
+                source_revision_id,
+                None,
+                foreign_revision_id,
+                "published",
+            ),
+        )
+
+    assert tuple(connection.execute("PRAGMA foreign_key_check")) == ()

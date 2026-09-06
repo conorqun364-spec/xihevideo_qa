@@ -104,6 +104,17 @@ CREATE TABLE IF NOT EXISTS media_revision_publications (
     published_at TEXT NOT NULL,
     FOREIGN KEY (tenant_id, organization_id, video_id)
         REFERENCES original_videos(tenant_id, organization_id, video_id),
+    FOREIGN KEY (
+        tenant_id,
+        organization_id,
+        video_id,
+        expected_previous_revision_id
+    ) REFERENCES original_video_revisions(
+        tenant_id,
+        organization_id,
+        video_id,
+        revision_id
+    ),
     FOREIGN KEY (tenant_id, organization_id, video_id, previous_revision_id)
         REFERENCES original_video_revisions(
             tenant_id,
@@ -148,6 +159,7 @@ CREATE TABLE IF NOT EXISTS physical_artifacts (
     cleanup_status TEXT NOT NULL,
     created_at TEXT NOT NULL,
     status_updated_at TEXT NOT NULL,
+    UNIQUE (tenant_id, organization_id, video_id, artifact_id),
     FOREIGN KEY (
         tenant_id,
         organization_id,
@@ -213,7 +225,14 @@ CREATE TABLE IF NOT EXISTS physical_segments (
         requested_end_ms,
         timestamp_mapping_version
     ),
-    FOREIGN KEY (artifact_id) REFERENCES physical_artifacts(artifact_id),
+    UNIQUE (tenant_id, organization_id, video_id, physical_segment_id),
+    FOREIGN KEY (tenant_id, organization_id, video_id, artifact_id)
+        REFERENCES physical_artifacts(
+            tenant_id,
+            organization_id,
+            video_id,
+            artifact_id
+        ),
     FOREIGN KEY (policy_snapshot_id)
         REFERENCES processing_policy_snapshots(policy_snapshot_id),
     FOREIGN KEY (
@@ -258,9 +277,24 @@ CREATE TABLE IF NOT EXISTS analysis_window_mappings (
     created_at TEXT NOT NULL,
     CHECK (local_start_ms >= 0 AND local_end_ms > local_start_ms),
     CHECK (global_start_ms >= 0 AND global_end_ms > global_start_ms),
-    UNIQUE (analysis_window_id, timestamp_mapping_version),
-    FOREIGN KEY (physical_segment_id)
-        REFERENCES physical_segments(physical_segment_id),
+    UNIQUE (
+        tenant_id,
+        organization_id,
+        video_id,
+        analysis_window_id,
+        timestamp_mapping_version
+    ),
+    FOREIGN KEY (
+        tenant_id,
+        organization_id,
+        video_id,
+        physical_segment_id
+    ) REFERENCES physical_segments(
+        tenant_id,
+        organization_id,
+        video_id,
+        physical_segment_id
+    ),
     FOREIGN KEY (
         tenant_id,
         organization_id,
@@ -306,8 +340,30 @@ CREATE TABLE IF NOT EXISTS original_pts_mappings (
     mapping_status TEXT NOT NULL,
     provenance_json TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    FOREIGN KEY (physical_segment_id)
-        REFERENCES physical_segments(physical_segment_id),
+    FOREIGN KEY (
+        tenant_id,
+        organization_id,
+        video_id,
+        physical_segment_id
+    ) REFERENCES physical_segments(
+        tenant_id,
+        organization_id,
+        video_id,
+        physical_segment_id
+    ),
+    FOREIGN KEY (
+        tenant_id,
+        organization_id,
+        video_id,
+        analysis_window_id,
+        timestamp_mapping_version
+    ) REFERENCES analysis_window_mappings(
+        tenant_id,
+        organization_id,
+        video_id,
+        analysis_window_id,
+        timestamp_mapping_version
+    ),
     FOREIGN KEY (
         tenant_id,
         organization_id,
@@ -323,6 +379,9 @@ CREATE TABLE IF NOT EXISTS original_pts_mappings (
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_original_pts_analysis_window
     ON original_pts_mappings(
+        tenant_id,
+        organization_id,
+        video_id,
         analysis_window_id,
         local_pts,
         timestamp_mapping_version
@@ -338,29 +397,61 @@ CREATE INDEX IF NOT EXISTS idx_original_pts_global_lookup
 
 CREATE TABLE IF NOT EXISTS artifact_leases (
     lease_id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    organization_id TEXT NOT NULL,
+    video_id TEXT NOT NULL,
     artifact_id TEXT NOT NULL,
     owner_id TEXT NOT NULL,
     acquired_at TEXT NOT NULL,
     expires_at TEXT NOT NULL,
     released_at TEXT,
-    FOREIGN KEY (artifact_id) REFERENCES physical_artifacts(artifact_id)
+    FOREIGN KEY (tenant_id, organization_id, video_id, artifact_id)
+        REFERENCES physical_artifacts(
+            tenant_id,
+            organization_id,
+            video_id,
+            artifact_id
+        )
 );
 
 CREATE INDEX IF NOT EXISTS idx_artifact_lease_activity
-    ON artifact_leases(artifact_id, expires_at, released_at);
+    ON artifact_leases(
+        tenant_id,
+        organization_id,
+        video_id,
+        artifact_id,
+        expires_at,
+        released_at
+    );
 
 CREATE TABLE IF NOT EXISTS active_artifact_references (
     reference_id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    organization_id TEXT NOT NULL,
+    video_id TEXT NOT NULL,
     artifact_id TEXT NOT NULL,
     reference_type TEXT NOT NULL,
     owner_id TEXT NOT NULL,
     created_at TEXT NOT NULL,
     released_at TEXT,
-    FOREIGN KEY (artifact_id) REFERENCES physical_artifacts(artifact_id)
+    FOREIGN KEY (tenant_id, organization_id, video_id, artifact_id)
+        REFERENCES physical_artifacts(
+            tenant_id,
+            organization_id,
+            video_id,
+            artifact_id
+        )
 );
 
 CREATE INDEX IF NOT EXISTS idx_active_artifact_reference
-    ON active_artifact_references(artifact_id, reference_type, released_at);
+    ON active_artifact_references(
+        tenant_id,
+        organization_id,
+        video_id,
+        artifact_id,
+        reference_type,
+        released_at
+    );
 
 CREATE TRIGGER IF NOT EXISTS trg_policy_snapshots_immutable_update
 BEFORE UPDATE ON processing_policy_snapshots

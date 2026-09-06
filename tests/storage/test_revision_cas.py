@@ -7,8 +7,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from threading import Barrier
 
+import pytest
+
 from xihevideo_causal_qa.media.ffprobe_timestamps import FfprobeResult
-from xihevideo_causal_qa.runtime.errors import ErrorCode
+from xihevideo_causal_qa.runtime.errors import ContractError, ErrorCode
 from xihevideo_causal_qa.services.media_fingerprint import compute_source_checksum
 from xihevideo_causal_qa.services.migrations import MigrationRunner
 from xihevideo_causal_qa.services.revision_contracts import ProcessingPolicySnapshot
@@ -129,6 +131,46 @@ def revision_status(connection: sqlite3.Connection, revision_id: str) -> tuple[s
     return row[0], row[1]
 
 
+def test_repository_enables_sqlite_foreign_keys_before_use() -> None:
+    connection = sqlite3.connect(":memory:")
+    assert connection.execute("PRAGMA foreign_keys").fetchone() == (0,)
+
+    MediaRepository(connection, storage_checksum_reader=lambda _: "unused")
+
+    assert connection.execute("PRAGMA foreign_keys").fetchone() == (1,)
+
+
+def test_repository_fails_closed_when_open_transaction_blocks_fk_enforcement() -> None:
+    connection = sqlite3.connect(":memory:")
+    connection.execute("BEGIN")
+
+    with pytest.raises(ContractError) as exc_info:
+        MediaRepository(connection, storage_checksum_reader=lambda _: "unused")
+
+    assert exc_info.value.code is ErrorCode.CONTRACT_INVALID
+    assert exc_info.value.details == {
+        "foreign_keys": 0,
+        "in_transaction": True,
+    }
+    assert connection.in_transaction
+    assert connection.execute("PRAGMA foreign_keys").fetchone() == (0,)
+
+
+def test_repository_allows_open_transaction_when_foreign_keys_are_enabled() -> None:
+    connection = sqlite3.connect(":memory:")
+    connection.execute("PRAGMA foreign_keys = ON")
+    connection.execute("BEGIN")
+
+    repository = MediaRepository(
+        connection,
+        storage_checksum_reader=lambda _: "storage-checksum",
+    )
+
+    assert repository.read_storage_checksum("storage-key") == "storage-checksum"
+    assert connection.in_transaction
+    assert connection.execute("PRAGMA foreign_keys").fetchone() == (1,)
+
+
 def test_publish_requires_all_required_stages(tmp_path: Path) -> None:
     connection = sqlite3.connect(":memory:")
     MigrationRunner().apply(connection)
@@ -212,6 +254,42 @@ def test_successful_publish_updates_status_and_preserves_lineage(tmp_path: Path)
     assert connection.execute(
         "SELECT COUNT(*) FROM original_video_revisions"
     ).fetchone() == (2,)
+
+
+def test_publication_lineage_insert_failure_rolls_back_pointer_and_statuses(
+    tmp_path: Path,
+) -> None:
+    connection = sqlite3.connect(":memory:")
+    MigrationRunner().apply(connection)
+    storage_paths: dict[str, Path] = {}
+    service = make_service(connection, storage_paths)
+    first = create_revision(service, tmp_path, storage_paths, "first", b"first")
+    second = create_revision(service, tmp_path, storage_paths, "second", b"second")
+    first_id = first.revision.revision_id
+    second_id = second.revision.revision_id
+    assert service.publish_revision(first_id, None, readiness(first_id)).published
+    connection.execute(
+        "CREATE TRIGGER inject_publication_lineage_failure "
+        "BEFORE INSERT ON media_revision_publications "
+        "BEGIN SELECT RAISE(ABORT, 'injected publication lineage failure'); END"
+    )
+
+    with pytest.raises(
+        sqlite3.IntegrityError,
+        match="injected publication lineage failure",
+    ):
+        service.publish_revision(second_id, first_id, readiness(second_id))
+
+    assert active_pointer_state(connection) == (first_id, None)
+    assert revision_status(connection, first_id) == ("active", None)
+    assert revision_status(connection, second_id) == ("staged", None)
+    assert tuple(
+        connection.execute(
+            "SELECT previous_revision_id, active_revision_id "
+            "FROM media_revision_publications ORDER BY publication_sequence"
+        )
+    ) == ((None, first_id),)
+    assert not connection.in_transaction
 
 
 def test_rollback_repoints_to_previous_revision_and_preserves_rows(
