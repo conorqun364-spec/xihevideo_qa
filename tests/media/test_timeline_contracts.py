@@ -1,0 +1,178 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from types import SimpleNamespace
+
+import pytest
+
+from xihevideo_causal_qa.media import (
+    LocalTimeSpan,
+    MediaRevisionRecord,
+    MediaRevisionStatus,
+    TimelineContext,
+)
+from xihevideo_causal_qa.runtime.errors import ContractError, ErrorCode
+from xihevideo_causal_qa.services.revision_contracts import (
+    OriginalVideoRevision,
+    ProcessingPolicySnapshot,
+    RevisionMismatchError,
+    TimeBasis,
+)
+
+
+CREATED_AT = datetime(2026, 9, 6, 12, 0, tzinfo=timezone.utc)
+
+
+def make_revision() -> OriginalVideoRevision:
+    return OriginalVideoRevision(
+        revision_id="revision-1",
+        video_id="video-1",
+        source_checksum=f"sha256:{'1' * 64}",
+        media_fingerprint=f"sha256:{'2' * 64}",
+        timeline_version="timeline-v1",
+        provenance=("upload:source-1",),
+    )
+
+
+def make_policy() -> ProcessingPolicySnapshot:
+    return ProcessingPolicySnapshot.freeze(
+        {
+            "frame_sampling_method": "fps_change",
+            "max_frames": 120,
+            "scan_step_ms": 500,
+        },
+        policy_snapshot_id="policy-1",
+    )
+
+
+def bind_record(policy: object) -> MediaRevisionRecord:
+    return MediaRevisionRecord.bind(
+        revision=make_revision(),
+        policy=policy,  # type: ignore[arg-type]
+        storage_key="source/video-1/revision-1.mp4",
+        duration_ms=60_000,
+        source_timebase="1/90000",
+        created_at=CREATED_AT,
+    )
+
+
+def test_media_revision_record_requires_phase0_policy_snapshot() -> None:
+    policy = make_policy()
+    impostors = (
+        {
+            "policy_snapshot_id": policy.policy_snapshot_id,
+            "config_hash": policy.config_hash,
+            "sampling_profile_hash": policy.sampling_profile_hash,
+        },
+        SimpleNamespace(
+            policy_snapshot_id=policy.policy_snapshot_id,
+            config_hash=policy.config_hash,
+            sampling_profile_hash=policy.sampling_profile_hash,
+        ),
+    )
+
+    for impostor in impostors:
+        with pytest.raises(ContractError) as exc_info:
+            bind_record(impostor)
+        assert exc_info.value.code is ErrorCode.CONTRACT_INVALID
+
+
+def test_media_revision_record_preserves_phase0_policy_identity() -> None:
+    revision = make_revision()
+    policy = make_policy()
+
+    record = MediaRevisionRecord.bind(
+        revision=revision,
+        policy=policy,
+        storage_key="source/video-1/revision-1.mp4",
+        duration_ms=60_000,
+        source_timebase="1/90000",
+        created_at=CREATED_AT,
+    )
+
+    assert record.revision is revision
+    assert record.policy_snapshot_id == policy.policy_snapshot_id
+    assert record.policy_config_hash == policy.config_hash
+    assert record.sampling_profile_hash == policy.sampling_profile_hash
+    assert record.storage_key == "source/video-1/revision-1.mp4"
+    assert record.duration_ms == 60_000
+    assert record.source_timebase == "1/90000"
+    assert record.created_at is CREATED_AT
+    assert record.digest().startswith("sha256:")
+    assert tuple(status.value for status in MediaRevisionStatus) == (
+        "staged",
+        "active",
+        "stale",
+        "invalid",
+    )
+
+
+def test_local_time_span_is_half_open_non_empty_and_not_global() -> None:
+    span = LocalTimeSpan(
+        start_ms=100,
+        end_ms=200,
+        time_basis=TimeBasis.PHYSICAL_SEGMENT_LOCAL,
+    )
+
+    assert span.contains(100)
+    assert span.contains(199)
+    assert not span.contains(200)
+    assert LocalTimeSpan(
+        start_ms=0,
+        end_ms=1,
+        time_basis=TimeBasis.ANALYSIS_WINDOW_LOCAL,
+    ).time_basis is TimeBasis.ANALYSIS_WINDOW_LOCAL
+
+    invalid_ranges = (
+        (-1, 1, TimeBasis.PHYSICAL_SEGMENT_LOCAL),
+        (100, 100, TimeBasis.PHYSICAL_SEGMENT_LOCAL),
+        (200, 100, TimeBasis.ANALYSIS_WINDOW_LOCAL),
+        (100, 200, TimeBasis.ORIGINAL_GLOBAL_PTS),
+    )
+    for start_ms, end_ms, time_basis in invalid_ranges:
+        with pytest.raises(ContractError) as exc_info:
+            LocalTimeSpan(start_ms, end_ms, time_basis)
+        assert exc_info.value.code is ErrorCode.CONTRACT_INVALID
+
+
+def test_timeline_context_rejects_mismatched_revision_or_timeline() -> None:
+    context = TimelineContext(
+        revision_id="revision-1",
+        source_checksum=f"sha256:{'1' * 64}",
+        timeline_version="timeline-v1",
+    )
+    context.require(
+        revision_id="revision-1",
+        source_checksum=f"sha256:{'1' * 64}",
+        timeline_version="timeline-v1",
+    )
+
+    mismatches = (
+        (
+            "revision-2",
+            f"sha256:{'1' * 64}",
+            "timeline-v1",
+            ErrorCode.REVISION_MISMATCH,
+        ),
+        (
+            "revision-1",
+            f"sha256:{'3' * 64}",
+            "timeline-v1",
+            ErrorCode.REVISION_MISMATCH,
+        ),
+        (
+            "revision-1",
+            f"sha256:{'1' * 64}",
+            "timeline-v2",
+            ErrorCode.TIMELINE_MISMATCH,
+        ),
+    )
+    for revision_id, source_checksum, timeline_version, error_code in mismatches:
+        with pytest.raises(RevisionMismatchError) as exc_info:
+            context.require(
+                revision_id=revision_id,
+                source_checksum=source_checksum,
+                timeline_version=timeline_version,
+            )
+        assert exc_info.value.code is error_code
+        assert exc_info.value.details["mismatched_fields"]
