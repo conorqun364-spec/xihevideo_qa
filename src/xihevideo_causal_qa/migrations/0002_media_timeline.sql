@@ -160,6 +160,15 @@ CREATE TABLE IF NOT EXISTS physical_artifacts (
     created_at TEXT NOT NULL,
     status_updated_at TEXT NOT NULL,
     UNIQUE (tenant_id, organization_id, video_id, artifact_id),
+    UNIQUE (
+        tenant_id,
+        organization_id,
+        video_id,
+        original_video_revision_id,
+        source_checksum,
+        timeline_version,
+        artifact_id
+    ),
     FOREIGN KEY (
         tenant_id,
         organization_id,
@@ -226,13 +235,32 @@ CREATE TABLE IF NOT EXISTS physical_segments (
         timestamp_mapping_version
     ),
     UNIQUE (tenant_id, organization_id, video_id, physical_segment_id),
-    FOREIGN KEY (tenant_id, organization_id, video_id, artifact_id)
-        REFERENCES physical_artifacts(
-            tenant_id,
-            organization_id,
-            video_id,
-            artifact_id
-        ),
+    UNIQUE (
+        tenant_id,
+        organization_id,
+        video_id,
+        original_video_revision_id,
+        source_checksum,
+        timeline_version,
+        physical_segment_id
+    ),
+    FOREIGN KEY (
+        tenant_id,
+        organization_id,
+        video_id,
+        original_video_revision_id,
+        source_checksum,
+        timeline_version,
+        artifact_id
+    ) REFERENCES physical_artifacts(
+        tenant_id,
+        organization_id,
+        video_id,
+        original_video_revision_id,
+        source_checksum,
+        timeline_version,
+        artifact_id
+    ),
     FOREIGN KEY (policy_snapshot_id)
         REFERENCES processing_policy_snapshots(policy_snapshot_id),
     FOREIGN KEY (
@@ -284,15 +312,31 @@ CREATE TABLE IF NOT EXISTS analysis_window_mappings (
         analysis_window_id,
         timestamp_mapping_version
     ),
+    UNIQUE (
+        tenant_id,
+        organization_id,
+        video_id,
+        original_video_revision_id,
+        source_checksum,
+        timeline_version,
+        analysis_window_id,
+        timestamp_mapping_version
+    ),
     FOREIGN KEY (
         tenant_id,
         organization_id,
         video_id,
+        original_video_revision_id,
+        source_checksum,
+        timeline_version,
         physical_segment_id
     ) REFERENCES physical_segments(
         tenant_id,
         organization_id,
         video_id,
+        original_video_revision_id,
+        source_checksum,
+        timeline_version,
         physical_segment_id
     ),
     FOREIGN KEY (
@@ -325,6 +369,8 @@ CREATE TABLE IF NOT EXISTS original_pts_mappings (
     organization_id TEXT NOT NULL,
     video_id TEXT NOT NULL,
     original_video_revision_id TEXT NOT NULL,
+    source_checksum TEXT NOT NULL,
+    timeline_version TEXT NOT NULL,
     physical_segment_id TEXT,
     analysis_window_id TEXT,
     local_pts INTEGER NOT NULL,
@@ -344,23 +390,35 @@ CREATE TABLE IF NOT EXISTS original_pts_mappings (
         tenant_id,
         organization_id,
         video_id,
+        original_video_revision_id,
+        source_checksum,
+        timeline_version,
         physical_segment_id
     ) REFERENCES physical_segments(
         tenant_id,
         organization_id,
         video_id,
+        original_video_revision_id,
+        source_checksum,
+        timeline_version,
         physical_segment_id
     ),
     FOREIGN KEY (
         tenant_id,
         organization_id,
         video_id,
+        original_video_revision_id,
+        source_checksum,
+        timeline_version,
         analysis_window_id,
         timestamp_mapping_version
     ) REFERENCES analysis_window_mappings(
         tenant_id,
         organization_id,
         video_id,
+        original_video_revision_id,
+        source_checksum,
+        timeline_version,
         analysis_window_id,
         timestamp_mapping_version
     ),
@@ -368,12 +426,16 @@ CREATE TABLE IF NOT EXISTS original_pts_mappings (
         tenant_id,
         organization_id,
         video_id,
-        original_video_revision_id
+        original_video_revision_id,
+        source_checksum,
+        timeline_version
     ) REFERENCES original_video_revisions(
         tenant_id,
         organization_id,
         video_id,
-        revision_id
+        revision_id,
+        source_checksum,
+        timeline_version
     )
 );
 
@@ -382,6 +444,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_original_pts_analysis_window
         tenant_id,
         organization_id,
         video_id,
+        original_video_revision_id,
+        source_checksum,
+        timeline_version,
         analysis_window_id,
         local_pts,
         timestamp_mapping_version

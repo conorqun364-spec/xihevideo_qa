@@ -156,6 +156,8 @@ def test_media_migration_contains_complete_phase_owned_metadata_schema() -> None
             "organization_id",
             "video_id",
             "original_video_revision_id",
+            "source_checksum",
+            "timeline_version",
             "physical_segment_id",
             "analysis_window_id",
             "local_pts",
@@ -282,11 +284,17 @@ def test_media_migration_contains_complete_phase_owned_metadata_schema() -> None
             assert "VECTOR" not in column.upper()
 
 
-def test_media_migration_scope_qualifies_derived_metadata_foreign_keys() -> None:
+def test_media_migration_uses_full_revision_identity_for_derived_foreign_keys() -> None:
     connection = sqlite3.connect(":memory:")
     connection.execute("PRAGMA foreign_keys = ON")
     MigrationRunner().apply(connection)
     scope_columns = ("tenant_id", "organization_id", "video_id")
+    revision_identity = (
+        *scope_columns,
+        "original_video_revision_id",
+        "source_checksum",
+        "timeline_version",
+    )
 
     expected_shapes = {
         "media_revision_publications": {
@@ -299,27 +307,27 @@ def test_media_migration_scope_qualifies_derived_metadata_foreign_keys() -> None
         "physical_segments": {
             (
                 "physical_artifacts",
-                (*scope_columns, "artifact_id"),
-                (*scope_columns, "artifact_id"),
+                (*revision_identity, "artifact_id"),
+                (*revision_identity, "artifact_id"),
             ),
         },
         "analysis_window_mappings": {
             (
                 "physical_segments",
-                (*scope_columns, "physical_segment_id"),
-                (*scope_columns, "physical_segment_id"),
+                (*revision_identity, "physical_segment_id"),
+                (*revision_identity, "physical_segment_id"),
             ),
         },
         "original_pts_mappings": {
             (
                 "physical_segments",
-                (*scope_columns, "physical_segment_id"),
-                (*scope_columns, "physical_segment_id"),
+                (*revision_identity, "physical_segment_id"),
+                (*revision_identity, "physical_segment_id"),
             ),
             (
                 "analysis_window_mappings",
-                (*scope_columns, "analysis_window_id", "timestamp_mapping_version"),
-                (*scope_columns, "analysis_window_id", "timestamp_mapping_version"),
+                (*revision_identity, "analysis_window_id", "timestamp_mapping_version"),
+                (*revision_identity, "analysis_window_id", "timestamp_mapping_version"),
             ),
         },
         "artifact_leases": {
@@ -344,17 +352,21 @@ def test_media_migration_scope_qualifies_derived_metadata_foreign_keys() -> None
         connection,
         "physical_artifacts",
     )
-    assert (*scope_columns, "physical_segment_id") in unique_indexes(
+    assert (*revision_identity, "artifact_id") in unique_indexes(
+        connection,
+        "physical_artifacts",
+    )
+    assert (*revision_identity, "physical_segment_id") in unique_indexes(
         connection,
         "physical_segments",
     )
     assert (
-        *scope_columns,
+        *revision_identity,
         "analysis_window_id",
         "timestamp_mapping_version",
     ) in unique_indexes(connection, "analysis_window_mappings")
     assert (
-        *scope_columns,
+        *revision_identity,
         "analysis_window_id",
         "local_pts",
         "timestamp_mapping_version",
@@ -587,24 +599,44 @@ def insert_pts_mapping(
     *,
     scope: tuple[str, str, str],
     revision_id: str,
+    source_checksum: str,
     pts_mapping_id: str,
     physical_segment_id: str | None,
     analysis_window_id: str | None,
     local_pts: int,
 ) -> None:
-    connection.execute(
-        "INSERT INTO original_pts_mappings("
-        "pts_mapping_id, tenant_id, organization_id, video_id, "
-        "original_video_revision_id, physical_segment_id, analysis_window_id, "
-        "local_pts, local_timebase, original_pts, source_timebase, local_ms, "
-        "global_ms, requested_start_ms, actual_first_decode_pts_ms, "
-        "mapping_error_ms, timestamp_mapping_version, mapping_status, "
-        "provenance_json, created_at"
-        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    columns = [
+        "pts_mapping_id",
+        "tenant_id",
+        "organization_id",
+        "video_id",
+        "original_video_revision_id",
+    ]
+    values: list[object] = [pts_mapping_id, *scope, revision_id]
+    if "source_checksum" in table_columns(connection, "original_pts_mappings"):
+        columns.extend(("source_checksum", "timeline_version"))
+        values.extend((source_checksum, f"timeline-{revision_id}"))
+    columns.extend(
         (
-            pts_mapping_id,
-            *scope,
-            revision_id,
+            "physical_segment_id",
+            "analysis_window_id",
+            "local_pts",
+            "local_timebase",
+            "original_pts",
+            "source_timebase",
+            "local_ms",
+            "global_ms",
+            "requested_start_ms",
+            "actual_first_decode_pts_ms",
+            "mapping_error_ms",
+            "timestamp_mapping_version",
+            "mapping_status",
+            "provenance_json",
+            "created_at",
+        )
+    )
+    values.extend(
+        (
             physical_segment_id,
             analysis_window_id,
             local_pts,
@@ -620,7 +652,13 @@ def insert_pts_mapping(
             "exact",
             "[]",
             "created",
-        ),
+        )
+    )
+    placeholders = ", ".join("?" for _ in columns)
+    connection.execute(
+        f"INSERT INTO original_pts_mappings({', '.join(columns)}) "
+        f"VALUES ({placeholders})",
+        values,
     )
 
 
@@ -681,6 +719,7 @@ def migrated_scoped_graph(
         connection,
         scope=source_scope,
         revision_id=source_revision_id,
+        source_checksum=source_checksum,
         pts_mapping_id="pts-source",
         physical_segment_id="segment-source",
         analysis_window_id="window-source",
@@ -733,6 +772,78 @@ def test_valid_scope_qualified_media_graph_has_no_foreign_key_violations() -> No
     assert tuple(connection.execute("PRAGMA foreign_key_check")) == ()
 
 
+@pytest.mark.parametrize(
+    "relationship",
+    (
+        "segment_to_artifact",
+        "mapping_to_segment",
+        "pts_to_segment",
+        "pts_to_window",
+    ),
+)
+def test_same_scope_cross_revision_metadata_references_are_rejected(
+    relationship: str,
+) -> None:
+    connection = sqlite3.connect(":memory:")
+    scope, _, _, _ = migrated_scoped_graph(connection)
+    second_revision_id = "revision-same-scope-second"
+    second_checksum = f"sha256:{'f' * 64}"
+    insert_revision(
+        connection,
+        revision_id=second_revision_id,
+        tenant_id=scope[0],
+        organization_id=scope[1],
+        video_id=scope[2],
+        source_checksum=second_checksum,
+    )
+    connection.commit()
+
+    with pytest.raises(sqlite3.IntegrityError):
+        if relationship == "segment_to_artifact":
+            insert_segment(
+                connection,
+                scope=scope,
+                revision_id=second_revision_id,
+                source_checksum=second_checksum,
+                physical_segment_id="segment-cross-revision",
+                artifact_id="artifact-source",
+            )
+        elif relationship == "mapping_to_segment":
+            insert_analysis_window_mapping(
+                connection,
+                scope=scope,
+                revision_id=second_revision_id,
+                source_checksum=second_checksum,
+                mapping_id="window-mapping-cross-revision",
+                physical_segment_id="segment-source",
+                analysis_window_id="window-cross-revision",
+            )
+        elif relationship == "pts_to_segment":
+            insert_pts_mapping(
+                connection,
+                scope=scope,
+                revision_id=second_revision_id,
+                source_checksum=second_checksum,
+                pts_mapping_id="pts-segment-cross-revision",
+                physical_segment_id="segment-source",
+                analysis_window_id=None,
+                local_pts=40,
+            )
+        else:
+            insert_pts_mapping(
+                connection,
+                scope=scope,
+                revision_id=second_revision_id,
+                source_checksum=second_checksum,
+                pts_mapping_id="pts-window-cross-revision",
+                physical_segment_id=None,
+                analysis_window_id="window-source",
+                local_pts=41,
+            )
+
+    assert tuple(connection.execute("PRAGMA foreign_key_check")) == ()
+
+
 @pytest.mark.parametrize("foreign_scope_index", range(3))
 def test_cross_scope_media_metadata_references_are_rejected(
     foreign_scope_index: int,
@@ -770,6 +881,7 @@ def test_cross_scope_media_metadata_references_are_rejected(
             connection,
             scope=foreign_scope,
             revision_id=foreign_revision_id,
+            source_checksum=foreign_checksum,
             pts_mapping_id=f"pts-cross-segment-{suffix}",
             physical_segment_id="segment-source",
             analysis_window_id=None,
@@ -781,6 +893,7 @@ def test_cross_scope_media_metadata_references_are_rejected(
             connection,
             scope=foreign_scope,
             revision_id=foreign_revision_id,
+            source_checksum=foreign_checksum,
             pts_mapping_id=f"pts-cross-window-{suffix}",
             physical_segment_id=None,
             analysis_window_id="window-source",
