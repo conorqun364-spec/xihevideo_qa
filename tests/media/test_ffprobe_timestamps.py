@@ -80,8 +80,20 @@ def test_probe_preserves_vfr_packet_pts_without_interpolation() -> None:
         for index in range(len(timestamps) - 1)
     ] == [3003, 6006, 3003]
     assert len(runner.calls) == 1
-    assert "-show_packets" in runner.calls[0][0]
-    assert runner.calls[0][0][-1] == "source-vfr.mp4"
+    assert runner.calls[0][0] == (
+        "ffprobe",
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_streams",
+        "-show_packets",
+        "-show_entries",
+        "stream=index,time_base:packet=stream_index,pts,duration",
+        "-of",
+        "json",
+        "source-vfr.mp4",
+    )
 
 
 def test_probe_retains_stream_metadata_and_calls_runner_once() -> None:
@@ -107,10 +119,19 @@ def test_probe_retains_stream_metadata_and_calls_runner_once() -> None:
     assert probe.primary_video_stream is video
     assert len(runner.calls) == 1
     command, idempotency_key = runner.calls[0]
-    assert command[0] == "ffprobe"
-    assert "-count_frames" in command
-    assert "-count_packets" in command
-    assert command[-1] == "source-cfr.mp4"
+    assert command == (
+        "ffprobe",
+        "-v",
+        "error",
+        "-count_frames",
+        "-count_packets",
+        "-show_program_version",
+        "-show_streams",
+        "-show_format",
+        "-of",
+        "json",
+        "source-cfr.mp4",
+    )
     assert idempotency_key.startswith("sha256:")
 
 
@@ -122,6 +143,36 @@ def test_probe_rejects_missing_video_stream() -> None:
 
     assert exc_info.value.code is ErrorCode.MEDIA_INVALID
     assert exc_info.value.details["retryable"] is False
+    assert len(runner.calls) == 1
+
+
+def test_probe_rejects_audio_plus_attached_artwork_as_missing_primary_video() -> None:
+    runner = FakeRunner([successful_result("attached_artwork.json")])
+
+    with pytest.raises(CausalQAError) as exc_info:
+        probe_media("audio-with-cover-art.m4a", runner)
+
+    assert exc_info.value.code is ErrorCode.MEDIA_INVALID
+    assert exc_info.value.details["retryable"] is False
+    assert len(runner.calls) == 1
+
+
+@pytest.mark.parametrize("disposition", ["timed_thumbnails", "still_image"])
+def test_probe_rejects_equivalent_non_timeline_video_streams(
+    disposition: str,
+) -> None:
+    payload = json.loads(fixture_text("attached_artwork.json"))
+    artwork = payload["streams"][1]
+    artwork["disposition"]["attached_pic"] = 0
+    artwork["disposition"][disposition] = 1
+    runner = FakeRunner(
+        [FfprobeResult(returncode=0, stdout=json.dumps(payload), stderr="")]
+    )
+
+    with pytest.raises(CausalQAError) as exc_info:
+        probe_media("audio-with-thumbnail.m4a", runner)
+
+    assert exc_info.value.code is ErrorCode.MEDIA_INVALID
     assert len(runner.calls) == 1
 
 
@@ -149,6 +200,40 @@ def test_fingerprint_changes_when_source_checksum_changes() -> None:
 
     assert first.startswith("sha256:")
     assert first != second
+
+
+def test_fingerprint_accepts_canonical_sha256_source_checksum() -> None:
+    runner = FakeRunner([successful_result("cfr.json")])
+    probe = probe_media("source-cfr.mp4", runner)
+
+    fingerprint = compute_media_fingerprint(probe, f"sha256:{'a' * 64}")
+
+    assert fingerprint.startswith("sha256:")
+
+
+@pytest.mark.parametrize(
+    "source_checksum",
+    [
+        "a" * 64,
+        f"sha256:{'a' * 63}",
+        f"sha256:{'a' * 65}",
+        f"sha256:{'A' * 64}",
+        f"sha256:{'g' * 64}",
+        f"SHA256:{'a' * 64}",
+        f"sha256:{'a' * 64} ",
+    ],
+)
+def test_fingerprint_rejects_noncanonical_source_checksum(
+    source_checksum: str,
+) -> None:
+    runner = FakeRunner([successful_result("cfr.json")])
+    probe = probe_media("source-cfr.mp4", runner)
+
+    with pytest.raises(CausalQAError) as exc_info:
+        compute_media_fingerprint(probe, source_checksum)
+
+    assert exc_info.value.code is ErrorCode.CONTRACT_INVALID
+    assert exc_info.value.details["field"] == "source_checksum"
 
 
 def test_fingerprint_changes_with_order_codec_or_duration() -> None:
@@ -188,6 +273,26 @@ def test_probe_timeout_is_retryable_but_malformed_json_is_not() -> None:
     assert exc_info.value.code is ErrorCode.PROBE_FAILED
     assert exc_info.value.details["retryable"] is False
     assert len(malformed_runner.calls) == 1
+
+
+@pytest.mark.parametrize("operation", ["probe", "packets"])
+def test_separate_top_level_calls_use_distinct_idempotency_keys(
+    operation: str,
+) -> None:
+    fixture_name = "cfr.json" if operation == "probe" else "vfr.json"
+    runner = FakeRunner(
+        [successful_result(fixture_name), successful_result(fixture_name)]
+    )
+
+    for _ in range(2):
+        if operation == "probe":
+            probe_media("same-source.mp4", runner)
+        else:
+            tuple(iter_packet_timestamps("same-source.mp4", "v:0", runner))
+
+    assert len(runner.calls) == 2
+    assert runner.calls[0][0] == runner.calls[1][0]
+    assert runner.calls[0][1] != runner.calls[1][1]
 
 
 def test_second_timeout_is_failed_retryable() -> None:

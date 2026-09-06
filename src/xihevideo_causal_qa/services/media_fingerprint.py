@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 
 from xihevideo_causal_qa.contracts import sha256_digest
 from xihevideo_causal_qa.media.ffprobe_timestamps import MediaProbe
 from xihevideo_causal_qa.runtime.errors import ContractError, ErrorCode
+
+
+_SOURCE_CHECKSUM_PATTERN = re.compile(r"sha256:[0-9a-f]{64}")
 
 
 def compute_source_checksum(path: str, chunk_size: int = 1 << 20) -> str:
@@ -37,10 +41,13 @@ def compute_media_fingerprint(probe: MediaProbe, source_checksum: str) -> str:
             "media fingerprint requires a typed MediaProbe",
             details={"field": "probe"},
         )
-    if not isinstance(source_checksum, str) or not source_checksum.strip():
+    if (
+        not isinstance(source_checksum, str)
+        or _SOURCE_CHECKSUM_PATTERN.fullmatch(source_checksum) is None
+    ):
         raise ContractError(
             ErrorCode.CONTRACT_INVALID,
-            "source_checksum must be a non-empty string",
+            "source_checksum must be a canonical SHA-256 digest",
             details={"field": "source_checksum"},
         )
     if not math.isfinite(probe.duration_seconds) or probe.duration_seconds <= 0:
@@ -67,6 +74,7 @@ def compute_media_fingerprint(probe: MediaProbe, source_checksum: str) -> str:
                     "width": stream.width,
                     "height": stream.height,
                     "sample_rate": stream.sample_rate,
+                    "disposition": stream.disposition,
                 }
                 for stream in probe.streams
             ),

@@ -4,6 +4,7 @@ import json
 import math
 import re
 import subprocess
+import uuid
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
@@ -18,6 +19,9 @@ from xihevideo_causal_qa.runtime.errors import (
 
 
 _INTEGER_PATTERN = re.compile(r"[+-]?[0-9]+")
+_NON_TIMELINE_VIDEO_DISPOSITIONS = frozenset(
+    {"attached_pic", "timed_thumbnails", "still_image"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +52,13 @@ class MediaStream:
     width: int | None
     height: int | None
     sample_rate: int | None
+    disposition: tuple[str, ...] = ()
+
+    @property
+    def is_timeline_video(self) -> bool:
+        return self.codec_type == "video" and not (
+            _NON_TIMELINE_VIDEO_DISPOSITIONS.intersection(self.disposition)
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,7 +77,7 @@ class MediaProbe:
     @property
     def primary_video_stream(self) -> MediaStream:
         for stream in self.streams:
-            if stream.codec_type == "video":
+            if stream.is_timeline_video:
                 return stream
         raise RuntimeError("validated media probe has no primary video stream")
 
@@ -110,8 +121,8 @@ def _media_invalid(message: str, **details: object) -> CausalQAError:
     )
 
 
-def _command_key(command: tuple[str, ...]) -> str:
-    return sha256_digest({"command": command})
+def _operation_key() -> str:
+    return sha256_digest({"operation_id": uuid.uuid4().hex})
 
 
 def _coerce_output(value: object, field: str) -> str:
@@ -134,7 +145,7 @@ def _coerce_output(value: object, field: str) -> str:
 
 
 def _run_ffprobe(command: tuple[str, ...], runner: FfprobeRunner) -> str:
-    idempotency_key = _command_key(command)
+    idempotency_key = _operation_key()
     for attempt in (1, 2):
         try:
             result = runner.run(command, idempotency_key=idempotency_key)
@@ -285,6 +296,22 @@ def _time_base(value: object, field: str) -> str:
     return raw
 
 
+def _disposition(source: Mapping[str, Any], field: str) -> tuple[str, ...]:
+    if "disposition" not in source or source["disposition"] is None:
+        return ()
+    disposition = _mapping(source["disposition"], f"{field}.disposition")
+    active: list[str] = []
+    for name, value in disposition.items():
+        flag = _integer(value, f"{field}.disposition.{name}", non_negative=True)
+        if flag not in (0, 1):
+            raise _FfprobeSchemaError(
+                f"{field}.disposition.{name} must be zero or one"
+            )
+        if flag:
+            active.append(name)
+    return tuple(sorted(active))
+
+
 def _duration_seconds(value: object) -> float:
     if isinstance(value, bool) or not isinstance(value, (str, int, float)):
         raise _FfprobeSchemaError("format.duration must be numeric")
@@ -352,6 +379,7 @@ def _parse_streams(payload: Mapping[str, Any]) -> tuple[MediaStream, ...]:
                     f"{field}.sample_rate",
                     positive=True,
                 ),
+                disposition=_disposition(stream, field),
             )
         )
     return tuple(parsed)
@@ -383,7 +411,7 @@ def _parse_probe(stdout: str) -> MediaProbe:
             "media duration must be positive",
             duration_seconds=duration_seconds,
         )
-    if not any(stream.codec_type == "video" for stream in streams):
+    if not any(stream.is_timeline_video for stream in streams):
         raise _media_invalid("media has no primary video stream")
     return MediaProbe(
         duration_seconds=duration_seconds,
