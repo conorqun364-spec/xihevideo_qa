@@ -7,7 +7,7 @@ from typing import Any, Mapping
 
 from xihevideo_causal_qa.contracts import freeze_value
 from xihevideo_causal_qa.contracts.authority_root import Phase0AuthorityRoot
-from xihevideo_causal_qa.query.causal.contracts import QuerySnapshot
+from xihevideo_causal_qa.query.causal.contracts import BoundaryPrecision, QuerySnapshot
 from xihevideo_causal_qa.retrieval.contracts import (
     LocalizationObservationAuthority,
     LocalizationSeedAuthority,
@@ -216,6 +216,225 @@ class EmbeddingInvocationAudit:
 
 
 @dataclass(frozen=True, slots=True)
+class CandidateVerificationRequest:
+    request_id: str
+    candidate_id: str
+
+    def __post_init__(self) -> None:
+        _require_text("request_id", self.request_id)
+        _require_text("candidate_id", self.candidate_id)
+
+
+@dataclass(frozen=True, slots=True)
+class BoundaryRequest:
+    request_id: str
+    candidate_id: str
+
+    def __post_init__(self) -> None:
+        _require_text("request_id", self.request_id)
+        _require_text("candidate_id", self.candidate_id)
+
+
+@dataclass(frozen=True, slots=True)
+class CausalEvidenceRequest:
+    request_id: str
+    target_occurrence_id: str
+
+    def __post_init__(self) -> None:
+        _require_text("request_id", self.request_id)
+        _require_text("target_occurrence_id", self.target_occurrence_id)
+
+
+@dataclass(frozen=True, slots=True)
+class TemporalEvidenceRequest:
+    request_id: str
+    anchor_occurrence_id: str
+
+    def __post_init__(self) -> None:
+        _require_text("request_id", self.request_id)
+        _require_text("anchor_occurrence_id", self.anchor_occurrence_id)
+
+
+@dataclass(frozen=True, slots=True)
+class VerificationAggregate:
+    candidate_id: str
+    query_snapshot_id: str
+    scope: ScopeContext
+    status: ExecutionStatus
+    event_status: str
+    event_fields: Mapping[str, Any]
+    conflicts: tuple[str, ...]
+    evidence_refs: tuple[str, ...]
+    coverage_complete: bool
+    gaps: tuple[str, ...]
+    provenance: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        for name in ("candidate_id", "query_snapshot_id", "event_status"):
+            _require_text(name, getattr(self, name))
+        if not isinstance(self.scope, ScopeContext):
+            raise ContractError(ErrorCode.CONTRACT_INVALID, "verification requires typed scope")
+        object.__setattr__(self, "status", ExecutionStatus(self.status))
+        object.__setattr__(self, "event_fields", freeze_value(dict(self.event_fields)))
+        object.__setattr__(self, "conflicts", _freeze_refs("conflicts", self.conflicts, required=False))
+        object.__setattr__(self, "evidence_refs", _freeze_refs("evidence_refs", self.evidence_refs))
+        object.__setattr__(self, "gaps", _freeze_refs("gaps", self.gaps, required=False))
+        object.__setattr__(self, "provenance", _freeze_refs("provenance", self.provenance))
+
+    def to_observation(self) -> Mapping[str, Any]:
+        return {
+            "status": self.status.value,
+            "verification_aggregate": {
+                "candidate_id": self.candidate_id,
+                "event_status": self.event_status,
+                "event_fields": self.event_fields,
+                "conflicts": self.conflicts,
+            },
+            "coverage": {"complete": self.coverage_complete, "gaps": self.gaps},
+            "provenance": self.provenance,
+            "source_refs": self.evidence_refs,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class BoundaryRefinementResult:
+    candidate_id: str
+    query_snapshot_id: str
+    scope: ScopeContext
+    status: ExecutionStatus
+    span: GlobalTimeSpan
+    precision: BoundaryPrecision
+    evidence_refs: tuple[str, ...]
+    provenance: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        _require_text("candidate_id", self.candidate_id)
+        _require_text("query_snapshot_id", self.query_snapshot_id)
+        if not isinstance(self.scope, ScopeContext) or not isinstance(self.span, GlobalTimeSpan):
+            raise ContractError(ErrorCode.CONTRACT_INVALID, "boundary result requires typed scope and span")
+        object.__setattr__(self, "status", ExecutionStatus(self.status))
+        object.__setattr__(self, "precision", BoundaryPrecision(self.precision))
+        object.__setattr__(self, "evidence_refs", _freeze_refs("evidence_refs", self.evidence_refs))
+        object.__setattr__(self, "provenance", _freeze_refs("provenance", self.provenance))
+
+    def to_observation(self) -> Mapping[str, Any]:
+        return {
+            "status": self.status.value,
+            "boundary_refinement": {
+                "candidate_id": self.candidate_id,
+                "start_ms": self.span.start_ms,
+                "end_ms": self.span.end_ms,
+                "precision": self.precision.value,
+            },
+            "provenance": self.provenance,
+            "source_refs": self.evidence_refs,
+        }
+
+
+def _freeze_evidence_rows(name: str, rows: tuple[Mapping[str, Any], ...]) -> tuple[Mapping[str, Any], ...]:
+    frozen = tuple(freeze_value(dict(row)) for row in rows)
+    if any(not isinstance(row, Mapping) for row in rows):
+        raise ContractError(ErrorCode.CONTRACT_INVALID, f"{name} must contain mappings")
+    return frozen
+
+
+@dataclass(frozen=True, slots=True)
+class CausalEvidencePacket:
+    target_occurrence_id: str
+    query_snapshot_id: str
+    scope: ScopeContext
+    status: ExecutionStatus
+    before: tuple[Mapping[str, Any], ...]
+    target: tuple[Mapping[str, Any], ...]
+    after: tuple[Mapping[str, Any], ...]
+    coverage_complete: bool
+    gaps: tuple[str, ...]
+    evidence_refs: tuple[str, ...]
+    provenance: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        _require_text("target_occurrence_id", self.target_occurrence_id)
+        _require_text("query_snapshot_id", self.query_snapshot_id)
+        if not isinstance(self.scope, ScopeContext):
+            raise ContractError(ErrorCode.CONTRACT_INVALID, "causal packet requires typed scope")
+        object.__setattr__(self, "status", ExecutionStatus(self.status))
+        for name in ("before", "target", "after"):
+            object.__setattr__(self, name, _freeze_evidence_rows(name, tuple(getattr(self, name))))
+        object.__setattr__(self, "gaps", _freeze_refs("gaps", self.gaps, required=False))
+        object.__setattr__(self, "evidence_refs", _freeze_refs("evidence_refs", self.evidence_refs))
+        object.__setattr__(self, "provenance", _freeze_refs("provenance", self.provenance))
+
+    def to_observation(self) -> Mapping[str, Any]:
+        return {
+            "status": self.status.value,
+            "before": self.before,
+            "target": self.target,
+            "after": self.after,
+            "coverage": {"complete": self.coverage_complete, "gaps": self.gaps},
+            "provenance": self.provenance,
+            "source_refs": self.evidence_refs,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class TemporalEvidenceResult:
+    anchor_occurrence_id: str
+    query_snapshot_id: str
+    scope: ScopeContext
+    status: ExecutionStatus
+    before: tuple[Mapping[str, Any], ...]
+    after: tuple[Mapping[str, Any], ...]
+    coverage_complete: bool
+    gaps: tuple[str, ...]
+    evidence_refs: tuple[str, ...]
+    provenance: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        _require_text("anchor_occurrence_id", self.anchor_occurrence_id)
+        _require_text("query_snapshot_id", self.query_snapshot_id)
+        if not isinstance(self.scope, ScopeContext):
+            raise ContractError(ErrorCode.CONTRACT_INVALID, "temporal evidence requires typed scope")
+        object.__setattr__(self, "status", ExecutionStatus(self.status))
+        object.__setattr__(self, "before", _freeze_evidence_rows("before", tuple(self.before)))
+        object.__setattr__(self, "after", _freeze_evidence_rows("after", tuple(self.after)))
+        object.__setattr__(self, "gaps", _freeze_refs("gaps", self.gaps, required=False))
+        object.__setattr__(self, "evidence_refs", _freeze_refs("evidence_refs", self.evidence_refs))
+        object.__setattr__(self, "provenance", _freeze_refs("provenance", self.provenance))
+
+
+@dataclass(frozen=True, slots=True)
+class SufficiencyDecision:
+    query_snapshot_id: str
+    scope: ScopeContext
+    sufficient: bool
+    reason_code: str
+    evidence_refs: tuple[str, ...]
+    missing_requirements: tuple[str, ...]
+    provenance: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        _require_text("query_snapshot_id", self.query_snapshot_id)
+        _require_text("reason_code", self.reason_code)
+        if not isinstance(self.scope, ScopeContext) or not isinstance(self.sufficient, bool):
+            raise ContractError(ErrorCode.CONTRACT_INVALID, "sufficiency decision is invalid")
+        object.__setattr__(self, "evidence_refs", _freeze_refs("evidence_refs", self.evidence_refs))
+        object.__setattr__(
+            self,
+            "missing_requirements",
+            _freeze_refs("missing_requirements", self.missing_requirements, required=False),
+        )
+        object.__setattr__(self, "provenance", _freeze_refs("provenance", self.provenance))
+
+    def to_observation(self) -> Mapping[str, Any]:
+        return {
+            "status": ExecutionStatus.SUCCEEDED.value,
+            "sufficient": self.sufficient,
+            "reason_code": self.reason_code,
+            "evidence_refs": self.evidence_refs,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class ProviderGap:
     provider_id: str
     locator_role: str
@@ -363,7 +582,12 @@ class LocalizationResult:
 
 
 __all__ = [
+    "BoundaryRefinementResult",
+    "BoundaryRequest",
     "CanonicalToolRef",
+    "CandidateVerificationRequest",
+    "CausalEvidencePacket",
+    "CausalEvidenceRequest",
     "EmbeddingInvocationAudit",
     "EmbeddingSearchRequest",
     "ExpansionRequest",
@@ -372,5 +596,9 @@ __all__ = [
     "LocalizationResult",
     "ProviderGap",
     "ProviderLocalizationObservation",
+    "SufficiencyDecision",
+    "TemporalEvidenceRequest",
+    "TemporalEvidenceResult",
     "TrustedQueryContext",
+    "VerificationAggregate",
 ]
