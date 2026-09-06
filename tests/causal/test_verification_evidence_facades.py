@@ -6,11 +6,17 @@ import pytest
 
 from xihevideo_causal_qa.query.causal.contracts import BoundaryPrecision
 from xihevideo_causal_qa.runtime.errors import ContractError, ErrorCode, ExecutionStatus
+from xihevideo_causal_qa.services.revision_contracts import GlobalTimeSpan
 from xihevideo_causal_qa.tools.causal.contracts import (
     BoundaryRequest,
     CandidateVerificationRequest,
+    CausalEvidencePacket,
     CausalEvidenceRequest,
+    LocalizationObservation,
+    ProviderLocalizationObservation,
     TemporalEvidenceRequest,
+    TemporalEvidenceResult,
+    VerificationAggregate,
 )
 from xihevideo_causal_qa.tools.causal.evidence_facade import EvidenceFacade
 from xihevideo_causal_qa.tools.causal.verification_facade import VerificationFacade
@@ -26,6 +32,18 @@ _FACADE_TOOL_NAMES = frozenset(
         "search_temporal_evidence",
         "check_causal_sufficiency",
     }
+)
+
+_INVALID_COVERAGE_VALUES = (
+    pytest.param("false", id="string-false"),
+    pytest.param(1, id="integer-one"),
+    pytest.param(None, id="none"),
+    pytest.param((), id="empty-tuple"),
+    pytest.param((False,), id="nonempty-tuple"),
+    pytest.param([], id="empty-list"),
+    pytest.param([False], id="nonempty-list"),
+    pytest.param({}, id="empty-mapping"),
+    pytest.param({"complete": False}, id="nonempty-mapping"),
 )
 
 
@@ -73,6 +91,231 @@ def evidence_payload(**overrides):
     }
     payload.update(overrides)
     return payload
+
+
+def causal_packet(*, coverage_complete=True):
+    context = make_facade_context()
+    return CausalEvidencePacket(
+        target_occurrence_id="occurrence-1",
+        query_snapshot_id=context.snapshot.query_snapshot_id,
+        scope=context.scope,
+        status=ExecutionStatus.SUCCEEDED,
+        before=({"event": "warning_light"},),
+        target=({"event": "machine_stop"},),
+        after=({"event": "operator_inspection"},),
+        coverage_complete=coverage_complete,
+        gaps=(),
+        evidence_refs=("artifact:frame-1",),
+        provenance=("evidence:test-v1",),
+    )
+
+
+def verification_aggregate(*, coverage_complete=True):
+    context = make_facade_context()
+    return VerificationAggregate(
+        candidate_id="candidate-1",
+        query_snapshot_id=context.snapshot.query_snapshot_id,
+        scope=context.scope,
+        status=ExecutionStatus.SUCCEEDED,
+        event_status="confirmed",
+        event_fields={"event_type": "machine_stop"},
+        conflicts=(),
+        evidence_refs=("artifact:frame-1",),
+        coverage_complete=coverage_complete,
+        gaps=(),
+        provenance=("verification:test-v1",),
+    )
+
+
+def temporal_result(*, coverage_complete=True):
+    context = make_facade_context()
+    return TemporalEvidenceResult(
+        anchor_occurrence_id="occurrence-1",
+        query_snapshot_id=context.snapshot.query_snapshot_id,
+        scope=context.scope,
+        status=ExecutionStatus.SUCCEEDED,
+        before=({"event": "warning_light"},),
+        after=({"event": "operator_inspection"},),
+        coverage_complete=coverage_complete,
+        gaps=(),
+        evidence_refs=("artifact:frame-1",),
+        provenance=("temporal:test-v1",),
+    )
+
+
+def provider_localization_observation(*, coverage_complete=True):
+    return ProviderLocalizationObservation(
+        provider_id="action-provider",
+        locator_role="action",
+        source_observation_id="action-1000",
+        span=GlobalTimeSpan(1_000, 2_000),
+        subject="operator",
+        object_ref="machine",
+        raw_score=0.8,
+        channel="action",
+        model_id="action-model",
+        model_version="1",
+        dimension=768,
+        normalization="l2",
+        metric="cosine",
+        similarity_contract_id="similarity-v1",
+        index_generation="generation-1",
+        coverage_complete=coverage_complete,
+        source_checksum="sha256:source-1",
+        provenance=("provider:action",),
+    )
+
+
+def localization_observation(*, coverage_complete=True):
+    context = make_facade_context()
+    return LocalizationObservation(
+        source_observation_id="action-1000",
+        locator_role="action",
+        scope=context.scope,
+        span=GlobalTimeSpan(1_000, 2_000),
+        subject="operator",
+        object_ref="machine",
+        raw_score=0.8,
+        normalized_score=0.8,
+        coverage_complete=coverage_complete,
+        source_checksum="sha256:source-1",
+        receipt_id="localization-receipt-1",
+        provenance=("localization:test-v1",),
+    )
+
+
+@pytest.mark.parametrize("coverage_complete", _INVALID_COVERAGE_VALUES)
+def test_causal_evidence_provider_rejects_non_boolean_coverage_complete(
+    coverage_complete,
+) -> None:
+    facade = EvidenceFacade(
+        causal_provider=lambda *_: evidence_payload(
+            coverage_complete=coverage_complete,
+        ),
+        temporal_provider=lambda *_: evidence_payload(),
+    )
+
+    with pytest.raises(ContractError) as exc_info:
+        facade.retrieve_causal_evidence(
+            CausalEvidenceRequest("evidence-invalid-coverage", "occurrence-1"),
+            make_facade_context(),
+        )
+
+    assert exc_info.value.code is ErrorCode.OBSERVATION_INVALID
+
+
+@pytest.mark.parametrize("coverage_complete", _INVALID_COVERAGE_VALUES)
+def test_causal_evidence_packet_rejects_non_boolean_coverage_complete(
+    coverage_complete,
+) -> None:
+    with pytest.raises(ContractError) as exc_info:
+        causal_packet(coverage_complete=coverage_complete)
+
+    assert exc_info.value.code is ErrorCode.CONTRACT_INVALID
+
+
+@pytest.mark.parametrize("coverage_complete", _INVALID_COVERAGE_VALUES)
+def test_sufficiency_requires_literal_true_coverage(coverage_complete) -> None:
+    packet = causal_packet()
+    object.__setattr__(packet, "coverage_complete", coverage_complete)
+    facade = EvidenceFacade(
+        causal_provider=lambda *_: evidence_payload(),
+        temporal_provider=lambda *_: evidence_payload(),
+    )
+
+    decision = facade.check_causal_sufficiency(packet, make_facade_context())
+
+    assert decision.sufficient is False
+    assert "coverage_incomplete" in decision.missing_requirements
+
+
+@pytest.mark.parametrize("event_status", ("confirmed", "excluded"))
+@pytest.mark.parametrize("coverage_complete", _INVALID_COVERAGE_VALUES)
+def test_verification_provider_rejects_non_boolean_coverage_before_promotion(
+    coverage_complete,
+    event_status,
+) -> None:
+    facade = VerificationFacade(
+        verification_providers=(
+            lambda *_: verification_payload(
+                event_status=event_status,
+                coverage_complete=coverage_complete,
+            ),
+        ),
+        boundary_provider=lambda *_: boundary_payload(),
+    )
+
+    with pytest.raises(ContractError) as exc_info:
+        facade.verify_video_candidate(
+            CandidateVerificationRequest("verify-invalid-coverage", "candidate-1"),
+            make_facade_context(),
+        )
+
+    assert exc_info.value.code is ErrorCode.OBSERVATION_INVALID
+
+
+@pytest.mark.parametrize("coverage_complete", _INVALID_COVERAGE_VALUES)
+def test_verification_aggregate_rejects_non_boolean_coverage_complete(
+    coverage_complete,
+) -> None:
+    with pytest.raises(ContractError) as exc_info:
+        verification_aggregate(coverage_complete=coverage_complete)
+
+    assert exc_info.value.code is ErrorCode.CONTRACT_INVALID
+
+
+@pytest.mark.parametrize("coverage_complete", _INVALID_COVERAGE_VALUES)
+def test_temporal_evidence_provider_rejects_non_boolean_coverage_complete(
+    coverage_complete,
+) -> None:
+    facade = EvidenceFacade(
+        causal_provider=lambda *_: evidence_payload(),
+        temporal_provider=lambda *_: {
+            "status": "succeeded",
+            "before": ({"event": "warning_light"},),
+            "after": ({"event": "operator_inspection"},),
+            "coverage_complete": coverage_complete,
+            "gaps": (),
+            "evidence_refs": ("artifact:frame-1",),
+            "provenance": ("temporal:test-v1",),
+        },
+    )
+
+    with pytest.raises(ContractError) as exc_info:
+        facade.search_temporal_evidence(
+            TemporalEvidenceRequest("temporal-invalid-coverage", "occurrence-1"),
+            make_facade_context(),
+        )
+
+    assert exc_info.value.code is ErrorCode.OBSERVATION_INVALID
+
+
+@pytest.mark.parametrize("coverage_complete", _INVALID_COVERAGE_VALUES)
+def test_temporal_evidence_result_rejects_non_boolean_coverage_complete(
+    coverage_complete,
+) -> None:
+    with pytest.raises(ContractError) as exc_info:
+        temporal_result(coverage_complete=coverage_complete)
+
+    assert exc_info.value.code is ErrorCode.CONTRACT_INVALID
+
+
+@pytest.mark.parametrize(
+    "factory",
+    (
+        pytest.param(provider_localization_observation, id="provider"),
+        pytest.param(localization_observation, id="normalized"),
+    ),
+)
+@pytest.mark.parametrize("coverage_complete", _INVALID_COVERAGE_VALUES)
+def test_localization_dtos_reject_non_boolean_coverage_complete(
+    factory,
+    coverage_complete,
+) -> None:
+    with pytest.raises(ContractError) as exc_info:
+        factory(coverage_complete=coverage_complete)
+
+    assert exc_info.value.code is ErrorCode.CONTRACT_INVALID
 
 
 @pytest.mark.parametrize(

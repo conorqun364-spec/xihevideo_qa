@@ -56,6 +56,16 @@ def _validate_payload(payload: Mapping[str, Any], fields: frozenset[str]) -> dic
     return dict(payload)
 
 
+def _require_coverage_complete(payload: Mapping[str, Any]) -> bool:
+    value = payload["coverage_complete"]
+    if type(value) is not bool:
+        raise ContractError(
+            ErrorCode.OBSERVATION_INVALID,
+            "evidence coverage_complete must be boolean",
+        )
+    return value
+
+
 class EvidenceFacade:
     def __init__(
         self,
@@ -76,6 +86,7 @@ class EvidenceFacade:
         if "retrieve_causal_evidence" not in context.allowed_tool_names:
             raise ContractError(ErrorCode.CAUSAL_CAPABILITY_UNAVAILABLE, "causal evidence is not allowed")
         payload = _validate_payload(self._causal_provider(request, context), _CAUSAL_FIELDS)
+        provider_coverage_complete = _require_coverage_complete(payload)
         before = tuple(payload["before"])
         target = tuple(payload["target"])
         after = tuple(payload["after"])
@@ -92,7 +103,7 @@ class EvidenceFacade:
         gaps = list(dict.fromkeys(gaps))
         complete = (
             status is ExecutionStatus.SUCCEEDED
-            and bool(payload["coverage_complete"])
+            and provider_coverage_complete
             and bool(before and target and after)
             and not gaps
         )
@@ -120,16 +131,17 @@ class EvidenceFacade:
         if "search_temporal_evidence" not in context.allowed_tool_names:
             raise ContractError(ErrorCode.CAUSAL_CAPABILITY_UNAVAILABLE, "temporal evidence is not allowed")
         payload = _validate_payload(self._temporal_provider(request, context), _TEMPORAL_FIELDS)
+        provider_coverage_complete = _require_coverage_complete(payload)
         status = ExecutionStatus(payload["status"])
         gaps = list(payload["gaps"])
         if status is not ExecutionStatus.SUCCEEDED and not gaps:
             gaps.append(f"provider_status:{status.value}")
-        if not payload["coverage_complete"] and not gaps:
+        if not provider_coverage_complete and not gaps:
             gaps.append("coverage_incomplete")
         gaps = list(dict.fromkeys(gaps))
         coverage_complete = (
             status is ExecutionStatus.SUCCEEDED
-            and bool(payload["coverage_complete"])
+            and provider_coverage_complete
             and not gaps
         )
         if not coverage_complete and status is ExecutionStatus.SUCCEEDED:
@@ -160,7 +172,7 @@ class EvidenceFacade:
         missing: list[str] = []
         if packet.status is not ExecutionStatus.SUCCEEDED:
             missing.append("status_not_succeeded")
-        if not packet.coverage_complete:
+        if packet.coverage_complete is not True:
             missing.append("coverage_incomplete")
         missing.extend(
             name

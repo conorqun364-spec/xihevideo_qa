@@ -54,6 +54,15 @@ def _require_text(name: str, value: str) -> None:
         )
 
 
+def _require_bool(name: str, value: object) -> None:
+    if type(value) is not bool:
+        raise ContractError(
+            ErrorCode.CONTRACT_INVALID,
+            f"{name} must be boolean",
+            details={"field": name},
+        )
+
+
 def _freeze_refs(name: str, values: tuple[str, ...], *, required: bool = True) -> tuple[str, ...]:
     refs = tuple(values)
     if required and not refs:
@@ -330,6 +339,7 @@ class VerificationAggregate:
             _require_text(name, getattr(self, name))
         if not isinstance(self.scope, ScopeContext):
             raise ContractError(ErrorCode.CONTRACT_INVALID, "verification requires typed scope")
+        _require_bool("coverage_complete", self.coverage_complete)
         object.__setattr__(self, "status", ExecutionStatus(self.status))
         object.__setattr__(self, "event_fields", freeze_value(dict(self.event_fields)))
         object.__setattr__(self, "conflicts", _freeze_refs("conflicts", self.conflicts, required=False))
@@ -439,6 +449,7 @@ class CausalEvidencePacket:
         _require_text("query_snapshot_id", self.query_snapshot_id)
         if not isinstance(self.scope, ScopeContext):
             raise ContractError(ErrorCode.CONTRACT_INVALID, "causal packet requires typed scope")
+        _require_bool("coverage_complete", self.coverage_complete)
         object.__setattr__(self, "status", ExecutionStatus(self.status))
         for name in ("before", "target", "after"):
             object.__setattr__(self, name, _freeze_evidence_rows(name, tuple(getattr(self, name))))
@@ -494,6 +505,7 @@ class TemporalEvidenceResult:
         _require_text("query_snapshot_id", self.query_snapshot_id)
         if not isinstance(self.scope, ScopeContext):
             raise ContractError(ErrorCode.CONTRACT_INVALID, "temporal evidence requires typed scope")
+        _require_bool("coverage_complete", self.coverage_complete)
         object.__setattr__(self, "status", ExecutionStatus(self.status))
         object.__setattr__(self, "before", _freeze_evidence_rows("before", tuple(self.before)))
         object.__setattr__(self, "after", _freeze_evidence_rows("after", tuple(self.after)))
@@ -625,8 +637,7 @@ class ProviderLocalizationObservation:
             raise ContractError(ErrorCode.CONTRACT_INVALID, "raw_score must be finite")
         if isinstance(self.dimension, bool) or not isinstance(self.dimension, int) or self.dimension <= 0:
             raise ContractError(ErrorCode.CONTRACT_INVALID, "dimension must be positive")
-        if not isinstance(self.coverage_complete, bool):
-            raise ContractError(ErrorCode.CONTRACT_INVALID, "coverage_complete must be boolean")
+        _require_bool("coverage_complete", self.coverage_complete)
         object.__setattr__(self, "provenance", _freeze_refs("provenance", self.provenance))
 
 
@@ -658,6 +669,7 @@ class LocalizationObservation:
             raise ContractError(ErrorCode.CONTRACT_INVALID, "localization observations require typed scope and span")
         if not math.isfinite(self.raw_score) or not 0.0 <= self.normalized_score <= 1.0:
             raise ContractError(ErrorCode.CONTRACT_INVALID, "localization scores are invalid")
+        _require_bool("coverage_complete", self.coverage_complete)
         object.__setattr__(self, "provenance", _freeze_refs("provenance", self.provenance))
 
 

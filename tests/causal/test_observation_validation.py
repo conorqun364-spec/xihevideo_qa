@@ -10,7 +10,11 @@ from xihevideo_causal_qa.query.causal.observation_validator import (
     validate_causal_observation,
 )
 from xihevideo_causal_qa.runtime.errors import ErrorCode, ExecutionStatus
-from xihevideo_causal_qa.tools.causal.contracts import LocalizationRequest
+from xihevideo_causal_qa.tools.causal.contracts import (
+    CausalEvidencePacket,
+    LocalizationRequest,
+    VerificationAggregate,
+)
 from xihevideo_causal_qa.tools.causal.facade_executor import CausalFacadeExecutor
 from xihevideo_causal_qa.tools.causal.invocation_contracts import FacadeInvocationRequest
 from xihevideo_causal_qa.tools.causal.tool_specs import (
@@ -24,6 +28,47 @@ from xihevideo_causal_qa.tools.registry import (
 )
 
 from tests.causal.test_localization_facade import make_context
+
+
+_NON_SUCCESS_STATUSES = (
+    ExecutionStatus.PARTIAL,
+    ExecutionStatus.NOT_INDEXED,
+    ExecutionStatus.PROVIDER_UNAVAILABLE,
+    ExecutionStatus.FAILED_RETRYABLE,
+    ExecutionStatus.FAILED_TERMINAL,
+)
+
+_PROMOTED_SEMANTICS = (
+    pytest.param({"claim": "confirmed"}, "confirmed", id="confirmed-value"),
+    pytest.param({"event_status": "excluded"}, "excluded", id="excluded-value"),
+    pytest.param({"event_absent": True}, "event_absent", id="event-absent-key"),
+    pytest.param({"coverage_mode": "exhaustive"}, "exhaustive", id="exhaustive-value"),
+    pytest.param(
+        {"searched_complete": True},
+        "searched_complete",
+        id="searched-complete-key",
+    ),
+    pytest.param(
+        {"explicitly_excluded": True},
+        "explicitly_excluded",
+        id="explicitly-excluded-key",
+    ),
+    pytest.param(
+        {"event_absence_proof": "absence-proof-1"},
+        "event_absence_proof",
+        id="absence-proof-key",
+    ),
+)
+
+
+class ObjectObservation:
+    def __init__(self, payload, context) -> None:
+        self.query_snapshot_id = context.snapshot.query_snapshot_id
+        self.scope = context.scope
+        self._payload = payload
+
+    def to_observation(self):
+        return self._payload
 
 
 def valid_localization_observation() -> dict[str, object]:
@@ -286,6 +331,62 @@ def auditable_failure_observation(context, **overrides):
     return payload
 
 
+def auditable_non_success_observation(context, status, **overrides):
+    payload = auditable_failure_observation(context, status=status.value)
+    if status in {
+        ExecutionStatus.PARTIAL,
+        ExecutionStatus.PENDING,
+        ExecutionStatus.RUNNING,
+    }:
+        payload.pop("technical_error")
+    elif status is ExecutionStatus.NOT_INDEXED:
+        payload["technical_error"] = {
+            "error_code": ErrorCode.INDEX_NOT_READY.value,
+            "reason_code": "index_not_ready",
+            "retryable": True,
+        }
+    elif status is ExecutionStatus.FAILED_TERMINAL:
+        payload["technical_error"] = {
+            "error_code": ErrorCode.OBSERVATION_INVALID.value,
+            "reason_code": "provider_contract_invalid",
+            "retryable": False,
+        }
+    payload.update(overrides)
+    return payload
+
+
+def verification_non_success_object(context, status, event_status):
+    return VerificationAggregate(
+        candidate_id="candidate-1",
+        query_snapshot_id=context.snapshot.query_snapshot_id,
+        scope=context.scope,
+        status=status,
+        event_status=event_status,
+        event_fields={"event_type": "machine_stop"},
+        conflicts=(),
+        evidence_refs=("artifact:frame-1",),
+        coverage_complete=False,
+        gaps=("verification_incomplete",),
+        provenance=("verification:test-v1",),
+    )
+
+
+def causal_non_success_object(context, status, evidence_row=None):
+    return CausalEvidencePacket(
+        target_occurrence_id="occurrence-1",
+        query_snapshot_id=context.snapshot.query_snapshot_id,
+        scope=context.scope,
+        status=status,
+        before=(evidence_row or {"event": "warning_light"},),
+        target=({"event": "machine_stop"},),
+        after=({"event": "operator_inspection"},),
+        coverage_complete=False,
+        gaps=("causal_evidence_incomplete",),
+        evidence_refs=("artifact:frame-1",),
+        provenance=("evidence:test-v1",),
+    )
+
+
 def test_complete_auditable_non_success_mapping_is_valid() -> None:
     context = make_context()
 
@@ -296,6 +397,270 @@ def test_complete_auditable_non_success_mapping_is_valid() -> None:
     )
 
     assert validation.valid is True
+
+
+@pytest.mark.parametrize("status", (ExecutionStatus.PENDING, ExecutionStatus.RUNNING))
+def test_nonterminal_mapping_observations_are_rejected(status) -> None:
+    context = make_context()
+    payload = auditable_non_success_observation(context, status)
+
+    validation = validate_causal_observation(
+        resolve_canonical_tool("locate_video_candidates").spec,
+        payload,
+        context,
+    )
+
+    assert validation.valid is False
+    assert "status.terminal" in validation.missing_fields
+
+
+@pytest.mark.parametrize("status", (ExecutionStatus.PENDING, ExecutionStatus.RUNNING))
+def test_nonterminal_object_observations_are_rejected(status) -> None:
+    context = make_context()
+
+    validation = validate_causal_observation(
+        resolve_canonical_tool("retrieve_causal_evidence").spec,
+        causal_non_success_object(context, status),
+        context,
+    )
+
+    assert validation.valid is False
+    assert "status.terminal" in validation.missing_fields
+
+
+@pytest.mark.parametrize("event_status", ("confirmed", "excluded"))
+@pytest.mark.parametrize("status", _NON_SUCCESS_STATUSES)
+def test_non_success_verification_mapping_requires_unresolved(
+    status,
+    event_status,
+) -> None:
+    context = make_context()
+    payload = auditable_non_success_observation(
+        context,
+        status,
+        verification_aggregate={
+            "candidate_id": "candidate-1",
+            "event_status": event_status,
+            "event_fields": {"event_type": "machine_stop"},
+            "conflicts": (),
+        },
+    )
+
+    validation = validate_causal_observation(
+        resolve_canonical_tool("verify_video_candidate").spec,
+        payload,
+        context,
+    )
+
+    assert validation.valid is False
+    assert "verification_aggregate.event_status" in validation.missing_fields
+
+
+@pytest.mark.parametrize("event_status", ("confirmed", "excluded"))
+@pytest.mark.parametrize(
+    "status",
+    (ExecutionStatus.PARTIAL, ExecutionStatus.FAILED_RETRYABLE),
+)
+def test_non_success_verification_object_requires_unresolved(
+    status,
+    event_status,
+) -> None:
+    context = make_context()
+
+    validation = validate_causal_observation(
+        resolve_canonical_tool("verify_video_candidate").spec,
+        verification_non_success_object(context, status, event_status),
+        context,
+    )
+
+    assert validation.valid is False
+    assert "verification_aggregate.event_status" in validation.missing_fields
+
+
+@pytest.mark.parametrize(
+    "status",
+    (ExecutionStatus.PARTIAL, ExecutionStatus.FAILED_RETRYABLE),
+)
+def test_non_success_verification_unresolved_mapping_is_valid(status) -> None:
+    context = make_context()
+    payload = auditable_non_success_observation(
+        context,
+        status,
+        verification_aggregate={
+            "candidate_id": "candidate-1",
+            "event_status": "unresolved",
+            "event_fields": {},
+            "conflicts": (),
+        },
+    )
+
+    validation = validate_causal_observation(
+        resolve_canonical_tool("verify_video_candidate").spec,
+        payload,
+        context,
+    )
+
+    assert validation.valid is True
+
+
+def test_partial_verification_unresolved_object_is_valid() -> None:
+    context = make_context()
+
+    validation = validate_causal_observation(
+        resolve_canonical_tool("verify_video_candidate").spec,
+        verification_non_success_object(
+            context,
+            ExecutionStatus.PARTIAL,
+            "unresolved",
+        ),
+        context,
+    )
+
+    assert validation.valid is True
+
+
+@pytest.mark.parametrize("status", _NON_SUCCESS_STATUSES)
+def test_non_success_sufficiency_mapping_requires_false(status) -> None:
+    context = make_context()
+    payload = auditable_non_success_observation(
+        context,
+        status,
+        sufficient=True,
+        reason_code="causal_evidence_sufficient",
+        evidence_refs=("artifact:frame-1",),
+    )
+    payload.pop("source_refs")
+
+    validation = validate_causal_observation(
+        resolve_canonical_tool("check_causal_sufficiency").spec,
+        payload,
+        context,
+    )
+
+    assert validation.valid is False
+    assert "sufficient" in validation.missing_fields
+
+
+@pytest.mark.parametrize(
+    "status",
+    (ExecutionStatus.PARTIAL, ExecutionStatus.FAILED_RETRYABLE),
+)
+def test_non_success_sufficiency_object_requires_false(status) -> None:
+    context = make_context()
+    payload = auditable_non_success_observation(
+        context,
+        status,
+        sufficient=True,
+        reason_code="causal_evidence_sufficient",
+        evidence_refs=("artifact:frame-1",),
+    )
+    payload.pop("source_refs")
+
+    validation = validate_causal_observation(
+        resolve_canonical_tool("check_causal_sufficiency").spec,
+        ObjectObservation(payload, context),
+        context,
+    )
+
+    assert validation.valid is False
+    assert "sufficient" in validation.missing_fields
+
+
+@pytest.mark.parametrize(
+    "status",
+    (ExecutionStatus.PARTIAL, ExecutionStatus.FAILED_RETRYABLE),
+)
+def test_non_success_sufficiency_false_mapping_is_valid(status) -> None:
+    context = make_context()
+    payload = auditable_non_success_observation(
+        context,
+        status,
+        sufficient=False,
+        reason_code=ErrorCode.CAUSAL_EVIDENCE_INCOMPLETE.value,
+        evidence_refs=("artifact:frame-1",),
+    )
+    payload.pop("source_refs")
+
+    validation = validate_causal_observation(
+        resolve_canonical_tool("check_causal_sufficiency").spec,
+        payload,
+        context,
+    )
+
+    assert validation.valid is True
+
+
+@pytest.mark.parametrize(
+    "status",
+    (ExecutionStatus.PARTIAL, ExecutionStatus.FAILED_RETRYABLE),
+)
+def test_non_success_sufficiency_false_object_is_valid(status) -> None:
+    context = make_context()
+    payload = auditable_non_success_observation(
+        context,
+        status,
+        sufficient=False,
+        reason_code=ErrorCode.CAUSAL_EVIDENCE_INCOMPLETE.value,
+        evidence_refs=("artifact:frame-1",),
+    )
+    payload.pop("source_refs")
+
+    validation = validate_causal_observation(
+        resolve_canonical_tool("check_causal_sufficiency").spec,
+        ObjectObservation(payload, context),
+        context,
+    )
+
+    assert validation.valid is True
+
+
+@pytest.mark.parametrize("semantic_payload,semantic", _PROMOTED_SEMANTICS)
+@pytest.mark.parametrize(
+    "status",
+    (ExecutionStatus.PARTIAL, ExecutionStatus.FAILED_RETRYABLE),
+)
+def test_non_success_mapping_rejects_semantic_promotion(
+    status,
+    semantic_payload,
+    semantic,
+) -> None:
+    context = make_context()
+    payload = auditable_non_success_observation(
+        context,
+        status,
+        provider_semantics=semantic_payload,
+    )
+
+    validation = validate_causal_observation(
+        resolve_canonical_tool("retrieve_causal_evidence").spec,
+        payload,
+        context,
+    )
+
+    assert validation.valid is False
+    assert f"semantic:{semantic}" in validation.forbidden_fields
+
+
+@pytest.mark.parametrize("semantic_payload,semantic", _PROMOTED_SEMANTICS)
+@pytest.mark.parametrize(
+    "status",
+    (ExecutionStatus.PARTIAL, ExecutionStatus.FAILED_RETRYABLE),
+)
+def test_non_success_object_rejects_semantic_promotion(
+    status,
+    semantic_payload,
+    semantic,
+) -> None:
+    context = make_context()
+
+    validation = validate_causal_observation(
+        resolve_canonical_tool("retrieve_causal_evidence").spec,
+        causal_non_success_object(context, status, semantic_payload),
+        context,
+    )
+
+    assert validation.valid is False
+    assert f"semantic:{semantic}" in validation.forbidden_fields
 
 
 @pytest.mark.parametrize("identity_field", ("query_snapshot_id", "scope"))

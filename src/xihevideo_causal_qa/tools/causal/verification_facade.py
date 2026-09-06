@@ -100,9 +100,13 @@ class VerificationFacade:
             except OSError:
                 gaps.append(f"provider_{index}:provider_unavailable")
                 continue
-            payloads.append(
-                (index, _validate_payload(provider_payload, _VERIFICATION_FIELDS))
-            )
+            payload = _validate_payload(provider_payload, _VERIFICATION_FIELDS)
+            if type(payload["coverage_complete"]) is not bool:
+                raise ContractError(
+                    ErrorCode.OBSERVATION_INVALID,
+                    "verification coverage_complete must be boolean",
+                )
+            payloads.append((index, payload))
         if not payloads:
             raise ContractError(ErrorCode.PROVIDER_UNAVAILABLE, "all verification providers are unavailable")
         event_fields: dict[str, Any] = {}
@@ -127,7 +131,7 @@ class VerificationFacade:
             conflicts.update(tuple(payload["conflicts"]))
             evidence_refs.update(tuple(payload["evidence_refs"]))
             provenance.update(tuple(payload["provenance"]))
-            coverage_complete = coverage_complete and bool(payload["coverage_complete"])
+            coverage_complete = coverage_complete and payload["coverage_complete"]
             if not payload["coverage_complete"]:
                 gaps.append(f"provider_{index}:coverage_incomplete")
         coverage_complete = coverage_complete and not gaps

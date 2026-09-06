@@ -37,13 +37,21 @@ _NESTED_FORBIDDEN_FIELDS: dict[CausalRole, frozenset[str]] = {
     CausalRole.SUFFICIENCY: frozenset({"new_candidates", "new_facts", "answer"}),
 }
 
-_AUDITABLE_NON_SUCCESS_STATUSES = frozenset(
+_NONTERMINAL_HANDLER_STATUSES = frozenset(
     {
-        ExecutionStatus.PARTIAL,
-        ExecutionStatus.NOT_INDEXED,
-        ExecutionStatus.PROVIDER_UNAVAILABLE,
-        ExecutionStatus.FAILED_RETRYABLE,
-        ExecutionStatus.FAILED_TERMINAL,
+        ExecutionStatus.PENDING,
+        ExecutionStatus.RUNNING,
+    }
+)
+_NON_SUCCESS_SEMANTIC_TOKENS = frozenset(
+    {
+        "confirmed",
+        "excluded",
+        "event_absent",
+        "event_absence_proof",
+        "exhaustive",
+        "explicitly_excluded",
+        "searched_complete",
     }
 )
 _TECHNICAL_FAILURE_STATUSES = frozenset(
@@ -66,6 +74,24 @@ def _walk_keys(value: Any) -> tuple[str, ...]:
         for item in value:
             keys.extend(_walk_keys(item))
     return tuple(keys)
+
+
+def _walk_semantic_tokens(value: Any) -> tuple[str, ...]:
+    tokens: list[str] = []
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            key_token = str(key).strip().lower()
+            if key_token in _NON_SUCCESS_SEMANTIC_TOKENS:
+                tokens.append(key_token)
+            tokens.extend(_walk_semantic_tokens(item))
+    elif isinstance(value, (tuple, list)):
+        for item in value:
+            tokens.extend(_walk_semantic_tokens(item))
+    elif isinstance(value, str):
+        token = value.strip().lower()
+        if token in _NON_SUCCESS_SEMANTIC_TOKENS:
+            tokens.append(token)
+    return tuple(tokens)
 
 
 def _candidate_search_observation(result: CandidateSearchResult) -> Mapping[str, Any]:
@@ -212,6 +238,19 @@ def _non_success_missing(
     return tuple(missing)
 
 
+def _non_success_role_missing(
+    role: CausalRole,
+    payload: Mapping[str, Any],
+) -> tuple[str, ...]:
+    if role is CausalRole.VERIFICATION:
+        aggregate = payload.get("verification_aggregate")
+        if not isinstance(aggregate, Mapping) or aggregate.get("event_status") != "unresolved":
+            return ("verification_aggregate.event_status",)
+    elif role is CausalRole.SUFFICIENCY and payload.get("sufficient") is not False:
+        return ("sufficient",)
+    return ()
+
+
 def _succeeded_semantic_missing(
     role: CausalRole,
     payload: Mapping[str, Any],
@@ -294,8 +333,15 @@ def validate_causal_observation(
         status = None
     if status is ExecutionStatus.SUCCEEDED:
         missing.extend(_succeeded_semantic_missing(spec.role, payload))
-    elif status in _AUDITABLE_NON_SUCCESS_STATUSES:
+    elif status in _NONTERMINAL_HANDLER_STATUSES:
+        missing.append("status.terminal")
+    elif status is not None:
         missing.extend(_non_success_missing(spec.role, status, payload))
+        missing.extend(_non_success_role_missing(spec.role, payload))
+        forbidden.update(
+            f"semantic:{token}"
+            for token in _walk_semantic_tokens(payload)
+        )
     missing.extend(
         f"identity.{name}"
         for name in _identity_issues(result, payload, context)
