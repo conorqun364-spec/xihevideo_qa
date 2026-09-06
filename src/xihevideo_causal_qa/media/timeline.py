@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
+from fractions import Fraction
 
 from xihevideo_causal_qa.contracts import sha256_digest
 from xihevideo_causal_qa.runtime.errors import ContractError, ErrorCode
@@ -15,6 +17,7 @@ from xihevideo_causal_qa.services.revision_contracts import (
 
 
 TIMELINE_SCHEMA_VERSION = "1.0.0"
+_TIMEBASE_PATTERN = re.compile(r"[0-9]+/[0-9]+")
 
 
 def _require_text(name: str, value: str) -> None:
@@ -24,6 +27,30 @@ def _require_text(name: str, value: str) -> None:
             f"{name} must be a non-empty string",
             details={"field": name},
         )
+
+
+def _normalize_timebase(value: str) -> str:
+    if _TIMEBASE_PATTERN.fullmatch(value) is None:
+        raise ContractError(
+            ErrorCode.CONTRACT_INVALID,
+            "source_timebase must be a positive numerator/denominator fraction",
+            details={"field": "source_timebase"},
+        )
+    try:
+        timebase = Fraction(value)
+    except (ValueError, ZeroDivisionError) as exc:
+        raise ContractError(
+            ErrorCode.CONTRACT_INVALID,
+            "source_timebase must be a positive numerator/denominator fraction",
+            details={"field": "source_timebase"},
+        ) from exc
+    if timebase <= 0:
+        raise ContractError(
+            ErrorCode.CONTRACT_INVALID,
+            "source_timebase must be a positive numerator/denominator fraction",
+            details={"field": "source_timebase"},
+        )
+    return f"{timebase.numerator}/{timebase.denominator}"
 
 
 class MediaRevisionStatus(str, Enum):
@@ -86,6 +113,11 @@ class MediaRevisionRecord:
             "source_timebase",
         ):
             _require_text(name, getattr(self, name))
+        object.__setattr__(
+            self,
+            "source_timebase",
+            _normalize_timebase(self.source_timebase),
+        )
         if (
             isinstance(self.duration_ms, bool)
             or not isinstance(self.duration_ms, int)
@@ -96,7 +128,11 @@ class MediaRevisionRecord:
                 "duration_ms must be a non-negative integer",
                 details={"field": "duration_ms"},
             )
-        if not isinstance(self.created_at, datetime) or self.created_at.tzinfo is None:
+        if (
+            not isinstance(self.created_at, datetime)
+            or self.created_at.tzinfo is None
+            or self.created_at.utcoffset() is None
+        ):
             raise ContractError(
                 ErrorCode.CONTRACT_INVALID,
                 "created_at must be a timezone-aware datetime",

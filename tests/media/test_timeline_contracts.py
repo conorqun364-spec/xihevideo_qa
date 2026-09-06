@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from dataclasses import FrozenInstanceError
+from datetime import datetime, timezone, tzinfo
 from types import SimpleNamespace
 
 import pytest
@@ -45,15 +46,25 @@ def make_policy() -> ProcessingPolicySnapshot:
     )
 
 
-def bind_record(policy: object) -> MediaRevisionRecord:
-    return MediaRevisionRecord.bind(
-        revision=make_revision(),
-        policy=policy,  # type: ignore[arg-type]
-        storage_key="source/video-1/revision-1.mp4",
-        duration_ms=60_000,
-        source_timebase="1/90000",
-        created_at=CREATED_AT,
-    )
+class PseudoAwareTimezone(tzinfo):
+    def utcoffset(self, dt: datetime | None) -> None:
+        return None
+
+
+def bind_record(
+    policy: object | None = None,
+    **overrides: object,
+) -> MediaRevisionRecord:
+    values: dict[str, object] = {
+        "revision": make_revision(),
+        "policy": make_policy() if policy is None else policy,
+        "storage_key": "source/video-1/revision-1.mp4",
+        "duration_ms": 60_000,
+        "source_timebase": "1/90000",
+        "created_at": CREATED_AT,
+    }
+    values.update(overrides)
+    return MediaRevisionRecord.bind(**values)  # type: ignore[arg-type]
 
 
 def test_media_revision_record_requires_phase0_policy_snapshot() -> None:
@@ -105,6 +116,84 @@ def test_media_revision_record_preserves_phase0_policy_identity() -> None:
         "stale",
         "invalid",
     )
+
+
+@pytest.mark.parametrize(
+    "source_timebase",
+    (
+        "",
+        "   ",
+        "abc",
+        "1/0",
+        "0/1",
+        "-1/90000",
+        "1/-90000",
+        "1",
+        "1.0",
+    ),
+)
+def test_media_revision_record_rejects_invalid_source_timebase(
+    source_timebase: str,
+) -> None:
+    with pytest.raises(ContractError) as exc_info:
+        bind_record(source_timebase=source_timebase)
+
+    assert exc_info.value.code is ErrorCode.CONTRACT_INVALID
+    assert exc_info.value.details["field"] == "source_timebase"
+
+
+def test_media_revision_record_normalizes_equivalent_source_timebase() -> None:
+    canonical = bind_record(source_timebase="1/90000")
+    equivalent = bind_record(source_timebase="2/180000")
+
+    assert equivalent.source_timebase == "1/90000"
+    assert equivalent.digest() == canonical.digest()
+
+
+@pytest.mark.parametrize(
+    "created_at",
+    (
+        CREATED_AT.replace(tzinfo=None),
+        CREATED_AT.replace(tzinfo=PseudoAwareTimezone()),
+    ),
+)
+def test_media_revision_record_rejects_non_aware_created_at(
+    created_at: datetime,
+) -> None:
+    with pytest.raises(ContractError) as exc_info:
+        bind_record(created_at=created_at)
+
+    assert exc_info.value.code is ErrorCode.CONTRACT_INVALID
+    assert exc_info.value.details["field"] == "created_at"
+
+
+def test_media_revision_record_is_frozen() -> None:
+    record = bind_record()
+
+    with pytest.raises(FrozenInstanceError):
+        record.storage_key = "source/video-1/revision-2.mp4"  # type: ignore[misc]
+
+
+@pytest.mark.parametrize("storage_key", ("", "   "))
+def test_media_revision_record_rejects_empty_storage_key(storage_key: str) -> None:
+    with pytest.raises(ContractError) as exc_info:
+        bind_record(storage_key=storage_key)
+
+    assert exc_info.value.code is ErrorCode.CONTRACT_INVALID
+    assert exc_info.value.details["field"] == "storage_key"
+
+
+@pytest.mark.parametrize("duration_ms", (-1, 1.5, "60000", True, None))
+def test_media_revision_record_rejects_invalid_duration(duration_ms: object) -> None:
+    with pytest.raises(ContractError) as exc_info:
+        bind_record(duration_ms=duration_ms)
+
+    assert exc_info.value.code is ErrorCode.CONTRACT_INVALID
+    assert exc_info.value.details["field"] == "duration_ms"
+
+
+def test_media_revision_record_allows_zero_duration_for_probe_validation() -> None:
+    assert bind_record(duration_ms=0).duration_ms == 0
 
 
 def test_local_time_span_is_half_open_non_empty_and_not_global() -> None:
