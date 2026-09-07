@@ -5,13 +5,22 @@ from importlib import import_module
 
 import pytest
 
-from xihevideo_causal_qa.query.causal.contracts import CausalPhase, CausalRole
+from xihevideo_causal_qa.query.causal.contracts import (
+    BoundaryPrecision,
+    CausalPhase,
+    CausalRole,
+    OccurrenceVerificationStatus,
+)
 from xihevideo_causal_qa.query.causal.observation_validator import (
+    coerce_causal_observation,
     validate_causal_observation,
 )
-from xihevideo_causal_qa.runtime.errors import ErrorCode, ExecutionStatus
+from xihevideo_causal_qa.runtime.errors import ContractError, ErrorCode, ExecutionStatus
+from xihevideo_causal_qa.services.revision_contracts import GlobalTimeSpan
 from xihevideo_causal_qa.tools.causal.contracts import (
+    BoundaryRefinementResult,
     CausalEvidencePacket,
+    EmbeddingSearchRequest,
     LocalizationRequest,
     VerificationAggregate,
 )
@@ -28,6 +37,10 @@ from xihevideo_causal_qa.tools.registry import (
 )
 
 from tests.causal.test_localization_facade import make_context
+from tests.retrieval.test_embedding_tool_contract import (
+    make_facade as make_embedding_facade,
+)
+from tests.retrieval.test_query_seed_contract import RecordingPort
 
 
 _NON_SUCCESS_STATUSES = (
@@ -69,6 +82,18 @@ class ObjectObservation:
 
     def to_observation(self):
         return self._payload
+
+
+class StatefulObservation:
+    def __init__(self, first, second, context) -> None:
+        self._payloads = iter((first, second))
+        self.calls = 0
+        self.query_snapshot_id = context.snapshot.query_snapshot_id
+        self.scope = context.scope
+
+    def to_observation(self):
+        self.calls += 1
+        return next(self._payloads)
 
 
 def valid_localization_observation() -> dict[str, object]:

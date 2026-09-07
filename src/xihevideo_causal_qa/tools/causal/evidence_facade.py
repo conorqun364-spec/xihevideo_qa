@@ -12,6 +12,7 @@ from xihevideo_causal_qa.tools.causal.contracts import (
     TemporalEvidenceRequest,
     TemporalEvidenceResult,
     TrustedQueryContext,
+    require_facade_status,
 )
 
 
@@ -97,7 +98,7 @@ class EvidenceFacade:
             gaps.append("target_missing")
         if not after and "after_missing" not in gaps:
             gaps.append("after_missing")
-        status = ExecutionStatus(payload["status"])
+        status = require_facade_status(payload["status"])
         if status is not ExecutionStatus.SUCCEEDED and not gaps:
             gaps.append(f"provider_status:{status.value}")
         gaps = list(dict.fromkeys(gaps))
@@ -132,7 +133,7 @@ class EvidenceFacade:
             raise ContractError(ErrorCode.CAUSAL_CAPABILITY_UNAVAILABLE, "temporal evidence is not allowed")
         payload = _validate_payload(self._temporal_provider(request, context), _TEMPORAL_FIELDS)
         provider_coverage_complete = _require_coverage_complete(payload)
-        status = ExecutionStatus(payload["status"])
+        status = require_facade_status(payload["status"])
         gaps = list(payload["gaps"])
         if status is not ExecutionStatus.SUCCEEDED and not gaps:
             gaps.append(f"provider_status:{status.value}")

@@ -3,8 +3,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from xihevideo_causal_qa.contracts import freeze_value
 from xihevideo_causal_qa.query.causal.contracts import (
+    BoundaryPrecision,
     CausalRole,
+    OccurrenceVerificationStatus,
     ObservationValidation,
     validate_tool_observation,
 )
@@ -15,7 +18,7 @@ from xihevideo_causal_qa.services.revision_contracts import (
     validate_revision_scope,
 )
 from xihevideo_causal_qa.tools.base import CanonicalToolSpec
-from xihevideo_causal_qa.tools.causal.contracts import TrustedQueryContext
+from xihevideo_causal_qa.tools.causal.contracts import FACADE_HANDLER_STATUSES, TrustedQueryContext
 
 
 _NESTED_FORBIDDEN_FIELDS: dict[CausalRole, frozenset[str]] = {
@@ -98,6 +101,10 @@ def _candidate_search_observation(result: CandidateSearchResult) -> Mapping[str,
     candidates = tuple(
         {
             "candidate_id": candidate.candidate_id,
+            "scope": candidate.scope,
+            "base_index_revision": candidate.base_index_revision,
+            "index_generations": candidate.index_generations,
+            "adaptive_candidate_policy_id": candidate.adaptive_candidate_policy_id,
             "start_ms": candidate.span.start_ms,
             "end_ms": candidate.span.end_ms,
             "retrieval_score": candidate.retrieval_score,
@@ -126,8 +133,17 @@ def _candidate_search_observation(result: CandidateSearchResult) -> Mapping[str,
         source_refs = tuple(
             f"retrieval-gap:{reason}" for reason in result.gap_reasons
         )
-    coverage_complete = not result.gap_reasons and all(
-        candidate.coverage_complete for candidate in result.candidates
+    if any(type(candidate.coverage_complete) is not bool for candidate in result.candidates):
+        raise ContractError(ErrorCode.OBSERVATION_INVALID, "candidate coverage must be boolean")
+    gaps = tuple(result.gap_reasons) + tuple(
+        f"candidate:{candidate.candidate_id}:coverage_incomplete"
+        for candidate in result.candidates if candidate.coverage_complete is False
+    )
+    for name, status in (("query", result.query_branch_status), ("seed", result.seed_branch_status)):
+        if status not in {"succeeded", "not_requested"}:
+            gaps += (f"{name}_branch:incomplete",)
+    coverage_complete = not gaps and all(
+        candidate.coverage_complete is True for candidate in result.candidates
     )
     status = ExecutionStatus.SUCCEEDED if coverage_complete else ExecutionStatus.PARTIAL
     provenance = tuple(
@@ -142,8 +158,13 @@ def _candidate_search_observation(result: CandidateSearchResult) -> Mapping[str,
         "status": status.value,
         "query_snapshot_id": result.decision.query_snapshot_id,
         "scope": result.decision.scope,
+        "original_query_digest": result.decision.original_query_digest,
+        "span": result.decision.span,
+        "base_index_revision": result.decision.base_index_revision,
+        "index_generations": result.decision.index_generations,
+        "adaptive_candidate_policy_id": result.decision.adaptive_candidate_policy_id,
         "candidates": candidates,
-        "coverage": {"complete": coverage_complete, "gaps": result.gap_reasons},
+        "coverage": {"complete": coverage_complete, "gaps": gaps},
         "provenance": provenance,
         "source_refs": source_refs,
     }
@@ -151,14 +172,14 @@ def _candidate_search_observation(result: CandidateSearchResult) -> Mapping[str,
 
 def coerce_causal_observation(result: object) -> Mapping[str, Any]:
     if isinstance(result, Mapping):
-        return dict(result)
+        return freeze_value(dict(result))
     if isinstance(result, CandidateSearchResult):
-        return _candidate_search_observation(result)
+        return freeze_value(_candidate_search_observation(result))
     converter = getattr(result, "to_observation", None)
     if callable(converter):
         observation = converter()
         if isinstance(observation, Mapping):
-            return dict(observation)
+            return freeze_value(dict(observation))
     raise ContractError(
         ErrorCode.OBSERVATION_INVALID,
         "causal facade results must expose a structured observation",
@@ -171,13 +192,8 @@ def _identity_issues(
     context: TrustedQueryContext,
 ) -> tuple[str, ...]:
     issues: list[str] = []
-    if isinstance(result, Mapping):
-        query_snapshot_id = payload.get("query_snapshot_id")
-        scope = payload.get("scope")
-    else:
-        identity = result.decision if isinstance(result, CandidateSearchResult) else result
-        query_snapshot_id = getattr(identity, "query_snapshot_id", None)
-        scope = getattr(identity, "scope", None)
+    query_snapshot_id = payload.get("query_snapshot_id")
+    scope = payload.get("scope")
     if query_snapshot_id != context.snapshot.query_snapshot_id:
         issues.append("query_snapshot_id")
     if not isinstance(scope, ScopeContext):
@@ -187,6 +203,55 @@ def _identity_issues(
             validate_revision_scope(context.scope, scope)
         except ContractError:
             issues.append("scope")
+    return tuple(issues)
+
+
+def _retrieval_identity_issues(
+    payload: Mapping[str, Any], context: TrustedQueryContext,
+) -> tuple[str, ...]:
+    snapshot = context.snapshot
+    expected = {
+        "original_query_digest": snapshot.original_user_query_digest,
+        "base_index_revision": snapshot.base_index_revision,
+        "index_generations": snapshot.index_generations,
+        "span": snapshot.search_span,
+        "adaptive_candidate_policy_id": snapshot.adaptive_candidate_policy_id,
+    }
+    issues = [f"retrieval.{name}" for name, value in expected.items() if payload.get(name) != value]
+    candidates = payload.get("candidates")
+    if not isinstance(candidates, (tuple, list)):
+        return (*issues, "candidates")
+    ids = set()
+    for candidate in candidates:
+        if not isinstance(candidate, Mapping):
+            issues.append("candidate.schema")
+            continue
+        identity = candidate.get("candidate_id")
+        if not isinstance(identity, str) or not identity or identity in ids:
+            issues.append("candidate.candidate_id")
+        else:
+            ids.add(identity)
+        scope = candidate.get("scope")
+        try:
+            if not isinstance(scope, ScopeContext):
+                raise ValueError("untyped scope")
+            validate_revision_scope(context.scope, scope)
+        except ValueError:
+            issues.append("candidate.scope")
+        for name in ("base_index_revision", "adaptive_candidate_policy_id"):
+            if candidate.get(name) != expected[name]:
+                issues.append(f"candidate.{name}")
+        generations = candidate.get("index_generations")
+        if (not isinstance(generations, (tuple, list)) or not generations
+                or any(item not in snapshot.index_generations for item in generations)):
+            issues.append("candidate.index_generations")
+        start, end = candidate.get("start_ms"), candidate.get("end_ms")
+        if (type(start) is not int or type(end) is not int
+                or not snapshot.search_span.start_ms <= start < end <= snapshot.search_span.end_ms):
+            issues.append("candidate.span")
+        complete = candidate.get("coverage_complete")
+        if type(complete) is not bool or (payload.get("status") == "succeeded" and complete is not True):
+            issues.append("candidate.coverage_complete")
     return tuple(issues)
 
 
@@ -235,6 +300,22 @@ def _non_success_missing(
                 missing.append("technical_error.reason_code")
             if not isinstance(technical_error.get("retryable"), bool):
                 missing.append("technical_error.retryable")
+            code = technical_error.get("error_code")
+            retryable = technical_error.get("retryable")
+            if status in {ExecutionStatus.FAILED_RETRYABLE, ExecutionStatus.PROVIDER_UNAVAILABLE}:
+                if code not in {ErrorCode.PROVIDER_UNAVAILABLE.value, ErrorCode.LOCALIZATION_UNAVAILABLE.value}:
+                    missing.append("technical_error.status")
+                if status is ExecutionStatus.FAILED_RETRYABLE and retryable is not True:
+                    missing.append("technical_error.retryable")
+            elif status is ExecutionStatus.NOT_INDEXED:
+                if code != ErrorCode.INDEX_NOT_READY.value or retryable is not True:
+                    missing.append("technical_error.status")
+            elif retryable is not False or code in {
+                ErrorCode.PROVIDER_UNAVAILABLE.value, ErrorCode.LOCALIZATION_UNAVAILABLE.value,
+                ErrorCode.INDEX_NOT_READY.value, ErrorCode.CANCELLED.value, ErrorCode.ORPHANED.value,
+                ErrorCode.BUDGET_EXHAUSTED.value, ErrorCode.DEADLINE_EXCEEDED.value,
+            }:
+                missing.append("technical_error.status")
     return tuple(missing)
 
 
@@ -248,6 +329,10 @@ def _non_success_role_missing(
             return ("verification_aggregate.event_status",)
     elif role is CausalRole.SUFFICIENCY and payload.get("sufficient") is not False:
         return ("sufficient",)
+    elif role is CausalRole.BOUNDARY_REFINEMENT:
+        boundary = payload.get("boundary_refinement")
+        if not isinstance(boundary, Mapping) or boundary.get("precision") != BoundaryPrecision.COARSE.value:
+            return ("boundary_refinement.precision",)
     return ()
 
 
@@ -279,7 +364,7 @@ def _succeeded_semantic_missing(
         else:
             if not aggregate.get("candidate_id"):
                 missing.append("verification_aggregate.candidate_id")
-            if not aggregate.get("event_status"):
+            if aggregate.get("event_status") not in {item.value for item in OccurrenceVerificationStatus}:
                 missing.append("verification_aggregate.event_status")
     elif role is CausalRole.BOUNDARY_REFINEMENT:
         boundary = payload.get("boundary_refinement")
@@ -342,6 +427,10 @@ def validate_causal_observation(
             f"semantic:{token}"
             for token in _walk_semantic_tokens(payload)
         )
+    if status not in FACADE_HANDLER_STATUSES:
+        missing.append("status.handler_owned")
+    if spec.role is CausalRole.RETRIEVAL and status in {ExecutionStatus.SUCCEEDED, ExecutionStatus.PARTIAL}:
+        missing.extend(_retrieval_identity_issues(payload, context))
     missing.extend(
         f"identity.{name}"
         for name in _identity_issues(result, payload, context)
@@ -358,4 +447,18 @@ def validate_causal_observation(
     )
 
 
-__all__ = ["coerce_causal_observation", "validate_causal_observation"]
+def validate_failure_observation(payload: Mapping[str, Any], context: TrustedQueryContext) -> None:
+    """Validate executor-generated diagnostics without granting evidence authority."""
+    status = ExecutionStatus(payload.get("status"))
+    invalid = (
+        status not in _TECHNICAL_FAILURE_STATUSES
+        or _non_success_missing(CausalRole.LOCALIZATION, status, payload)
+        or _identity_issues(payload, payload, context)
+        or _walk_semantic_tokens(payload)
+        or {"answer", "final_answer", "causal_edge"}.intersection(_walk_keys(payload))
+    )
+    if invalid:
+        raise ContractError(ErrorCode.OBSERVATION_INVALID, "invalid executor failure diagnostics")
+
+
+__all__ = ["coerce_causal_observation", "validate_causal_observation", "validate_failure_observation"]

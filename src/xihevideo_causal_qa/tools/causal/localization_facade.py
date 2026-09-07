@@ -4,6 +4,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Iterable
 
+from xihevideo_causal_qa.contracts import sha256_digest
 from xihevideo_causal_qa.runtime.errors import ContractError, ErrorCode, ExecutionStatus
 from xihevideo_causal_qa.tools.causal.adapters.base import MappingLocalizationAdapter
 from xihevideo_causal_qa.tools.causal.contracts import (
@@ -150,8 +151,16 @@ class LocalizationFacade:
         final_observations: list[LocalizationObservation] = []
         seeds = []
         for provider_observation, normalized_score in ranked:
+            source_id = "locator-source-" + sha256_digest((
+                provider_observation.provider_id,
+                provider_observation.locator_role,
+                provider_observation.source_observation_id,
+            )).split(":", 1)[1]
+            source_provenance = (*provider_observation.provenance,
+                                 f"provider:{provider_observation.provider_id}",
+                                 f"provider-source:{provider_observation.source_observation_id}")
             receipt = context.localization_observation_authority.issue_receipt(
-                source_observation_id=provider_observation.source_observation_id,
+                source_observation_id=source_id,
                 span=provider_observation.span,
                 channel=provider_observation.channel,
                 model_id=provider_observation.model_id,
@@ -163,12 +172,12 @@ class LocalizationFacade:
                 index_generation=provider_observation.index_generation,
                 quality_score=normalized_score,
                 coverage_complete=provider_observation.coverage_complete,
-                provenance=provider_observation.provenance,
+                provenance=source_provenance,
             )
             seed = context.localization_seed_authority.issue_seed(receipt)
             final_observations.append(
                 LocalizationObservation(
-                    source_observation_id=provider_observation.source_observation_id,
+                    source_observation_id=source_id,
                     locator_role=provider_observation.locator_role,
                     scope=context.scope,
                     span=provider_observation.span,
@@ -179,26 +188,25 @@ class LocalizationFacade:
                     coverage_complete=provider_observation.coverage_complete,
                     source_checksum=provider_observation.source_checksum,
                     receipt_id=receipt.receipt_id,
-                    provenance=provider_observation.provenance,
+                    provenance=source_provenance,
                 )
             )
             seeds.append(seed)
 
         order = {role: index for index, role in enumerate(LOCATOR_ROLE_ORDER)}
-        final_observations.sort(
-            key=lambda item: (
-                order.get(item.locator_role, len(order)),
-                item.span.start_ms,
-                item.source_observation_id,
+        paired = sorted(
+            zip(final_observations, seeds),
+            key=lambda pair: (
+                order.get(pair[0].locator_role, len(order)),
+                pair[0].span.start_ms,
+                pair[0].source_observation_id,
             )
         )
-        seeds_by_observation = {
-            seed.source_observation_id: seed for seed in seeds
-        }
-        sorted_seeds = tuple(
-            seeds_by_observation[item.source_observation_id]
-            for item in final_observations
-        )
+        final_observations = [pair[0] for pair in paired]
+        sorted_seeds = tuple(pair[1] for pair in paired)
+        if (len({seed.retrieval_seed_id for seed in sorted_seeds}) != len(sorted_seeds)
+                or len({item.source_observation_id for item in final_observations}) != len(final_observations)):
+            raise ContractError(ErrorCode.OBSERVATION_INVALID, "duplicate localization seed identity")
         gaps.sort(key=lambda gap: (order.get(gap.locator_role, len(order)), gap.provider_id))
         if final_observations:
             status = ExecutionStatus.PARTIAL if gaps else ExecutionStatus.SUCCEEDED

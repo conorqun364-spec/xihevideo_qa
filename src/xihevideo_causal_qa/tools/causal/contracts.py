@@ -9,6 +9,7 @@ from xihevideo_causal_qa.contracts import freeze_value
 from xihevideo_causal_qa.contracts.authority_root import Phase0AuthorityRoot
 from xihevideo_causal_qa.query.causal.contracts import (
     BoundaryPrecision,
+    OccurrenceVerificationStatus,
     QuerySnapshot,
     resolve_canonical_tool_name,
 )
@@ -24,6 +25,23 @@ from xihevideo_causal_qa.runtime.errors import (
 )
 from xihevideo_causal_qa.services.revision_contracts import GlobalTimeSpan, ScopeContext
 from xihevideo_causal_qa.tools.base import CanonicalToolSpec
+
+
+FACADE_HANDLER_STATUSES = frozenset({
+    ExecutionStatus.SUCCEEDED, ExecutionStatus.PARTIAL,
+    ExecutionStatus.NOT_INDEXED, ExecutionStatus.PROVIDER_UNAVAILABLE,
+    ExecutionStatus.FAILED_RETRYABLE, ExecutionStatus.FAILED_TERMINAL,
+})
+
+
+def require_facade_status(value) -> ExecutionStatus:
+    try:
+        status = ExecutionStatus(value)
+    except (TypeError, ValueError) as exc:
+        raise ContractError(ErrorCode.OBSERVATION_INVALID, "unknown facade status") from exc
+    if status not in FACADE_HANDLER_STATUSES:
+        raise ContractError(ErrorCode.OBSERVATION_INVALID, "handler cannot claim runtime lifecycle state")
+    return status
 
 
 @dataclass(frozen=True, slots=True)
@@ -341,6 +359,11 @@ class VerificationAggregate:
             raise ContractError(ErrorCode.CONTRACT_INVALID, "verification requires typed scope")
         _require_bool("coverage_complete", self.coverage_complete)
         object.__setattr__(self, "status", ExecutionStatus(self.status))
+        try:
+            event_status = OccurrenceVerificationStatus(self.event_status)
+        except (TypeError, ValueError) as exc:
+            raise ContractError(ErrorCode.OBSERVATION_INVALID, "unknown occurrence verification status") from exc
+        object.__setattr__(self, "event_status", event_status.value)
         object.__setattr__(self, "event_fields", freeze_value(dict(self.event_fields)))
         object.__setattr__(self, "conflicts", _freeze_refs("conflicts", self.conflicts, required=False))
         object.__setattr__(self, "evidence_refs", _freeze_refs("evidence_refs", self.evidence_refs))
@@ -394,6 +417,8 @@ class BoundaryRefinementResult:
             raise ContractError(ErrorCode.CONTRACT_INVALID, "boundary result requires typed scope and span")
         object.__setattr__(self, "status", ExecutionStatus(self.status))
         object.__setattr__(self, "precision", BoundaryPrecision(self.precision))
+        if self.status is not ExecutionStatus.SUCCEEDED and self.precision is not BoundaryPrecision.COARSE:
+            raise ContractError(ErrorCode.OBSERVATION_INVALID, "non-success boundary must remain coarse")
         object.__setattr__(self, "evidence_refs", _freeze_refs("evidence_refs", self.evidence_refs))
         object.__setattr__(self, "provenance", _freeze_refs("provenance", self.provenance))
 

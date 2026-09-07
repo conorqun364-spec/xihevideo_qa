@@ -4,9 +4,11 @@ from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
+from xihevideo_causal_qa.query.causal.contracts import CausalRole
 from xihevideo_causal_qa.query.causal.observation_validator import (
     coerce_causal_observation,
     validate_causal_observation,
+    validate_failure_observation,
 )
 from xihevideo_causal_qa.runtime.errors import (
     CausalQAError,
@@ -153,7 +155,7 @@ class CausalFacadeExecutor:
             observation = coerce_causal_observation(result)
             validation = validate_causal_observation(
                 registration.spec,
-                result,
+                observation,
                 self._trusted_context,
             )
             if not validation.valid:
@@ -165,12 +167,18 @@ class CausalFacadeExecutor:
                         "forbidden_fields": validation.forbidden_fields,
                     },
                 )
+            status = ExecutionStatus(observation["status"])
+            error_code = None
+            if status is ExecutionStatus.PARTIAL:
+                error_code = ErrorCode.CAUSAL_EVIDENCE_INCOMPLETE
+            elif status is not ExecutionStatus.SUCCEEDED:
+                error_code = ErrorCode(observation["technical_error"]["error_code"])
             return self._outcome(
                 request=request,
                 started_at=started_at,
-                status=ExecutionStatus.SUCCEEDED,
+                status=status,
                 observation=self._audited_observation(observation, request),
-                error_code=None,
+                error_code=error_code,
                 canonical_name=registration.spec.canonical_name,
             )
         except CausalQAError as exc:
@@ -300,23 +308,19 @@ class CausalFacadeExecutor:
         error_code: ErrorCode,
         details: Mapping[str, Any],
     ) -> Mapping[str, Any]:
-        resolved_details = dict(details)
-        reason_code = resolved_details.get("reason_code")
-        if not isinstance(reason_code, str) or not reason_code.strip():
+        # Provider diagnostics are untrusted; only closed audit codes cross this boundary.
+        reason_code = details.get("reason_code")
+        if not isinstance(reason_code, str) or reason_code not in {"health_snapshot_expired", "provider_version_mismatch", "provider_transport_failed"}:
             reason_code = error_code.value
-        reasons = resolved_details.get("reasons")
-        if isinstance(reasons, (tuple, list)) and reasons:
-            gaps = tuple(str(reason) for reason in reasons)
-        else:
-            gaps = (reason_code,)
+        gaps = (reason_code,)
         retryable = status in {
             ExecutionStatus.FAILED_RETRYABLE,
             ExecutionStatus.NOT_INDEXED,
         }
-        return {
+        observation = {
             "status": status.value,
-            "query_snapshot_id": request.query_snapshot_id,
-            "scope": request.scope,
+            "query_snapshot_id": self._trusted_context.snapshot.query_snapshot_id,
+            "scope": self._trusted_context.scope,
             "health_snapshot_id": self._pool.health_snapshot_id,
             "coverage": {"complete": False, "gaps": gaps},
             "provenance": (
@@ -331,8 +335,20 @@ class CausalFacadeExecutor:
                 "reason_code": reason_code,
                 "retryable": retryable,
             },
-            "details": resolved_details,
         }
+        try:
+            role = self._pool.resolve(request.canonical_tool_name).spec.role
+        except ContractError:
+            role = None
+        if role is CausalRole.VERIFICATION:
+            observation["verification_aggregate"] = {"event_status": "unresolved"}
+        elif role is CausalRole.BOUNDARY_REFINEMENT:
+            observation["boundary_refinement"] = {"precision": "coarse"}
+        elif role is CausalRole.SUFFICIENCY:
+            observation["sufficient"] = False
+            observation["evidence_refs"] = observation["source_refs"]
+        validate_failure_observation(observation, self._trusted_context)
+        return observation
 
     def _outcome(
         self,

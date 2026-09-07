@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-from xihevideo_causal_qa.query.causal.contracts import BoundaryPrecision
+from xihevideo_causal_qa.query.causal.contracts import BoundaryPrecision, OccurrenceVerificationStatus
 from xihevideo_causal_qa.runtime.errors import (
     CausalQAError,
     ContractError,
@@ -17,6 +17,7 @@ from xihevideo_causal_qa.tools.causal.contracts import (
     CandidateVerificationRequest,
     TrustedQueryContext,
     VerificationAggregate,
+    require_facade_status,
 )
 
 
@@ -101,6 +102,10 @@ class VerificationFacade:
                 gaps.append(f"provider_{index}:provider_unavailable")
                 continue
             payload = _validate_payload(provider_payload, _VERIFICATION_FIELDS)
+            try:
+                payload["event_status"] = OccurrenceVerificationStatus(payload["event_status"]).value
+            except (TypeError, ValueError) as exc:
+                raise ContractError(ErrorCode.OBSERVATION_INVALID, "unknown occurrence verification status") from exc
             if type(payload["coverage_complete"]) is not bool:
                 raise ContractError(
                     ErrorCode.OBSERVATION_INVALID,
@@ -117,7 +122,7 @@ class VerificationFacade:
         coverage_complete = not gaps
         partial = bool(gaps)
         for index, payload in payloads:
-            status = ExecutionStatus(payload["status"])
+            status = require_facade_status(payload["status"])
             partial = partial or status is not ExecutionStatus.SUCCEEDED
             if status is not ExecutionStatus.SUCCEEDED:
                 gaps.append(f"provider_{index}:status_{status.value}")
@@ -172,7 +177,7 @@ class VerificationFacade:
             candidate_id=request.candidate_id,
             query_snapshot_id=context.snapshot.query_snapshot_id,
             scope=context.scope,
-            status=ExecutionStatus(payload["status"]),
+            status=require_facade_status(payload["status"]),
             span=span,
             precision=BoundaryPrecision(payload["precision"]),
             evidence_refs=tuple(payload["evidence_refs"]),
