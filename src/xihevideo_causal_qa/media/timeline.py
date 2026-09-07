@@ -7,16 +7,19 @@ from enum import Enum
 from fractions import Fraction
 
 from xihevideo_causal_qa.contracts import sha256_digest
+from xihevideo_causal_qa.media.ffprobe_timestamps import RawTimestamp
 from xihevideo_causal_qa.runtime.errors import ContractError, ErrorCode
 from xihevideo_causal_qa.services.revision_contracts import (
+    GlobalTimeSpan,
     OriginalVideoRevision,
     ProcessingPolicySnapshot,
     RevisionMismatchError,
     TimeBasis,
 )
+from xihevideo_causal_qa.storage.artifact_contracts import ArtifactRef
 
 
-TIMELINE_SCHEMA_VERSION = "1.0.0"
+TIMELINE_SCHEMA_VERSION = "1.1.0"
 _TIMEBASE_PATTERN = re.compile(r"[0-9]+/[0-9]+")
 
 
@@ -248,6 +251,124 @@ class TimelineContext:
         return sha256_digest(self)
 
 
+@dataclass(frozen=True, slots=True)
+class TimestampPair:
+    """Corresponding observed local/source PTS, with a measured error bound."""
+
+    local: RawTimestamp
+    original: RawTimestamp
+    source_checksum: str
+    mapping_error_ms: Fraction = Fraction(0)
+
+
+@dataclass(frozen=True, slots=True)
+class PtsMappingRow:
+    local_pts: int
+    local_timebase: str
+    original_pts: int
+    source_timebase: str
+    source_checksum: str
+    local_ms: Fraction
+    global_ms: Fraction
+    requested_start_ms: int
+    actual_first_decode_pts_ms: Fraction
+    mapping_error_ms: Fraction
+    timestamp_mapping_version: str
+    mapping_status: str
+    is_boundary: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class OriginalPtsMapping:
+    revision: OriginalVideoRevision
+    policy: ProcessingPolicySnapshot | None
+    timestamps: tuple[TimestampPair, ...]
+    rows: tuple[PtsMappingRow, ...]
+    source_origin_ms: Fraction
+    requested_start_ms: int
+    timestamp_order: str
+    timestamp_mapping_version: str
+    mapping_status: str
+    failure_reasons: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        for name in ("timestamps", "rows", "failure_reasons"):
+            object.__setattr__(self, name, tuple(getattr(self, name)))
+
+    @property
+    def timeline_origin_ms(self) -> Fraction:
+        return self.rows[0].global_ms if self.rows else Fraction(0)
+
+    @property
+    def actual_first_decode_pts_ms(self) -> Fraction:
+        return self.rows[0].actual_first_decode_pts_ms if self.rows else Fraction(0)
+
+
+@dataclass(frozen=True, slots=True)
+class MappingValidation:
+    valid: bool
+    mapping_status: str
+    max_error_ms: Fraction
+    reasons: tuple[str, ...]
+    timestamp_mapping_version: str
+
+    @property
+    def publishable(self) -> bool:
+        return self.valid
+
+    @property
+    def error_code(self) -> ErrorCode | None:
+        return None if self.valid else ErrorCode.MAPPING_INVALID
+
+
+@dataclass(frozen=True, slots=True)
+class MappedRange:
+    local_range: LocalTimeSpan
+    global_range: GlobalTimeSpan
+    exact_start_ms: Fraction
+    exact_end_ms: Fraction
+    mapping_error_ms: Fraction
+    timestamp_mapping_version: str
+
+
+@dataclass(frozen=True, slots=True)
+class PhysicalSegment:
+    """Shared media cache metadata; persistence/GC belongs to Task 3A.5."""
+
+    physical_segment_id: str
+    artifact: ArtifactRef
+    requested_range: GlobalTimeSpan
+    actual_range: GlobalTimeSpan
+    timeline_origin_ms: Fraction
+    source_timebase: str
+    timestamp_mapping_version: str
+    policy_config_hash: str
+    content_hash: str
+    provenance: tuple[str, ...]
+    ref_count: int = 0
+    expires_at: datetime | None = None
+    cache_status: str = "ready"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "provenance", tuple(self.provenance))
+
+
+@dataclass(frozen=True, slots=True)
+class AnalysisWindowMapping:
+    physical_segment_id: str
+    context: TimelineContext
+    local_range: LocalTimeSpan
+    global_range: GlobalTimeSpan
+    timestamp_mapping_version: str
+    policy_config_hash: str
+
+    def require_fresh(self, mapping: OriginalPtsMapping) -> None:
+        # Import locally to keep timeline DTOs independent of mapper initialization.
+        from xihevideo_causal_qa.media.pts_mapping import require_mapping_dependency
+
+        require_mapping_dependency(self, mapping)
+
+
 TIMELINE_SCHEMA_DIGEST = sha256_digest(
     {
         "version": TIMELINE_SCHEMA_VERSION,
@@ -269,16 +390,31 @@ TIMELINE_SCHEMA_DIGEST = sha256_digest(
                 "source_checksum",
                 "timeline_version",
             ),
+            **{
+                cls.__name__: tuple(cls.__dataclass_fields__)
+                for cls in (
+                    TimestampPair, PtsMappingRow, OriginalPtsMapping,
+                    MappingValidation, MappedRange, PhysicalSegment,
+                    AnalysisWindowMapping,
+                )
+            },
         },
     }
 )
 
 
 __all__ = [
+    "AnalysisWindowMapping",
     "LocalTimeSpan",
     "MediaRevisionRecord",
     "MediaRevisionStatus",
+    "MappedRange",
+    "MappingValidation",
+    "OriginalPtsMapping",
+    "PhysicalSegment",
+    "PtsMappingRow",
     "TIMELINE_SCHEMA_DIGEST",
     "TIMELINE_SCHEMA_VERSION",
     "TimelineContext",
+    "TimestampPair",
 ]

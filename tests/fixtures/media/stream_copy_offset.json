@@ -1,0 +1,9 @@
+{
+  "time_base": "1/90000",
+  "local_pts": [0, 360000, 630000, 900000],
+  "original_pts": [16156800, 16516800, 16786800, 17056800],
+  "durations": [360000, 270000, 270000, 3600],
+  "requested_start_ms": 180000,
+  "actual_first_decode_pts_ms": 179520,
+  "expected_range": [183520, 186520]
+}

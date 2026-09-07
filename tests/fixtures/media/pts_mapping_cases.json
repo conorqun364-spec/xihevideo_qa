@@ -1,0 +1,29 @@
+{
+  "cfr": {
+    "time_base": "1/90000",
+    "pts": [0, 3003, 6006, 9009],
+    "durations": [3003, 3003, 3003, 3003]
+  },
+  "vfr": {
+    "time_base": "1/90000",
+    "pts": [0, 3003, 9009, 12012],
+    "durations": [3003, 6006, 3003, 3003]
+  },
+  "b_frames": {
+    "time_base": "1/1000",
+    "pts": [0, 120, 40, 80, 160],
+    "durations": [40, 40, 40, 40, 40]
+  },
+  "nonmonotonic": {
+    "time_base": "1/1000",
+    "local_pts": [0, 40, 80],
+    "original_pts": [0, 80, 40],
+    "durations": [40, 40, 40]
+  },
+  "paired_vfr": {
+    "time_base": "1/1000",
+    "local_pts": [0, 40, 100, 160],
+    "original_pts": [1000, 1050, 1140, 1200],
+    "durations": [40, 60, 60, 40]
+  }
+}
