@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from importlib import import_module
 from inspect import signature
+from types import SimpleNamespace
 
 import pytest
 
@@ -20,6 +21,10 @@ from xihevideo_causal_qa.services.causal_capability_health import (
     preflight_causal_capabilities,
 )
 from xihevideo_causal_qa.tools.causal.contracts import CausalEvidencePacket
+from xihevideo_causal_qa.tools.causal.composition import (
+    CausalToolComposition,
+    PRODUCTION_CAUSAL_COMPOSITION,
+)
 from xihevideo_causal_qa.tools.causal.facade_executor import CausalFacadeExecutor
 from xihevideo_causal_qa.tools.causal.invocation_contracts import FacadeInvocationRequest
 from xihevideo_causal_qa.tools.causal.tool_specs import (
@@ -82,7 +87,7 @@ def assemble(context: ToolUseContext, *, composition=None):
     return assemble_causal_tool_pool(
         context,
         health_report=health_report(context),
-        composition=composition,
+        composition=composition or configured_composition(),
         now=NOW,
     )
 
@@ -181,9 +186,28 @@ class RecordingFacadeSet:
                 "source_refs": ("receipt-1",),
             }
         if name in {"search_video_embeddings", "expand_similar_occurrences"}:
+            snapshot = context.snapshot
             return {
                 **common,
-                "candidates": ({"candidate_id": "candidate-1"},),
+                "original_query_digest": snapshot.original_user_query_digest,
+                "span": snapshot.search_span,
+                "base_index_revision": snapshot.base_index_revision,
+                "index_generations": snapshot.index_generations,
+                "adaptive_candidate_policy_id": snapshot.adaptive_candidate_policy_id,
+                "candidates": (
+                    {
+                        "candidate_id": "candidate-1",
+                        "scope": context.scope,
+                        "base_index_revision": snapshot.base_index_revision,
+                        "index_generations": snapshot.index_generations,
+                        "adaptive_candidate_policy_id": snapshot.adaptive_candidate_policy_id,
+                        "start_ms": snapshot.search_span.start_ms,
+                        "end_ms": snapshot.search_span.end_ms,
+                        "retrieval_score": 0.9,
+                        "coverage_complete": True,
+                        "truncation_status": "complete",
+                    },
+                ),
                 "coverage": {"complete": True, "gaps": ()},
                 "provenance": ("fixture:retrieval",),
                 "source_refs": ("embedding-contract-1",),
@@ -255,15 +279,195 @@ class RecordingFacadeSet:
         return self._result("check_causal_sufficiency", context)
 
 
-def test_production_registry_assembles_all_canonical_facade_handlers() -> None:
-    pool = assemble(healthy_context())
+def configured_composition(*, facades=None) -> CausalToolComposition:
+    resolved = facades or RecordingFacadeSet()
+    return CausalToolComposition.create(
+        localization_facade=resolved,
+        embedding_facade=resolved,
+        verification_facade=resolved,
+        evidence_facade=resolved,
+    )
+
+
+def _zero_parameter_handler():
+    return None
+
+
+def _one_parameter_handler(request):
+    return request
+
+
+def _three_parameter_handler(request, context, extra):
+    return request, context, extra
+
+
+def _optional_third_parameter_handler(request, context, extra=None):
+    return request, context, extra
+
+
+def _keyword_only_handler(*, request, context):
+    return request, context
+
+
+def _varargs_handler(*args):
+    return args
+
+
+def _kwargs_handler(**kwargs):
+    return kwargs
+
+
+def _extra_varargs_handler(request, context, *args):
+    return request, context, args
+
+
+def _extra_kwargs_handler(request, context, **kwargs):
+    return request, context, kwargs
+
+
+def _default_context_handler(request, context=None):
+    return request, context
+
+
+def test_production_registry_marks_default_unconfigured_handlers_unavailable() -> None:
+    context = healthy_context()
+    report = health_report(context)
+    pool = assemble_causal_tool_pool(
+        context,
+        health_report=report,
+        now=NOW,
+    )
 
     assert pool.canonical_names == tuple(spec.canonical_name for spec in CAUSAL_TOOL_SPECS)
     assert set(PRODUCTION_CAUSAL_HANDLERS) == set(pool.canonical_names)
     for registration in pool.registrations:
         assert registration.handler is PRODUCTION_CAUSAL_HANDLERS[registration.spec.canonical_name]
         assert registration.handler.__module__.startswith("xihevideo_causal_qa.tools.causal")
-        assert registration.available is True
+        if registration.spec.canonical_name == "check_causal_sufficiency":
+            assert registration.available is True
+        else:
+            assert registration.available is False
+            assert registration.health.status is ToolHealthStatus.FAILED
+            assert registration.health.reason_code == "provider_not_configured"
+
+
+def test_causal_tool_composition_cannot_be_constructed_with_raw_handlers() -> None:
+    with pytest.raises(ContractError) as exc_info:
+        CausalToolComposition(handlers=PRODUCTION_CAUSAL_HANDLERS)
+
+    assert exc_info.value.code is ErrorCode.CONTRACT_INVALID
+
+
+@pytest.mark.parametrize(
+    "handler",
+    (
+        _zero_parameter_handler,
+        _one_parameter_handler,
+        _three_parameter_handler,
+        _optional_third_parameter_handler,
+        _keyword_only_handler,
+        _varargs_handler,
+        _kwargs_handler,
+        _extra_varargs_handler,
+        _extra_kwargs_handler,
+        _default_context_handler,
+    ),
+    ids=(
+        "zero-parameters",
+        "one-parameter",
+        "three-parameters",
+        "optional-third-parameter",
+        "keyword-only",
+        "varargs-only",
+        "kwargs-only",
+        "extra-varargs",
+        "extra-kwargs",
+        "default-context",
+    ),
+)
+def test_composition_rejects_handlers_without_exact_two_positional_parameters(
+    handler,
+) -> None:
+    facade = SimpleNamespace(locate_video_candidates=handler)
+
+    with pytest.raises(ContractError) as exc_info:
+        CausalToolComposition.create(localization_facade=facade)
+
+    assert exc_info.value.code is ErrorCode.CONTRACT_INVALID
+
+
+def test_composition_carries_provider_identity_and_version_from_bound_facade() -> None:
+    facades = RecordingFacadeSet()
+    facades.provider_identity = "fixture:causal-provider"
+    facades.provider_version = "fixture-provider-v2"
+    composition = configured_composition(facades=facades)
+
+    assert set(composition.provider_identities) == {
+        spec.canonical_name for spec in CAUSAL_TOOL_SPECS
+    }
+    assert set(composition.provider_versions) == set(composition.provider_identities)
+    assert set(composition.provider_identities.values()) == {
+        "fixture:causal-provider"
+    }
+    assert set(composition.provider_versions.values()) == {"fixture-provider-v2"}
+
+
+@pytest.mark.parametrize(
+    ("metadata_field", "expected_reason"),
+    (
+        ("provider_identity", "handler_provider_identity_mismatch"),
+        ("provider_version", "handler_provider_version_mismatch"),
+    ),
+)
+def test_registry_rejects_health_metadata_not_bound_to_actual_handlers(
+    metadata_field: str,
+    expected_reason: str,
+) -> None:
+    facades = RecordingFacadeSet()
+    setattr(facades, metadata_field, f"fixture:mismatched-{metadata_field}")
+    composition = configured_composition(facades=facades)
+    context = healthy_context()
+
+    with pytest.raises(ContractError) as exc_info:
+        assemble_causal_tool_pool(
+            context,
+            health_report=health_report(context),
+            composition=composition,
+            now=NOW,
+        )
+
+    assert exc_info.value.code is ErrorCode.CAUSAL_CAPABILITY_UNAVAILABLE
+    assert exc_info.value.details["reason_code"] == expected_reason
+
+
+def test_registry_accepts_health_metadata_issued_for_the_bound_handlers() -> None:
+    facades = RecordingFacadeSet()
+    facades.provider_identity = "fixture:causal-provider"
+    facades.provider_version = "fixture-provider-v2"
+    composition = configured_composition(facades=facades)
+    names = frozenset(spec.canonical_name for spec in CAUSAL_TOOL_SPECS)
+    context = ToolUseContext(
+        allowed_tool_names=names,
+        denied_tool_names=frozenset(),
+        health_by_tool={
+            name: ToolHealth.healthy(
+                composition.provider_versions[name],
+                provider_identity=composition.provider_identities[name],
+            )
+            for name in names
+        },
+    )
+
+    pool = assemble_causal_tool_pool(
+        context,
+        health_report=health_report(context),
+        composition=composition,
+        now=NOW,
+    )
+
+    assert all(registration.available for registration in pool.registrations)
+    assert dict(pool.provider_identities) == dict(composition.provider_identities)
+    assert dict(pool.provider_versions) == dict(composition.provider_versions)
 
 
 def test_registry_snapshot_audits_role_phase_schema_and_health() -> None:
@@ -282,7 +486,8 @@ def test_registry_snapshot_audits_role_phase_schema_and_health() -> None:
     assert verification["allowed_phases"] == (CausalPhase.ANCHOR_CONFIRM.value,)
     assert verification["input_schema_version"] == "candidate-verification-request-v1"
     assert verification["output_schema_version"] == "verification-aggregate-v1"
-    assert verification["health_status"] == ToolHealthStatus.HEALTHY.value
+    assert verification["health_status"] == ToolHealthStatus.FAILED.value
+    assert verification["health_reason_code"] == "provider_not_configured"
     assert verification["provider_version"] == "verify_video_candidate-v1"
     assert snapshot["health"]["health_snapshot_id"] == report.snapshot_id
     assert snapshot["digest"].startswith("sha256:")
@@ -309,7 +514,7 @@ def test_provider_health_failure_is_preserved_in_registry_entry() -> None:
     health = dict(context.health_by_tool)
     health.pop("verify_video_candidate")
     health["verify_candidate"] = ToolHealth.failed(
-        provider_version="verifier-v2",
+        provider_version="verify_video_candidate-v1",
         reason_code="provider_probe_failed",
     )
     pool = assemble(replace(context, health_by_tool=health))

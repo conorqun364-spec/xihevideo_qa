@@ -61,8 +61,13 @@ def test_health_snapshot_records_provider_versions_roles_and_trace_payload() -> 
         CausalRole.CAUSAL_EVIDENCE,
         CausalRole.SUFFICIENCY,
     }
+    assert report.provider_identities["verify_video_candidate"] == (
+        "verify_video_candidate-v1"
+    )
     assert report.provider_versions["verify_video_candidate"] == "verify_video_candidate-v1"
-    assert report.to_trace_payload()["health_snapshot_id"] == report.snapshot_id
+    trace_payload = report.to_trace_payload()
+    assert trace_payload["health_snapshot_id"] == report.snapshot_id
+    assert trace_payload["provider_identities"] == report.provider_identities
 
 
 def test_expired_health_snapshot_requires_a_new_preflight() -> None:

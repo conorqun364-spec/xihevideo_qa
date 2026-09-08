@@ -312,8 +312,7 @@ def _non_success_missing(
                     missing.append("technical_error.status")
             elif retryable is not False or code in {
                 ErrorCode.PROVIDER_UNAVAILABLE.value, ErrorCode.LOCALIZATION_UNAVAILABLE.value,
-                ErrorCode.INDEX_NOT_READY.value, ErrorCode.CANCELLED.value, ErrorCode.ORPHANED.value,
-                ErrorCode.BUDGET_EXHAUSTED.value, ErrorCode.DEADLINE_EXCEEDED.value,
+                ErrorCode.INDEX_NOT_READY.value,
             }:
                 missing.append("technical_error.status")
     return tuple(missing)

@@ -12,6 +12,7 @@ from xihevideo_causal_qa.services.causal_capability_health import (
     CapabilityPreflightContext,
     preflight_causal_capabilities,
 )
+from xihevideo_causal_qa.tools.causal.composition import CausalToolComposition
 from xihevideo_causal_qa.tools.causal.tool_specs import CAUSAL_TOOL_SPECS
 from xihevideo_causal_qa.tools.registry import (
     ToolHealth,
@@ -21,6 +22,41 @@ from xihevideo_causal_qa.tools.registry import (
 
 
 NOW = datetime(2026, 9, 6, 9, 0, tzinfo=UTC)
+
+
+class _ConfiguredFacadeSet:
+    def locate_video_candidates(self, request, context):
+        return request, context
+
+    def search_video_embeddings(self, request, context):
+        return request, context
+
+    def expand_similar_occurrences(self, request, context):
+        return request, context
+
+    def verify_video_candidate(self, request, context):
+        return request, context
+
+    def refine_span_boundary(self, request, context):
+        return request, context
+
+    def retrieve_causal_evidence(self, request, context):
+        return request, context
+
+    def search_temporal_evidence(self, request, context):
+        return request, context
+
+    def check_causal_sufficiency(self, request, context):
+        return request, context
+
+
+_CONFIGURED_FACADES = _ConfiguredFacadeSet()
+_CONFIGURED_COMPOSITION = CausalToolComposition.create(
+    localization_facade=_CONFIGURED_FACADES,
+    embedding_facade=_CONFIGURED_FACADES,
+    verification_facade=_CONFIGURED_FACADES,
+    evidence_facade=_CONFIGURED_FACADES,
+)
 
 
 def context_with_all_tools() -> ToolUseContext:
@@ -52,6 +88,7 @@ def assemble(context: ToolUseContext):
     return assemble_causal_tool_pool(
         context,
         health_report=report,
+        composition=_CONFIGURED_COMPOSITION,
         now=NOW,
     )
 
@@ -95,7 +132,7 @@ def test_failed_verification_health_and_acl_denied_localization_are_not_backfill
     context = context_with_all_tools()
     health = dict(context.health_by_tool)
     health["verify_video_candidate"] = ToolHealth.failed(
-        provider_version="verifier-v1",
+        provider_version="verify_video_candidate-v1",
         reason_code="provider_probe_failed",
     )
     constrained = replace(

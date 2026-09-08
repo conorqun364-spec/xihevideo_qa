@@ -714,7 +714,7 @@ def test_executor_refuses_expired_pool_and_audits_health_snapshot_without_callin
     calls = 0
 
     class LocalizationFacade:
-        def locate_video_candidates(self, *_args):
+        def locate_video_candidates(self, request, context):
             nonlocal calls
             calls += 1
             return valid_localization_observation()

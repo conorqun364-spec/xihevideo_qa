@@ -2,14 +2,26 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from inspect import signature
+from inspect import Parameter, signature
 from types import MappingProxyType
+
 from xihevideo_causal_qa.runtime.errors import ContractError, ErrorCode
 from xihevideo_causal_qa.tools.causal.evidence_facade import EvidenceFacade
 from xihevideo_causal_qa.tools.causal.tool_specs import CAUSAL_TOOL_SPECS
 
 
 CausalToolHandler = Callable[[object, object], object]
+_COMPOSITION_FACTORY_TOKEN = object()
+
+
+def _require_text(name: str, value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ContractError(
+            ErrorCode.CONTRACT_INVALID,
+            f"{name} must be a non-empty string",
+            details={"field": name},
+        )
+    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,13 +45,111 @@ class SufficiencyPolicyAdapter:
         return EvidenceFacade.check_causal_sufficiency(packet, context)
 
 
+@dataclass(frozen=True, slots=True)
+class _BoundCausalHandler:
+    canonical_tool_name: str
+    delegate: CausalToolHandler
+    provider_identity: str
+    provider_version: str
+    configured: bool
+
+    def __post_init__(self) -> None:
+        _require_text("canonical_tool_name", self.canonical_tool_name)
+        if not callable(self.delegate):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "causal provider binding requires a callable delegate",
+            )
+        _require_text("provider_identity", self.provider_identity)
+        _require_text("provider_version", self.provider_version)
+        if type(self.configured) is not bool:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "causal provider configured state must be boolean",
+            )
+
+    def __call__(self, request: object, context: object) -> object:
+        return self.delegate(request, context)
+
+
+def _validate_exact_handler_signature(
+    canonical_tool_name: str,
+    handler: CausalToolHandler,
+) -> None:
+    try:
+        parameters = tuple(signature(handler).parameters.values())
+    except (TypeError, ValueError) as exc:
+        raise ContractError(
+            ErrorCode.CONTRACT_INVALID,
+            "causal facade handler signature is not inspectable",
+            details={"canonical_tool_name": canonical_tool_name},
+        ) from exc
+    positional_kinds = {
+        Parameter.POSITIONAL_ONLY,
+        Parameter.POSITIONAL_OR_KEYWORD,
+    }
+    if len(parameters) != 2 or any(
+        parameter.kind not in positional_kinds
+        or parameter.default is not Parameter.empty
+        for parameter in parameters
+    ):
+        raise ContractError(
+            ErrorCode.CONTRACT_INVALID,
+            "causal facade handler must expose exactly two required positional parameters",
+            details={"canonical_tool_name": canonical_tool_name},
+        )
+
+
+def _provider_metadata(
+    canonical_tool_name: str,
+    provider: object,
+) -> tuple[str, str]:
+    default = f"{canonical_tool_name}-v1"
+    identity = _require_text(
+        "provider_identity",
+        getattr(provider, "provider_identity", default),
+    )
+    version = _require_text(
+        "provider_version",
+        getattr(provider, "provider_version", default),
+    )
+    return identity, version
+
+
+def _bind_callable(
+    canonical_tool_name: str,
+    handler: CausalToolHandler,
+    *,
+    provider: object,
+    configured: bool,
+) -> _BoundCausalHandler:
+    _validate_exact_handler_signature(canonical_tool_name, handler)
+    provider_identity, provider_version = _provider_metadata(
+        canonical_tool_name,
+        provider,
+    )
+    return _BoundCausalHandler(
+        canonical_tool_name=canonical_tool_name,
+        delegate=handler,
+        provider_identity=provider_identity,
+        provider_version=provider_version,
+        configured=configured,
+    )
+
+
 def _bind_handler(
     canonical_tool_name: str,
     facade: object | None,
     method_name: str,
-) -> CausalToolHandler:
+) -> _BoundCausalHandler:
     if facade is None:
-        return UnavailableProviderAdapter(canonical_tool_name)
+        adapter = UnavailableProviderAdapter(canonical_tool_name)
+        return _bind_callable(
+            canonical_tool_name,
+            adapter,
+            provider=adapter,
+            configured=False,
+        )
     handler = getattr(facade, method_name, None)
     if not callable(handler):
         raise ContractError(
@@ -50,34 +160,84 @@ def _bind_handler(
                 "method_name": method_name,
             },
         )
-    try:
-        signature(handler).bind(object(), object())
-    except (TypeError, ValueError) as exc:
-        raise ContractError(
-            ErrorCode.CONTRACT_INVALID,
-            "causal facade handler must accept exactly the request and trusted context boundary",
-            details={"canonical_tool_name": canonical_tool_name},
-        ) from exc
-    return handler
+    return _bind_callable(
+        canonical_tool_name,
+        handler,
+        provider=facade,
+        configured=True,
+    )
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class CausalToolComposition:
     handlers: Mapping[str, CausalToolHandler]
+    provider_identities: Mapping[str, str]
+    provider_versions: Mapping[str, str]
+    configured_tool_names: frozenset[str]
 
-    def __post_init__(self) -> None:
-        handlers = dict(self.handlers)
+    def __init__(
+        self,
+        *,
+        _factory_token: object | None = None,
+        _bindings: Mapping[str, _BoundCausalHandler] | None = None,
+        **_forbidden: object,
+    ) -> None:
+        if (
+            _factory_token is not _COMPOSITION_FACTORY_TOKEN
+            or _bindings is None
+            or _forbidden
+        ):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "causal composition must be created by the reviewed production factory",
+            )
+        bindings = dict(_bindings)
         canonical_names = {
             spec.canonical_name for spec in CAUSAL_TOOL_SPECS
         }
-        if set(handlers) != canonical_names or any(
-            not callable(handler) for handler in handlers.values()
+        if set(bindings) != canonical_names or any(
+            not isinstance(binding, _BoundCausalHandler)
+            or binding.canonical_tool_name != name
+            for name, binding in bindings.items()
         ):
             raise ContractError(
                 ErrorCode.CONTRACT_INVALID,
                 "causal composition must bind every canonical production handler",
             )
-        object.__setattr__(self, "handlers", MappingProxyType(handlers))
+        object.__setattr__(
+            self,
+            "handlers",
+            MappingProxyType(
+                {name: binding for name, binding in bindings.items()}
+            ),
+        )
+        object.__setattr__(
+            self,
+            "provider_identities",
+            MappingProxyType(
+                {
+                    name: binding.provider_identity
+                    for name, binding in bindings.items()
+                }
+            ),
+        )
+        object.__setattr__(
+            self,
+            "provider_versions",
+            MappingProxyType(
+                {
+                    name: binding.provider_version
+                    for name, binding in bindings.items()
+                }
+            ),
+        )
+        object.__setattr__(
+            self,
+            "configured_tool_names",
+            frozenset(
+                name for name, binding in bindings.items() if binding.configured
+            ),
+        )
 
     @classmethod
     def create(
@@ -88,8 +248,10 @@ class CausalToolComposition:
         verification_facade: object | None = None,
         evidence_facade: object | None = None,
     ) -> "CausalToolComposition":
+        sufficiency_adapter = SufficiencyPolicyAdapter()
         return cls(
-            handlers={
+            _factory_token=_COMPOSITION_FACTORY_TOKEN,
+            _bindings={
                 "locate_video_candidates": _bind_handler(
                     "locate_video_candidates",
                     localization_facade,
@@ -132,7 +294,12 @@ class CausalToolComposition:
                         "check_causal_sufficiency",
                     )
                     if evidence_facade is not None
-                    else SufficiencyPolicyAdapter()
+                    else _bind_callable(
+                        "check_causal_sufficiency",
+                        sufficiency_adapter,
+                        provider=sufficiency_adapter,
+                        configured=True,
+                    )
                 ),
             }
         )

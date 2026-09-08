@@ -166,6 +166,15 @@ class CapabilityHealthSnapshot:
             }
         )
 
+    @property
+    def provider_identities(self) -> Mapping[str, str]:
+        return MappingProxyType(
+            {
+                name: health.provider_identity
+                for name, health in self.tool_health.items()
+            }
+        )
+
     def is_fresh(self, now: datetime) -> bool:
         _require_aware("now", now)
         return self.observed_at <= now < self.expires_at
@@ -213,6 +222,7 @@ class CapabilityHealthReport:
     available_roles: frozenset[CausalRole]
     missing_roles: tuple[CausalRole, ...]
     provider_versions: Mapping[str, str]
+    provider_identities: Mapping[str, str]
     failed_tools: Mapping[str, str]
     error_code: ErrorCode | None
     reason_code: str | None
@@ -252,9 +262,11 @@ class CapabilityHealthReport:
         roles = frozenset(CausalRole(role) for role in self.available_roles)
         missing_roles = tuple(CausalRole(role) for role in self.missing_roles)
         versions = dict(self.provider_versions)
+        identities = dict(self.provider_identities)
         failed = dict(self.failed_tools)
         for mapping_name, values in (
             ("provider_versions", versions),
+            ("provider_identities", identities),
             ("failed_tools", failed),
         ):
             if any(
@@ -268,6 +280,11 @@ class CapabilityHealthReport:
                     ErrorCode.CONTRACT_INVALID,
                     f"{mapping_name} must contain non-empty names and values",
                 )
+        if set(identities) != set(versions):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "provider identity and version mappings must cover the same tools",
+            )
         if self.available:
             if self.error_code is not None or self.reason_code is not None:
                 raise ContractError(
@@ -294,6 +311,7 @@ class CapabilityHealthReport:
         object.__setattr__(self, "available_roles", roles)
         object.__setattr__(self, "missing_roles", missing_roles)
         object.__setattr__(self, "provider_versions", MappingProxyType(versions))
+        object.__setattr__(self, "provider_identities", MappingProxyType(identities))
         object.__setattr__(self, "failed_tools", MappingProxyType(failed))
         object.__setattr__(self, "provenance", _freeze_refs(self.provenance))
 
@@ -317,6 +335,7 @@ class CapabilityHealthReport:
                     sorted(role.value for role in self.available_roles)
                 ),
                 "missing_roles": tuple(role.value for role in self.missing_roles),
+                "provider_identities": self.provider_identities,
                 "provider_versions": self.provider_versions,
                 "failed_tools": self.failed_tools,
                 "error_code": self.error_code.value if self.error_code else None,
@@ -389,6 +408,7 @@ def preflight_causal_capabilities(
         available_roles=frozenset(available_roles),
         missing_roles=missing_roles,
         provider_versions=snapshot.provider_versions,
+        provider_identities=snapshot.provider_identities,
         failed_tools=failed_tools,
         error_code=error_code,
         reason_code=reason_code,

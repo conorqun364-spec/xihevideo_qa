@@ -60,18 +60,46 @@ class ToolHealth:
     status: ToolHealthStatus
     provider_version: str
     reason_code: str | None = None
+    provider_identity: str | None = None
 
     @classmethod
-    def healthy(cls, provider_version: str) -> "ToolHealth":
-        return cls(ToolHealthStatus.HEALTHY, provider_version)
+    def healthy(
+        cls,
+        provider_version: str,
+        *,
+        provider_identity: str | None = None,
+    ) -> "ToolHealth":
+        return cls(
+            ToolHealthStatus.HEALTHY,
+            provider_version,
+            provider_identity=provider_identity,
+        )
 
     @classmethod
-    def failed(cls, *, provider_version: str, reason_code: str) -> "ToolHealth":
-        return cls(ToolHealthStatus.FAILED, provider_version, reason_code)
+    def failed(
+        cls,
+        *,
+        provider_version: str,
+        reason_code: str,
+        provider_identity: str | None = None,
+    ) -> "ToolHealth":
+        return cls(
+            ToolHealthStatus.FAILED,
+            provider_version,
+            reason_code,
+            provider_identity,
+        )
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "status", ToolHealthStatus(self.status))
         _require_text("provider_version", self.provider_version)
+        provider_identity = (
+            self.provider_version
+            if self.provider_identity is None
+            else self.provider_identity
+        )
+        _require_text("provider_identity", provider_identity)
+        object.__setattr__(self, "provider_identity", provider_identity)
         if self.status is ToolHealthStatus.HEALTHY:
             if self.reason_code is not None:
                 raise ContractError(
@@ -166,6 +194,7 @@ class ToolRegistration:
             "acl_allowed": self.acl_allowed,
             "denied": self.denied,
             "health_status": self.health.status.value,
+            "provider_identity": self.health.provider_identity,
             "provider_version": self.health.provider_version,
             "health_reason_code": self.health.reason_code,
             "available": self.available,
@@ -178,6 +207,7 @@ class ToolPool:
     health_snapshot_id: str
     health_observed_at: datetime
     health_expires_at: datetime
+    provider_identities: Mapping[str, str]
     provider_versions: Mapping[str, str]
     health_trace_payload: Mapping[str, Any]
     _alias_index: Mapping[str, ToolRegistration] = field(
@@ -195,17 +225,27 @@ class ToolPool:
                 ErrorCode.CONTRACT_INVALID,
                 "tool pool health expiry must follow observation time",
             )
+        provider_identities = dict(self.provider_identities)
         provider_versions = dict(self.provider_versions)
-        if any(
-            not isinstance(name, str)
-            or not name.strip()
-            or not isinstance(version, str)
-            or not version.strip()
-            for name, version in provider_versions.items()
+        for mapping_name, values in (
+            ("provider identities", provider_identities),
+            ("provider versions", provider_versions),
         ):
+            if any(
+                not isinstance(name, str)
+                or not name.strip()
+                or not isinstance(value, str)
+                or not value.strip()
+                for name, value in values.items()
+            ):
+                raise ContractError(
+                    ErrorCode.CONTRACT_INVALID,
+                    f"tool pool {mapping_name} must be explicit",
+                )
+        if set(provider_identities) != set(provider_versions):
             raise ContractError(
                 ErrorCode.CONTRACT_INVALID,
-                "tool pool provider versions must be explicit",
+                "tool pool provider identity and version keys must match",
             )
         health_trace_payload = dict(self.health_trace_payload)
         if health_trace_payload.get("health_snapshot_id") != self.health_snapshot_id:
@@ -230,6 +270,11 @@ class ToolPool:
             for name, spec in index.items()
         }
         object.__setattr__(self, "registrations", registrations)
+        object.__setattr__(
+            self,
+            "provider_identities",
+            MappingProxyType(provider_identities),
+        )
         object.__setattr__(
             self,
             "provider_versions",
@@ -372,6 +417,18 @@ def _validate_health_report(
                 "reason_code": "health_provider_version_mismatch",
             },
         )
+    expected_identities = {
+        name: record.provider_identity for name, record in health.items()
+    }
+    if dict(health_report.provider_identities) != expected_identities:
+        raise ContractError(
+            ErrorCode.CAUSAL_CAPABILITY_UNAVAILABLE,
+            "capability health provider identities do not match registry health",
+            details={
+                "health_snapshot_id": health_report.snapshot_id,
+                "reason_code": "health_provider_identity_mismatch",
+            },
+        )
 
     expected_available: list[str] = []
     expected_failed: dict[str, str] = {}
@@ -463,6 +520,44 @@ def _validate_health_report(
     return allowed, denied, health
 
 
+def _validate_composition_health_binding(
+    composition: CausalToolComposition,
+    health: Mapping[str, ToolHealth],
+    *,
+    health_snapshot_id: str,
+) -> None:
+    for name in composition.configured_tool_names:
+        record = health.get(name)
+        if record is None:
+            continue
+        actual_identity = composition.provider_identities[name]
+        if actual_identity != record.provider_identity:
+            raise ContractError(
+                ErrorCode.CAUSAL_CAPABILITY_UNAVAILABLE,
+                "causal handler provider identity does not match capability health",
+                details={
+                    "canonical_tool_name": name,
+                    "health_snapshot_id": health_snapshot_id,
+                    "expected_provider_identity": record.provider_identity,
+                    "actual_provider_identity": actual_identity,
+                    "reason_code": "handler_provider_identity_mismatch",
+                },
+            )
+        actual_version = composition.provider_versions[name]
+        if actual_version != record.provider_version:
+            raise ContractError(
+                ErrorCode.CAUSAL_CAPABILITY_UNAVAILABLE,
+                "causal handler provider version does not match capability health",
+                details={
+                    "canonical_tool_name": name,
+                    "health_snapshot_id": health_snapshot_id,
+                    "expected_provider_version": record.provider_version,
+                    "actual_provider_version": actual_version,
+                    "reason_code": "handler_provider_version_mismatch",
+                },
+            )
+
+
 def assemble_causal_tool_pool(
     context: ToolUseContext,
     *,
@@ -488,40 +583,67 @@ def assemble_causal_tool_pool(
         health_report,
         now=resolved_now,
     )
+    _validate_composition_health_binding(
+        resolved_composition,
+        health,
+        health_snapshot_id=health_report.snapshot_id,
+    )
     failed_tools = dict(health_report.failed_tools)
+    configured_names = resolved_composition.configured_tool_names
+
+    def registration_health(spec: CanonicalToolSpec) -> ToolHealth:
+        name = spec.canonical_name
+        provider_identity = resolved_composition.provider_identities[name]
+        provider_version = resolved_composition.provider_versions[name]
+        if name not in configured_names:
+            return ToolHealth.failed(
+                provider_version=provider_version,
+                provider_identity=provider_identity,
+                reason_code="provider_not_configured",
+            )
+        record = health.get(name)
+        if record is None or failed_tools.get(name) == "index_not_ready":
+            return ToolHealth.failed(
+                provider_version=provider_version,
+                provider_identity=provider_identity,
+                reason_code=failed_tools.get(name, "health_missing"),
+            )
+        return record
+
     registrations = tuple(
         ToolRegistration(
             spec=spec,
             handler=resolved_composition.handlers[spec.canonical_name],
             acl_allowed=spec.canonical_name in allowed,
             denied=spec.canonical_name in denied,
-            health=(
-                health[spec.canonical_name]
-                if spec.canonical_name in health
-                and failed_tools.get(spec.canonical_name)
-                not in {"index_not_ready"}
-                else ToolHealth.failed(
-                    provider_version=(
-                        health[spec.canonical_name].provider_version
-                        if spec.canonical_name in health
-                        else "health-unknown"
-                    ),
-                    reason_code=failed_tools.get(
-                        spec.canonical_name,
-                        "health_missing",
-                    ),
-                )
-            ),
+            health=registration_health(spec),
         )
         for spec in CAUSAL_TOOL_SPECS
     )
+    health_trace_payload = {
+        **health_report.to_trace_payload(),
+        "composition_provider_identities": dict(
+            resolved_composition.provider_identities
+        ),
+        "composition_provider_versions": dict(
+            resolved_composition.provider_versions
+        ),
+        "configured_tool_names": tuple(sorted(configured_names)),
+        "unconfigured_tool_names": tuple(
+            sorted(
+                set(spec.canonical_name for spec in CAUSAL_TOOL_SPECS)
+                - configured_names
+            )
+        ),
+    }
     return ToolPool(
         registrations=registrations,
         health_snapshot_id=health_report.snapshot_id,
         health_observed_at=health_report.observed_at,
         health_expires_at=health_report.expires_at,
-        provider_versions=health_report.provider_versions,
-        health_trace_payload=health_report.to_trace_payload(),
+        provider_identities=resolved_composition.provider_identities,
+        provider_versions=resolved_composition.provider_versions,
+        health_trace_payload=health_trace_payload,
     )
 
 

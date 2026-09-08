@@ -101,6 +101,16 @@ def test_provider_exception_cannot_smuggle_semantics_into_failure():
                                        outcome.observation, make_context()).valid
 
 
+@pytest.mark.parametrize("code", tuple(ErrorCode))
+def test_structured_provider_error_always_has_auditable_failed_outcome(code):
+    def handler(*_):
+        raise ContractError(code, "provider diagnostic")
+    outcome = executor_with(handler).invoke(make_invocation())
+    assert outcome.status is not ExecutionStatus.SUCCEEDED
+    assert outcome.error_code is code
+    assert outcome.observation["coverage"]["complete"] is False
+
+
 @pytest.mark.parametrize("event_status", ("event_absent", "searched_complete", "invented"))
 def test_verification_rejects_out_of_enum_event_status(event_status):
     with pytest.raises(ContractError):
