@@ -81,13 +81,15 @@ def test_media_migration_applies_after_0001_and_is_repeatable() -> None:
     assert [migration.name for migration in migrations] == [
         "0001_contract_baseline.sql",
         "0002_media_timeline.sql",
+        "0003_agent_runtime.sql",
     ]
+    media_migrations = migrations[:2]
     connection = sqlite3.connect(":memory:")
     connection.execute("PRAGMA foreign_keys = ON")
 
-    baseline = MigrationRunner(migrations[:1]).apply(connection)
-    upgraded = MigrationRunner(migrations).apply(connection)
-    repeated = MigrationRunner(migrations).apply(connection)
+    baseline = MigrationRunner(media_migrations[:1]).apply(connection)
+    upgraded = MigrationRunner(media_migrations).apply(connection)
+    repeated = MigrationRunner(media_migrations).apply(connection)
 
     assert baseline.applied_versions == ("0001",)
     assert upgraded.applied_versions == ("0002",)
