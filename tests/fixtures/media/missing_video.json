@@ -1,0 +1,18 @@
+{
+  "program_version": {
+    "version": "7.1.1"
+  },
+  "streams": [
+    {
+      "index": 0,
+      "codec_name": "aac",
+      "codec_type": "audio",
+      "time_base": "1/48000",
+      "start_pts": 0,
+      "sample_rate": "48000"
+    }
+  ],
+  "format": {
+    "duration": "1.000000"
+  }
+}

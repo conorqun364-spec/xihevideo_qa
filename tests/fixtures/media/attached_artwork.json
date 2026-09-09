@@ -1,0 +1,39 @@
+{
+  "program_version": {
+    "version": "7.1.1"
+  },
+  "streams": [
+    {
+      "index": 0,
+      "codec_name": "aac",
+      "codec_type": "audio",
+      "time_base": "1/48000",
+      "start_pts": 0,
+      "sample_rate": "48000",
+      "disposition": {
+        "default": 1,
+        "attached_pic": 0,
+        "timed_thumbnails": 0,
+        "still_image": 0
+      }
+    },
+    {
+      "index": 1,
+      "codec_name": "mjpeg",
+      "codec_type": "video",
+      "time_base": "1/90000",
+      "start_pts": 0,
+      "width": 600,
+      "height": 600,
+      "disposition": {
+        "default": 0,
+        "attached_pic": 1,
+        "timed_thumbnails": 0,
+        "still_image": 0
+      }
+    }
+  ],
+  "format": {
+    "duration": "180.000000"
+  }
+}

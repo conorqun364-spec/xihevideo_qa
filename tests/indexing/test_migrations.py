@@ -16,13 +16,14 @@ from xihevideo_causal_qa.services.migrations import (
 def test_packaged_migration_applies_to_clean_database_and_is_repeatable() -> None:
     connection = sqlite3.connect(":memory:")
     runner = MigrationRunner()
+    expected_versions = tuple(migration.version for migration in discover_migrations())
 
     first = runner.apply(connection)
     second = runner.apply(connection)
 
-    assert first.applied_versions == ("0001",)
+    assert first.applied_versions == expected_versions
     assert second.applied_versions == ()
-    assert second.already_applied_versions == ("0001",)
+    assert second.already_applied_versions == expected_versions
     assert connection.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='contract_catalog'"
     ).fetchone() == ("contract_catalog",)
@@ -87,9 +88,12 @@ def test_checksum_mismatch_and_unknown_applied_version_fail_closed() -> None:
 
 def test_discovery_is_lexical_and_sql_never_declares_vector_payload_columns() -> None:
     migrations = discover_migrations()
+    names = [migration.name for migration in migrations]
     sql = "\n".join(migration.sql.lower() for migration in migrations)
 
-    assert [migration.name for migration in migrations] == ["0001_contract_baseline.sql"]
+    assert names
+    assert names == sorted(names)
+    assert names[0] == "0001_contract_baseline.sql"
     assert "float[]" not in sql
     assert "vector_json" not in sql
     assert "vector bytea" not in sql

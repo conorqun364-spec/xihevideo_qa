@@ -1,0 +1,30 @@
+{
+  "program_version": {
+    "version": "7.1.1"
+  },
+  "streams": [
+    {
+      "index": 0,
+      "codec_name": "h264",
+      "codec_type": "video",
+      "time_base": "1/90000",
+      "start_pts": 180000,
+      "nb_frames": "60",
+      "nb_read_frames": "60",
+      "width": 1920,
+      "height": 1080
+    },
+    {
+      "index": 1,
+      "codec_name": "aac",
+      "codec_type": "audio",
+      "time_base": "1/48000",
+      "start_pts": 96000,
+      "nb_read_packets": "95",
+      "sample_rate": "48000"
+    }
+  ],
+  "format": {
+    "duration": "2.002000"
+  }
+}
