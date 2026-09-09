@@ -94,6 +94,41 @@ class EmbeddingRetrievalService:
             )
         self._query_contracts = contracts
 
+    def search_video_embeddings(
+        self,
+        snapshot: QuerySnapshot,
+        policy: AdaptiveCandidatePolicy,
+    ) -> CandidateSearchResult:
+        gap_reasons: list[str] = []
+        branch_hits: dict[str, list[RetrievalHit]] = defaultdict(list)
+        try:
+            query_hits = self._bind_query_hits(
+                snapshot,
+                tuple(self._port.search_query(snapshot, policy)),
+            )
+            self._append_hits(branch_hits, query_hits)
+            query_status = "succeeded"
+            effective_policy = EffectiveEmbeddingPolicy.USE_EMBEDDING
+            reason_code = "original_query_search"
+        except Exception as exc:
+            query_status = "failed"
+            effective_policy = EffectiveEmbeddingPolicy.UNAVAILABLE
+            reason_code = "query_embedding_unavailable"
+            gap_reasons.append(self._failure_reason("query_branch", exc))
+        return CandidateSearchResult(
+            decision=self._decision(
+                snapshot,
+                (),
+                policy,
+                effective_policy,
+                reason_code,
+            ),
+            candidates=self._fuse_candidates(snapshot, branch_hits, policy),
+            query_branch_status=query_status,
+            seed_branch_status="not_requested",
+            gap_reasons=tuple(gap_reasons),
+        )
+
     def expand_similar_occurrences(
         self,
         snapshot: QuerySnapshot,
@@ -162,13 +197,24 @@ class EmbeddingRetrievalService:
             seed_status = "partial"
 
         candidates = self._fuse_candidates(snapshot, branch_hits, policy)
+        all_branches_failed = (
+            query_status == "failed" and seed_failures == len(qualified)
+        )
         return CandidateSearchResult(
             decision=self._decision(
                 snapshot,
                 qualified,
                 policy,
-                EffectiveEmbeddingPolicy.USE_EMBEDDING,
-                "qualified_retrieval_seed",
+                (
+                    EffectiveEmbeddingPolicy.UNAVAILABLE
+                    if all_branches_failed
+                    else EffectiveEmbeddingPolicy.USE_EMBEDDING
+                ),
+                (
+                    "all_embedding_branches_failed"
+                    if all_branches_failed
+                    else "qualified_retrieval_seed"
+                ),
             ),
             candidates=candidates,
             query_branch_status=query_status,
