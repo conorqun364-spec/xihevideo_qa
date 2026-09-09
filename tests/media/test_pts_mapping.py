@@ -368,3 +368,78 @@ def test_projection_error_is_included_in_frozen_budget(api):
     with pytest.raises(CausalQAError) as error:
         api.map_local_range(mapping, 0, 10)
     assert error.value.code is ErrorCode.MAPPING_INVALID
+
+
+def changed_curve_with_old_version(api):
+    def curve(midpoint):
+        pairs = [api.TimestampPair(RawTimestamp(0, local, "1/1000"),
+                                   RawTimestamp(0, original, "1/1000"), CHECKSUM)
+                 for local, original in [(0, 0), (100, midpoint), (200, 200)]]
+        return api.build_pts_mapping(pairs, revision(), policy=policy())
+
+    original, changed = curve(100), curve(150)
+    dependency = api.map_physical_segment(segment(
+        api, original, requested_range=GlobalTimeSpan(0, 200),
+        actual_range=GlobalTimeSpan(0, 200), timeline_origin_ms=Fraction(0),
+        source_timebase="1/1000",
+    ), original)
+    assert api.map_local_range(original, 50, 100).global_range == GlobalTimeSpan(50, 100)
+    assert api.map_local_range(changed, 50, 100).global_range == GlobalTimeSpan(75, 150)
+    assert api.map_local_range(original, 0, 200).global_range == api.map_local_range(changed, 0, 200).global_range
+    forged = replace(
+        changed, timestamp_mapping_version=original.timestamp_mapping_version,
+        rows=tuple(replace(row, timestamp_mapping_version=original.timestamp_mapping_version)
+                   for row in changed.rows),
+    )
+    return original, dependency, forged
+
+
+def test_review_version_reuse_with_changed_internal_curve_is_invalid(api):
+    original, _, forged = changed_curve_with_old_version(api)
+    assert api.validate_mapping(original, 1).valid
+    assert_invalid(api, forged)
+
+
+def test_review_dependency_rejects_version_reuse_despite_same_endpoints(api):
+    original, dependency, forged = changed_curve_with_old_version(api)
+    dependency.require_fresh(original)
+    with pytest.raises(CausalQAError) as error:
+        dependency.require_fresh(forged)
+    assert error.value.code is ErrorCode.MAPPING_INVALID
+    assert error.value.details["dependency_status"] == "stale"
+
+
+def fractional_tail_segment(api):
+    pairs = [api.TimestampPair(RawTimestamp(0, local, "1/3000"),
+                               RawTimestamp(0, original, "1/3000"), CHECKSUM)
+             for local, original in [(0, 2), (1000, 1002)]]
+    mapping = api.build_pts_mapping(pairs, revision(), policy=policy())
+    physical = segment(
+        api, mapping, requested_range=GlobalTimeSpan(0, 334),
+        actual_range=GlobalTimeSpan(1, 334), timeline_origin_ms=Fraction(2, 3),
+        source_timebase="1/3000",
+    )
+    return mapping, physical
+
+
+def test_review_segment_keeps_proven_fractional_tail(api):
+    mapping, physical = fractional_tail_segment(api)
+    assert mapping.rows[-1].local_ms == Fraction(1000, 3)
+    assert mapping.rows[-1].global_ms == Fraction(334)
+    assert api.validate_mapping(mapping, 1).valid
+    window = api.map_physical_segment(physical, mapping)
+    assert window.global_range == GlobalTimeSpan(1, 334)
+    assert (window.local_range.start_ms, window.local_range.end_ms) == (0, 333)
+    # The integer local projection is not the complete segment coverage.
+    assert api.map_local_range(mapping, 0, 333).global_range == GlobalTimeSpan(1, 333)
+    window.require_fresh(mapping)
+
+
+def test_review_fractional_tail_does_not_authorize_extrapolation(api):
+    mapping, physical = fractional_tail_segment(api)
+    with pytest.raises(CausalQAError) as error:
+        api.map_physical_segment(replace(physical, actual_range=GlobalTimeSpan(1, 335)), mapping)
+    assert error.value.code is ErrorCode.MAPPING_INVALID
+    with pytest.raises(CausalQAError) as error:
+        api.map_local_range(mapping, 0, 334)
+    assert error.value.code is ErrorCode.MAPPING_INVALID

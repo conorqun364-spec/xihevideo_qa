@@ -15,6 +15,7 @@ from math import ceil, floor
 from typing import Sequence
 from uuid import uuid4
 
+from xihevideo_causal_qa.contracts import sha256_digest
 from xihevideo_causal_qa.media.ffprobe_timestamps import RawTimestamp
 from xihevideo_causal_qa.media.timeline import (
     AnalysisWindowMapping, LocalTimeSpan, MappedRange, MappingValidation,
@@ -72,6 +73,88 @@ def _timebase(value: str) -> str:
         return _normalize_timebase(value)
     except CausalQAError as error:
         raise _invalid("invalid timebase") from error
+
+
+def _fraction_payload(value: Fraction) -> tuple[int, int]:
+    resolved = Fraction(value)
+    return resolved.numerator, resolved.denominator
+
+
+def _timestamp_payload(timestamp: RawTimestamp) -> dict[str, object]:
+    return {
+        "stream_index": timestamp.stream_index,
+        "pts": timestamp.pts,
+        "time_base": timestamp.time_base,
+        "duration_pts": timestamp.duration_pts,
+    }
+
+
+def _pair_payload(pair: TimestampPair) -> dict[str, object]:
+    return {
+        "local": _timestamp_payload(pair.local),
+        "original": _timestamp_payload(pair.original),
+        "source_checksum": pair.source_checksum,
+        "mapping_error_ms": _fraction_payload(Fraction(pair.mapping_error_ms)),
+    }
+
+
+def _row_identity_payload(row: PtsMappingRow) -> dict[str, object]:
+    return {
+        "local_pts": row.local_pts,
+        "local_timebase": row.local_timebase,
+        "original_pts": row.original_pts,
+        "source_timebase": row.source_timebase,
+        "source_checksum": row.source_checksum,
+        "local_ms": _fraction_payload(row.local_ms),
+        "global_ms": _fraction_payload(row.global_ms),
+        "requested_start_ms": row.requested_start_ms,
+        "actual_first_decode_pts_ms": _fraction_payload(
+            row.actual_first_decode_pts_ms
+        ),
+        "mapping_error_ms": _fraction_payload(row.mapping_error_ms),
+        "is_boundary": row.is_boundary,
+    }
+
+
+def _mapping_content_digest(
+    mapping: OriginalPtsMapping,
+    rows: Sequence[PtsMappingRow],
+) -> str:
+    """Digest every immutable input and derived row, excluding the version itself."""
+    return sha256_digest(
+        {
+            "revision": mapping.revision,
+            "policy": mapping.policy,
+            "timestamps": tuple(_pair_payload(pair) for pair in mapping.timestamps),
+            "rows": tuple(_row_identity_payload(row) for row in rows),
+            "source_origin_ms": _fraction_payload(mapping.source_origin_ms),
+            "requested_start_ms": mapping.requested_start_ms,
+            "timestamp_order": mapping.timestamp_order,
+        }
+    ).split(":", 1)[1]
+
+
+def _version_digest(version: str) -> str | None:
+    if not isinstance(version, str) or not version.startswith("pts-"):
+        return None
+    parts = version.split("-")
+    if len(parts) != 3 or len(parts[1]) != 64:
+        return None
+    try:
+        int(parts[1], 16)
+        int(parts[2], 16)
+    except ValueError:
+        return None
+    return parts[1]
+
+
+def _version_binds_content(
+    mapping: OriginalPtsMapping,
+    rows: Sequence[PtsMappingRow],
+) -> bool:
+    return _version_digest(mapping.timestamp_mapping_version) == _mapping_content_digest(
+        mapping, rows
+    )
 
 
 def _timestamp_ms(timestamp: RawTimestamp) -> Fraction:
@@ -172,10 +255,20 @@ policy, average FPS, requested-cut offset, or implied terminal cadence is used.
     )
     mapping = OriginalPtsMapping(
         revision, policy, pairs, (), source_origin_ms, requested_start_ms,
-        timestamp_order, f"pts-{uuid4().hex}", "valid",
+        timestamp_order, f"pts-pending-{uuid4().hex}", "valid",
     )
     try:
-        mapping = replace(mapping, rows=_derive_rows(mapping))
+        rows = _derive_rows(mapping)
+        content_digest = _mapping_content_digest(mapping, rows)
+        version = f"pts-{content_digest}-{uuid4().hex}"
+        rows = tuple(
+            replace(row, timestamp_mapping_version=version) for row in rows
+        )
+        mapping = replace(
+            mapping,
+            rows=rows,
+            timestamp_mapping_version=version,
+        )
         validation = validate_mapping(mapping, _threshold(policy))
         if validation.valid:
             return mapping
@@ -202,6 +295,8 @@ def validate_mapping(mapping: OriginalPtsMapping, max_error_ms: int) -> MappingV
             raise _invalid("mapping error exceeds frozen validation threshold")
         if mapping.rows != expected:
             raise _invalid("mapping rows do not match original timestamp evidence")
+        if not _version_binds_content(mapping, expected):
+            raise _invalid("timestamp mapping version is not bound to its contents")
         if mapping.mapping_status != "valid" or mapping.failure_reasons:
             raise _invalid("mapping is invalid or stale")
     except CausalQAError as error:
@@ -249,6 +344,41 @@ def map_local_range(mapping: OriginalPtsMapping, local_start_ms: int, local_end_
     )
 
 
+def _project_full_coverage(
+    mapping: OriginalPtsMapping,
+) -> tuple[LocalTimeSpan, GlobalTimeSpan, Fraction, Fraction, Fraction]:
+    """Project the complete proved fractional coverage inward to public integers."""
+    if len(mapping.rows) < 2:
+        raise _invalid("mapping has no complete coverage")
+    first, last = mapping.rows[0], mapping.rows[-1]
+    local_start_exact, local_end_exact = first.local_ms, last.local_ms
+    global_start_exact, global_end_exact = first.global_ms, last.global_ms
+    local_start, local_end = ceil(local_start_exact), floor(local_end_exact)
+    global_start, global_end = ceil(global_start_exact), floor(global_end_exact)
+    if local_end <= local_start or global_end <= global_start:
+        raise _invalid("proved mapping coverage projects to an empty range")
+    rounding_error = max(
+        local_start - local_start_exact,
+        local_end_exact - local_end,
+        global_start - global_start_exact,
+        global_end_exact - global_end,
+    )
+    error = max(row.mapping_error_ms for row in mapping.rows) + rounding_error
+    if error > _threshold(mapping.policy):
+        raise _invalid("projected mapping coverage exceeds the frozen error budget")
+    return (
+        LocalTimeSpan(
+            local_start,
+            local_end,
+            TimeBasis.PHYSICAL_SEGMENT_LOCAL,
+        ),
+        GlobalTimeSpan(global_start, global_end),
+        local_start_exact,
+        local_end_exact,
+        error,
+    )
+
+
 def map_physical_segment(segment: PhysicalSegment, mapping: OriginalPtsMapping) -> AnalysisWindowMapping:
     _require_valid(mapping)
     if not isinstance(segment, PhysicalSegment) or not isinstance(segment.artifact, ArtifactRef):
@@ -274,13 +404,13 @@ def map_physical_segment(segment: PhysicalSegment, mapping: OriginalPtsMapping) 
         raise _invalid("segment provenance or mapping identity mismatch")
     if not segment.physical_segment_id or not segment.provenance:
         raise _invalid("segment identity and provenance are required")
-    mapped = map_local_range(mapping, ceil(mapping.rows[0].local_ms), floor(mapping.rows[-1].local_ms))
-    if mapped.global_range != segment.actual_range:
+    local_range, global_range, _, _, _ = _project_full_coverage(mapping)
+    if global_range != segment.actual_range:
         raise _invalid("segment actual range differs from proved mapping coverage")
     return AnalysisWindowMapping(
         segment.physical_segment_id,
         TimelineContext(revision.revision_id, revision.source_checksum, revision.timeline_version),
-        mapped.local_range, mapped.global_range, mapping.timestamp_mapping_version,
+        local_range, global_range, mapping.timestamp_mapping_version,
         mapping.policy.config_hash,
     )
 
@@ -294,9 +424,18 @@ def require_mapping_dependency(dependency: AnalysisWindowMapping, mapping: Origi
         if (dependency.timestamp_mapping_version != mapping.timestamp_mapping_version
                 or dependency.policy_config_hash != mapping.policy.config_hash):
             raise _invalid("dependency was produced by a different mapping version or policy")
-        mapped = map_local_range(mapping, dependency.local_range.start_ms, dependency.local_range.end_ms)
+        mapped = map_local_range(
+            mapping,
+            dependency.local_range.start_ms,
+            dependency.local_range.end_ms,
+        )
         if mapped.global_range != dependency.global_range:
-            raise _invalid("dependency range no longer matches mapping")
+            local_range, global_range, _, _, _ = _project_full_coverage(mapping)
+            if (
+                dependency.local_range != local_range
+                or dependency.global_range != global_range
+            ):
+                raise _invalid("dependency range no longer matches mapping")
     except CausalQAError as error:
         raise _invalid(str(error), dependency_status="stale") from error
 
