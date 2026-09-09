@@ -20,6 +20,7 @@ RUNTIME_TABLES = {
     "agent_ledger",
     "tool_calls",
     "tool_attempts",
+    "provider_calls",
     "transcript_entries",
     "observation_artifact_refs",
 }
@@ -121,6 +122,14 @@ def test_runtime_schema_contains_later_phase4a_metadata_columns() -> None:
             "previous_entry_digest",
             "entry_digest",
         },
+        "tool_calls": {
+            "tool_call_id",
+            "run_id",
+            "budget_ceiling_json",
+            "budget_before_json",
+            "budget_after_json",
+            "deadline_at",
+        },
         "tool_attempts": {
             "attempt_id",
             "tool_call_id",
@@ -132,6 +141,7 @@ def test_runtime_schema_contains_later_phase4a_metadata_columns() -> None:
             "input_digest",
             "output_digest",
             "schema_version",
+            "budget_ceiling_json",
             "budget_before_json",
             "budget_after_json",
             "retry_count",
@@ -139,6 +149,26 @@ def test_runtime_schema_contains_later_phase4a_metadata_columns() -> None:
             "reason_code",
             "error_code",
             "started_at",
+            "deadline_at",
+            "finished_at",
+        },
+        "provider_calls": {
+            "run_id",
+            "provider_name",
+            "provider_call_id",
+            "tool_call_id",
+            "attempt_id",
+            "status",
+            "input_digest",
+            "output_digest",
+            "schema_version",
+            "budget_ceiling_json",
+            "budget_before_json",
+            "budget_after_json",
+            "retry_count",
+            "lease_id",
+            "started_at",
+            "deadline_at",
             "finished_at",
         },
         "transcript_entries": {
@@ -215,6 +245,131 @@ def test_runtime_migration_has_no_0002_foreign_key_or_binary_vector_storage() ->
     assert "float[]" not in runtime_sql
     assert "vector" not in runtime_sql
     assert "media_bytes" not in runtime_sql
+
+
+def test_provider_identity_is_unique_and_ledger_uses_a_composite_foreign_key() -> None:
+    connection = sqlite3.connect(":memory:")
+    connection.execute("PRAGMA foreign_keys = ON")
+    MigrationRunner(runtime_branch_migrations()).apply(connection)
+
+    unique_indexes = []
+    for index in connection.execute("PRAGMA index_list(provider_calls)"):
+        if index[2]:
+            unique_indexes.append(
+                tuple(
+                    row[2]
+                    for row in connection.execute(
+                        f"PRAGMA index_info({index[1]})"
+                    )
+                )
+            )
+    assert (
+        "run_id",
+        "provider_name",
+        "provider_call_id",
+    ) in unique_indexes
+
+    provider_fk_rows = [
+        row
+        for row in connection.execute("PRAGMA foreign_key_list(agent_ledger)")
+        if row[2] == "provider_calls"
+    ]
+    provider_fk_rows.sort(key=lambda row: row[1])
+    assert [(row[3], row[4]) for row in provider_fk_rows] == [
+        ("run_id", "run_id"),
+        ("provider_name", "provider_name"),
+        ("provider_call_id", "provider_call_id"),
+    ]
+
+
+def test_composite_foreign_keys_reject_cross_run_ledger_dimensions() -> None:
+    from tests.runtime.test_ledger_lifecycle import (
+        create_persisted_run,
+        make_repository,
+    )
+    from tests.runtime.test_tool_attempt_lifecycle import make_tool_call
+
+    connection = sqlite3.connect(":memory:")
+    connection.execute("PRAGMA foreign_keys = ON")
+    repository = make_repository(connection)
+    run_a = create_persisted_run(repository, "raw-owner-a")
+    run_b = create_persisted_run(repository, "raw-owner-b")
+    attempt = repository.begin_attempt(
+        make_tool_call(run_a.run_id, tool_call_id="tool-call-raw-owner-a")
+    )
+    running = repository.start_attempt(
+        attempt.attempt_id,
+        provider_call_id="provider-call-raw-owner-a",
+    )
+
+    dimensions = (
+        (
+            "tool_call",
+            running.tool_call_id,
+            running.tool_call_id,
+            None,
+            None,
+            None,
+        ),
+        (
+            "attempt",
+            running.attempt_id,
+            running.tool_call_id,
+            running.attempt_id,
+            None,
+            None,
+        ),
+        (
+            "provider_call",
+            running.provider_call_id,
+            running.tool_call_id,
+            running.attempt_id,
+            running.provider_name,
+            running.provider_call_id,
+        ),
+    )
+    for sequence_no, values in enumerate(dimensions, start=100):
+        subject_kind, subject_id, tool_call_id, attempt_id, provider_name, provider_call_id = values
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                """
+                INSERT INTO agent_ledger(
+                    entry_id, run_id, sequence_no, subject_kind, subject_id,
+                    event_type, status, phase, phase_id, tool_name, tool_call_id,
+                    attempt_id, provider_name, provider_call_id, input_digest,
+                    schema_version, budget_before_json, budget_after_json,
+                    retry_count, metadata_json, entry_digest, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?)
+                """,
+                (
+                    f"raw-cross-run-{sequence_no}",
+                    run_b.run_id,
+                    sequence_no,
+                    subject_kind,
+                    subject_id,
+                    f"{subject_kind}_pending",
+                    "pending",
+                    running.phase.value,
+                    running.phase_id,
+                    running.tool_name,
+                    tool_call_id,
+                    attempt_id,
+                    provider_name,
+                    provider_call_id,
+                    running.input_digest,
+                    running.schema_version,
+                    "{}",
+                    "{}",
+                    running.retry_count,
+                    "{}",
+                    f"sha256:raw-cross-run-{sequence_no}",
+                    "2026-09-07T00:00:00+00:00",
+                ),
+            )
+        connection.rollback()
+
+    assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
 def test_runtime_append_only_tables_reject_update_and_delete() -> None:

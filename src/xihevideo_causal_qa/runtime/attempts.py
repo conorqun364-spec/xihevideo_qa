@@ -29,6 +29,9 @@ ATTEMPT_TERMINAL_STATUSES = frozenset(
 ATTEMPT_LIFECYCLE_STATUSES = frozenset(
     {ExecutionStatus.PENDING, ExecutionStatus.RUNNING, *ATTEMPT_TERMINAL_STATUSES}
 )
+ATTEMPT_RETRYABLE_STATUSES = frozenset(
+    {ExecutionStatus.FAILED_RETRYABLE, ExecutionStatus.ORPHANED}
+)
 
 
 def _require_text(name: str, value: object) -> str:
@@ -84,6 +87,35 @@ def _freeze_budget(
     return freeze_value(dict(sorted(normalized.items())))
 
 
+def _validate_budget_bounds(
+    *,
+    ceiling: Mapping[str, int | float],
+    before: Mapping[str, int | float],
+    after: Mapping[str, int | float],
+) -> None:
+    ceiling_keys = set(ceiling)
+    before_keys = set(before)
+    after_keys = set(after)
+    if ceiling_keys != before_keys or before_keys != after_keys:
+        raise ContractError(
+            ErrorCode.CONTRACT_INVALID,
+            "budget resource keys cannot change across a tool lifecycle",
+        )
+    for key in sorted(ceiling_keys):
+        if before[key] > ceiling[key]:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "budget_before cannot exceed the tool budget ceiling",
+                details={"resource": key},
+            )
+        if after[key] > before[key]:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "budget_after cannot exceed budget_before",
+                details={"resource": key},
+            )
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ToolCall:
     tool_call_id: str
@@ -96,11 +128,14 @@ class ToolCall:
     resource_id: str | None
     input_digest: str
     schema_version: str
+    budget_ceiling: Mapping[str, int | float]
     budget_before: Mapping[str, int | float]
     budget_after: Mapping[str, int | float]
+    retry_count: int
     lease_id: str | None
     idempotent: bool
     idempotency_key: str | None
+    deadline_at: datetime | None
     created_at: datetime
     status: ExecutionStatus = ExecutionStatus.PENDING
     output_digest: str | None = None
@@ -119,6 +154,7 @@ class ToolCall:
         tool_name: str,
         input_digest: str,
         schema_version: str = ATTEMPT_SCHEMA_VERSION,
+        budget_ceiling: Mapping[str, int | float] | None = None,
         budget_before: Mapping[str, int | float] | None = None,
         provider_name: str | None = None,
         resource_class: str | None = None,
@@ -126,10 +162,12 @@ class ToolCall:
         lease_id: str | None = None,
         idempotent: bool = False,
         idempotency_key: str | None = None,
+        deadline_at: datetime | None = None,
         tool_call_id: str | None = None,
         created_at: datetime | None = None,
     ) -> "ToolCall":
         initial_budget = budget_before or {}
+        initial_ceiling = initial_budget if budget_ceiling is None else budget_ceiling
         return cls(
             tool_call_id=tool_call_id or f"tool-call-{uuid4().hex}",
             run_id=run_id,
@@ -141,11 +179,14 @@ class ToolCall:
             resource_id=resource_id,
             input_digest=input_digest,
             schema_version=schema_version,
+            budget_ceiling=initial_ceiling,
             budget_before=initial_budget,
             budget_after=initial_budget,
+            retry_count=0,
             lease_id=lease_id,
             idempotent=idempotent,
             idempotency_key=idempotency_key,
+            deadline_at=deadline_at,
             created_at=created_at or datetime.now(timezone.utc),
         )
 
@@ -207,6 +248,11 @@ class ToolCall:
                 ) from exc
         object.__setattr__(
             self,
+            "budget_ceiling",
+            _freeze_budget("budget_ceiling", self.budget_ceiling),
+        )
+        object.__setattr__(
+            self,
             "budget_before",
             _freeze_budget("budget_before", self.budget_before),
         )
@@ -215,7 +261,27 @@ class ToolCall:
             "budget_after",
             _freeze_budget("budget_after", self.budget_after),
         )
+        _validate_budget_bounds(
+            ceiling=self.budget_ceiling,
+            before=self.budget_before,
+            after=self.budget_after,
+        )
+        if (
+            isinstance(self.retry_count, bool)
+            or not isinstance(self.retry_count, int)
+            or self.retry_count < 0
+        ):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "retry_count must be a non-negative integer",
+            )
         created_at = _require_timestamp("created_at", self.created_at)
+        if self.deadline_at is not None:
+            object.__setattr__(
+                self,
+                "deadline_at",
+                _require_timestamp("deadline_at", self.deadline_at),
+            )
         for name in ("started_at", "finished_at"):
             value = getattr(self, name)
             if value is not None:
@@ -244,12 +310,22 @@ class ToolCall:
                 "resource_id": self.resource_id,
                 "input_digest": self.input_digest,
                 "schema_version": self.schema_version,
+                "budget_ceiling": self.budget_ceiling,
                 "budget_before": self.budget_before,
+                "deadline_at": self.deadline_at,
                 "lease_id": self.lease_id,
                 "idempotent": self.idempotent,
                 "idempotency_key": self.idempotency_key,
             }
         )
+
+    @property
+    def is_terminal(self) -> bool:
+        return self.status in ATTEMPT_TERMINAL_STATUSES
+
+    @property
+    def succeeded(self) -> bool:
+        return self.status is ExecutionStatus.SUCCEEDED
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -342,12 +418,14 @@ class ToolAttempt:
     input_digest: str
     output_digest: str | None
     schema_version: str
+    budget_ceiling: Mapping[str, int | float]
     budget_before: Mapping[str, int | float]
     budget_after: Mapping[str, int | float]
     retry_count: int
     lease_id: str | None
     idempotent: bool
     idempotency_key: str | None
+    deadline_at: datetime | None
     created_at: datetime
     started_at: datetime | None = None
     finished_at: datetime | None = None
@@ -423,6 +501,11 @@ class ToolAttempt:
                 ) from exc
         object.__setattr__(
             self,
+            "budget_ceiling",
+            _freeze_budget("budget_ceiling", self.budget_ceiling),
+        )
+        object.__setattr__(
+            self,
             "budget_before",
             _freeze_budget("budget_before", self.budget_before),
         )
@@ -431,7 +514,18 @@ class ToolAttempt:
             "budget_after",
             _freeze_budget("budget_after", self.budget_after),
         )
+        _validate_budget_bounds(
+            ceiling=self.budget_ceiling,
+            before=self.budget_before,
+            after=self.budget_after,
+        )
         created_at = _require_timestamp("created_at", self.created_at)
+        if self.deadline_at is not None:
+            object.__setattr__(
+                self,
+                "deadline_at",
+                _require_timestamp("deadline_at", self.deadline_at),
+            )
         for name in ("started_at", "finished_at"):
             value = getattr(self, name)
             if value is not None:
@@ -542,12 +636,14 @@ def begin_attempt(
         input_digest=tool_call.input_digest,
         output_digest=None,
         schema_version=tool_call.schema_version,
+        budget_ceiling=tool_call.budget_ceiling,
         budget_before=tool_call.budget_before,
         budget_after=tool_call.budget_before,
         retry_count=retry_count,
         lease_id=tool_call.lease_id,
         idempotent=tool_call.idempotent,
         idempotency_key=tool_call.idempotency_key,
+        deadline_at=tool_call.deadline_at,
         created_at=resolved_created_at,
     )
 
@@ -639,6 +735,7 @@ AttemptTerminal = ToolAttemptTerminal
 
 __all__ = [
     "ATTEMPT_LIFECYCLE_STATUSES",
+    "ATTEMPT_RETRYABLE_STATUSES",
     "ATTEMPT_SCHEMA_VERSION",
     "ATTEMPT_TERMINAL_STATUSES",
     "AttemptTerminal",

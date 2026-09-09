@@ -30,6 +30,13 @@ LEDGER_TERMINAL_STATUSES = frozenset(
 LEDGER_LIFECYCLE_STATUSES = frozenset(
     {ExecutionStatus.PENDING, ExecutionStatus.RUNNING, *LEDGER_TERMINAL_STATUSES}
 )
+LEDGER_LIFECYCLE_TRANSITIONS = {
+    None: frozenset({ExecutionStatus.PENDING}),
+    ExecutionStatus.PENDING: frozenset(
+        {ExecutionStatus.RUNNING, *LEDGER_TERMINAL_STATUSES}
+    ),
+    ExecutionStatus.RUNNING: LEDGER_TERMINAL_STATUSES,
+}
 
 
 class LedgerSubjectKind(str, Enum):
@@ -39,6 +46,35 @@ class LedgerSubjectKind(str, Enum):
     ATTEMPT = "attempt"
     PROVIDER_CALL = "provider_call"
     RESOURCE = "resource"
+
+
+def validate_ledger_transition(
+    previous_status: ExecutionStatus | None,
+    next_status: ExecutionStatus,
+) -> None:
+    resolved_previous = (
+        None if previous_status is None else ExecutionStatus(previous_status)
+    )
+    resolved_next = ExecutionStatus(next_status)
+    allowed = LEDGER_LIFECYCLE_TRANSITIONS.get(resolved_previous, frozenset())
+    if resolved_next in allowed:
+        return
+    error_code = (
+        ErrorCode.DUPLICATE_TERMINAL
+        if resolved_previous in LEDGER_TERMINAL_STATUSES
+        and resolved_next in LEDGER_TERMINAL_STATUSES
+        else ErrorCode.INVALID_PHASE_TRANSITION
+    )
+    raise ContractError(
+        error_code,
+        "ledger lifecycle transition is not allowed",
+        details={
+            "previous_status": (
+                None if resolved_previous is None else resolved_previous.value
+            ),
+            "next_status": resolved_next.value,
+        },
+    )
 
 
 def _require_text(name: str, value: object) -> str:
@@ -237,6 +273,7 @@ class LedgerEntry:
                 name,
                 _optional_text(name, getattr(self, name)),
             )
+        self._validate_subject_dimensions()
         if self.error_code is not None:
             try:
                 object.__setattr__(self, "error_code", ErrorCode(self.error_code))
@@ -314,6 +351,128 @@ class LedgerEntry:
                     "ledger entry digest does not match its contents",
                 )
 
+    def _validate_subject_dimensions(self) -> None:
+        def reject(message: str) -> None:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                message,
+                details={
+                    "subject_kind": self.subject_kind.value,
+                    "subject_id": self.subject_id,
+                },
+            )
+
+        if (self.phase is None) != (self.phase_id is None):
+            reject("ledger phase and phase_id must be provided together")
+        if self.tool_call_id is not None and (
+            self.phase is None or self.phase_id is None or self.tool_name is None
+        ):
+            reject("tool_call_id requires phase, phase_id, and tool_name")
+        if self.attempt_id is not None and self.tool_call_id is None:
+            reject("attempt_id requires tool_call_id")
+        if self.provider_call_id is not None and (
+            self.provider_name is None or self.attempt_id is None
+        ):
+            reject("provider_call_id requires provider_name and attempt_id")
+        if (self.resource_class is None) != (self.resource_id is None):
+            reject("resource_class and resource_id must be provided together")
+
+        if self.subject_kind is LedgerSubjectKind.RUN:
+            if self.subject_id != self.run_id:
+                reject("run ledger subject_id must equal run_id")
+            if any(
+                value is not None
+                for value in (
+                    self.phase,
+                    self.phase_id,
+                    self.tool_name,
+                    self.tool_call_id,
+                    self.attempt_id,
+                    self.provider_name,
+                    self.provider_call_id,
+                    self.resource_class,
+                    self.resource_id,
+                )
+            ):
+                reject("run ledger entries cannot carry child identity dimensions")
+            return
+
+        if self.subject_kind is LedgerSubjectKind.PHASE:
+            if self.phase is None or self.phase_id is None:
+                reject("phase ledger entries require phase and phase_id")
+            if self.subject_id != self.phase_id:
+                reject("phase ledger subject_id must equal phase_id")
+            if any(
+                value is not None
+                for value in (
+                    self.tool_name,
+                    self.tool_call_id,
+                    self.attempt_id,
+                    self.provider_name,
+                    self.provider_call_id,
+                    self.resource_class,
+                    self.resource_id,
+                )
+            ):
+                reject("phase ledger entries cannot carry child identity dimensions")
+            return
+
+        if self.subject_kind is LedgerSubjectKind.TOOL_CALL:
+            if any(
+                value is None
+                for value in (
+                    self.phase,
+                    self.phase_id,
+                    self.tool_name,
+                    self.tool_call_id,
+                )
+            ):
+                reject("tool call ledger entries require tool identity dimensions")
+            if self.subject_id != self.tool_call_id:
+                reject("tool call ledger subject_id must equal tool_call_id")
+            if self.attempt_id is not None or self.provider_call_id is not None:
+                reject("tool call ledger entries cannot carry attempt/provider IDs")
+            return
+
+        if self.subject_kind is LedgerSubjectKind.ATTEMPT:
+            if any(
+                value is None
+                for value in (
+                    self.phase,
+                    self.phase_id,
+                    self.tool_name,
+                    self.tool_call_id,
+                    self.attempt_id,
+                )
+            ):
+                reject("attempt ledger entries require attempt identity dimensions")
+            if self.subject_id != self.attempt_id:
+                reject("attempt ledger subject_id must equal attempt_id")
+            return
+
+        if self.subject_kind is LedgerSubjectKind.PROVIDER_CALL:
+            if any(
+                value is None
+                for value in (
+                    self.phase,
+                    self.phase_id,
+                    self.tool_name,
+                    self.tool_call_id,
+                    self.attempt_id,
+                    self.provider_name,
+                    self.provider_call_id,
+                )
+            ):
+                reject("provider ledger entries require provider identity dimensions")
+            if self.subject_id != self.provider_call_id:
+                reject("provider ledger subject_id must equal provider_call_id")
+            return
+
+        if self.resource_class is None or self.resource_id is None:
+            reject("resource ledger entries require resource_class and resource_id")
+        if self.subject_id != self.resource_id:
+            reject("resource ledger subject_id must equal resource_id")
+
     @property
     def is_terminal(self) -> bool:
         return self.status in LEDGER_TERMINAL_STATUSES
@@ -355,8 +514,10 @@ class LedgerEntry:
 
 __all__ = [
     "LEDGER_LIFECYCLE_STATUSES",
+    "LEDGER_LIFECYCLE_TRANSITIONS",
     "LEDGER_SCHEMA_VERSION",
     "LEDGER_TERMINAL_STATUSES",
     "LedgerEntry",
     "LedgerSubjectKind",
+    "validate_ledger_transition",
 ]

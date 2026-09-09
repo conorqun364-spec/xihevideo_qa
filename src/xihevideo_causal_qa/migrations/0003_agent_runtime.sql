@@ -86,6 +86,7 @@ CREATE TABLE tool_calls (
     input_digest TEXT NOT NULL,
     output_digest TEXT,
     schema_version TEXT NOT NULL,
+    budget_ceiling_json TEXT NOT NULL,
     budget_before_json TEXT NOT NULL,
     budget_after_json TEXT NOT NULL,
     retry_count INTEGER NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
@@ -95,10 +96,12 @@ CREATE TABLE tool_calls (
     identity_digest TEXT NOT NULL,
     reason_code TEXT,
     error_code TEXT,
+    deadline_at TEXT,
     created_at TEXT NOT NULL,
     started_at TEXT,
     finished_at TEXT,
-    FOREIGN KEY (run_id) REFERENCES agent_runs(run_id)
+    FOREIGN KEY (run_id) REFERENCES agent_runs(run_id),
+    UNIQUE (run_id, tool_call_id)
 );
 
 CREATE UNIQUE INDEX uq_tool_calls_run_idempotency
@@ -125,6 +128,7 @@ CREATE TABLE tool_attempts (
     input_digest TEXT NOT NULL,
     output_digest TEXT,
     schema_version TEXT NOT NULL,
+    budget_ceiling_json TEXT NOT NULL,
     budget_before_json TEXT NOT NULL,
     budget_after_json TEXT NOT NULL,
     retry_count INTEGER NOT NULL CHECK (retry_count >= 0),
@@ -133,18 +137,68 @@ CREATE TABLE tool_attempts (
     idempotency_key TEXT,
     reason_code TEXT,
     error_code TEXT,
+    deadline_at TEXT,
     created_at TEXT NOT NULL,
     started_at TEXT,
     finished_at TEXT,
     FOREIGN KEY (tool_call_id) REFERENCES tool_calls(tool_call_id),
     FOREIGN KEY (run_id) REFERENCES agent_runs(run_id),
-    UNIQUE (tool_call_id, retry_count)
+    FOREIGN KEY (run_id, tool_call_id)
+        REFERENCES tool_calls(run_id, tool_call_id),
+    UNIQUE (tool_call_id, retry_count),
+    UNIQUE (run_id, attempt_id),
+    UNIQUE (run_id, tool_call_id, attempt_id)
 );
 
 CREATE INDEX idx_tool_attempts_run ON tool_attempts(run_id, created_at);
 CREATE INDEX idx_tool_attempts_status ON tool_attempts(status, created_at);
 CREATE INDEX idx_tool_attempts_provider ON tool_attempts(provider_call_id);
 CREATE INDEX idx_tool_attempts_resource ON tool_attempts(resource_id, lease_id);
+
+CREATE TABLE provider_calls (
+    run_id TEXT NOT NULL,
+    provider_name TEXT NOT NULL,
+    provider_call_id TEXT NOT NULL,
+    tool_call_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    phase_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    resource_class TEXT,
+    resource_id TEXT,
+    status TEXT NOT NULL,
+    input_digest TEXT NOT NULL,
+    output_digest TEXT,
+    schema_version TEXT NOT NULL,
+    budget_ceiling_json TEXT NOT NULL,
+    budget_before_json TEXT NOT NULL,
+    budget_after_json TEXT NOT NULL,
+    retry_count INTEGER NOT NULL CHECK (retry_count >= 0),
+    lease_id TEXT,
+    reason_code TEXT,
+    error_code TEXT,
+    deadline_at TEXT,
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT,
+    PRIMARY KEY (run_id, provider_name, provider_call_id),
+    FOREIGN KEY (run_id) REFERENCES agent_runs(run_id),
+    FOREIGN KEY (tool_call_id) REFERENCES tool_calls(tool_call_id),
+    FOREIGN KEY (attempt_id) REFERENCES tool_attempts(attempt_id),
+    FOREIGN KEY (run_id, tool_call_id)
+        REFERENCES tool_calls(run_id, tool_call_id),
+    FOREIGN KEY (run_id, attempt_id)
+        REFERENCES tool_attempts(run_id, attempt_id),
+    FOREIGN KEY (run_id, tool_call_id, attempt_id)
+        REFERENCES tool_attempts(run_id, tool_call_id, attempt_id)
+);
+
+CREATE INDEX idx_provider_calls_attempt
+    ON provider_calls(run_id, attempt_id, created_at);
+CREATE INDEX idx_provider_calls_status
+    ON provider_calls(run_id, status, created_at);
+CREATE INDEX idx_provider_calls_resource
+    ON provider_calls(resource_id, lease_id);
 
 CREATE TABLE agent_ledger (
     entry_id TEXT PRIMARY KEY,
@@ -180,6 +234,14 @@ CREATE TABLE agent_ledger (
     FOREIGN KEY (run_id) REFERENCES agent_runs(run_id),
     FOREIGN KEY (tool_call_id) REFERENCES tool_calls(tool_call_id),
     FOREIGN KEY (attempt_id) REFERENCES tool_attempts(attempt_id),
+    FOREIGN KEY (run_id, tool_call_id)
+        REFERENCES tool_calls(run_id, tool_call_id),
+    FOREIGN KEY (run_id, attempt_id)
+        REFERENCES tool_attempts(run_id, attempt_id),
+    FOREIGN KEY (run_id, tool_call_id, attempt_id)
+        REFERENCES tool_attempts(run_id, tool_call_id, attempt_id),
+    FOREIGN KEY (run_id, provider_name, provider_call_id)
+        REFERENCES provider_calls(run_id, provider_name, provider_call_id),
     UNIQUE (run_id, sequence_no)
 );
 
@@ -237,6 +299,12 @@ CREATE TABLE transcript_entries (
     FOREIGN KEY (parent_entry_id) REFERENCES transcript_entries(transcript_entry_id),
     FOREIGN KEY (tool_call_id) REFERENCES tool_calls(tool_call_id),
     FOREIGN KEY (attempt_id) REFERENCES tool_attempts(attempt_id),
+    FOREIGN KEY (run_id, tool_call_id)
+        REFERENCES tool_calls(run_id, tool_call_id),
+    FOREIGN KEY (run_id, attempt_id)
+        REFERENCES tool_attempts(run_id, attempt_id),
+    FOREIGN KEY (run_id, tool_call_id, attempt_id)
+        REFERENCES tool_attempts(run_id, tool_call_id, attempt_id),
     UNIQUE (run_id, branch_id, sequence_no)
 );
 
@@ -273,7 +341,13 @@ CREATE TABLE observation_artifact_refs (
     created_at TEXT NOT NULL,
     FOREIGN KEY (run_id) REFERENCES agent_runs(run_id),
     FOREIGN KEY (tool_call_id) REFERENCES tool_calls(tool_call_id),
-    FOREIGN KEY (attempt_id) REFERENCES tool_attempts(attempt_id)
+    FOREIGN KEY (attempt_id) REFERENCES tool_attempts(attempt_id),
+    FOREIGN KEY (run_id, tool_call_id)
+        REFERENCES tool_calls(run_id, tool_call_id),
+    FOREIGN KEY (run_id, attempt_id)
+        REFERENCES tool_attempts(run_id, attempt_id),
+    FOREIGN KEY (run_id, tool_call_id, attempt_id)
+        REFERENCES tool_attempts(run_id, tool_call_id, attempt_id)
 );
 
 CREATE INDEX idx_observation_refs_run

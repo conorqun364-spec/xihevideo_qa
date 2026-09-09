@@ -85,7 +85,7 @@ def make_snapshot(run_id: str) -> object:
         main_model_version="1",
         allowed_tools_digest="sha256:tools",
         deadline=NOW + timedelta(hours=1),
-        budget={"tool_calls": 4, "tokens": 4_096},
+        budget={"provider_cost": 1.0, "tool_calls": 4, "tokens": 4_096},
     )
     return build_query_snapshot(request, policy)
 
@@ -363,45 +363,343 @@ def test_ledger_is_append_only_digest_chained_and_terminal_unique() -> None:
         )
 
 
+def make_phase_lifecycle_entry(
+    run_id: str,
+    *,
+    subject_id: str,
+    status: ExecutionStatus,
+    offset_minutes: int,
+) -> LedgerEntry:
+    terminal = status not in {ExecutionStatus.PENDING, ExecutionStatus.RUNNING}
+    return LedgerEntry.create(
+        entry_id=f"ledger-{subject_id}-{status.value}-{offset_minutes}",
+        run_id=run_id,
+        subject_kind=LedgerSubjectKind.PHASE,
+        subject_id=subject_id,
+        event_type=f"phase_{status.value}",
+        status=status,
+        phase=CausalPhase.ANCHOR_LOCALIZE,
+        phase_id=subject_id,
+        input_digest="sha256:phase-input",
+        output_digest=(
+            "sha256:phase-output" if status is ExecutionStatus.SUCCEEDED else None
+        ),
+        schema_version="phase-schema-v1",
+        budget_before={"tool_calls": 4},
+        budget_after={"tool_calls": 3 if terminal else 4},
+        reason_code=(
+            status.value
+            if terminal and status is not ExecutionStatus.SUCCEEDED
+            else None
+        ),
+        created_at=NOW + timedelta(minutes=offset_minutes),
+    )
+
+
+@pytest.mark.parametrize(
+    "first_status",
+    [ExecutionStatus.RUNNING, ExecutionStatus.FAILED_TERMINAL],
+)
+def test_ledger_first_lifecycle_event_must_be_pending(
+    first_status: ExecutionStatus,
+) -> None:
+    repository = make_repository()
+    run = create_persisted_run(repository, f"first-{first_status.value}")
+
+    with pytest.raises(ValueError) as rejected:
+        repository.append_ledger(
+            make_phase_lifecycle_entry(
+                run.run_id,
+                subject_id="phase-first",
+                status=first_status,
+                offset_minutes=1,
+            )
+        )
+
+    assert rejected.value.code is ErrorCode.INVALID_PHASE_TRANSITION
+
+
+def test_ledger_rejects_duplicate_backward_and_post_terminal_events() -> None:
+    repository = make_repository()
+    run = create_persisted_run(repository, "invalid-ledger-transitions")
+    subject_id = "phase-transition-1"
+
+    repository.append_ledger(
+        make_phase_lifecycle_entry(
+            run.run_id,
+            subject_id=subject_id,
+            status=ExecutionStatus.PENDING,
+            offset_minutes=1,
+        )
+    )
+    with pytest.raises(ValueError) as duplicate_pending:
+        repository.append_ledger(
+            make_phase_lifecycle_entry(
+                run.run_id,
+                subject_id=subject_id,
+                status=ExecutionStatus.PENDING,
+                offset_minutes=2,
+            )
+        )
+    assert duplicate_pending.value.code is ErrorCode.INVALID_PHASE_TRANSITION
+
+    repository.append_ledger(
+        make_phase_lifecycle_entry(
+            run.run_id,
+            subject_id=subject_id,
+            status=ExecutionStatus.RUNNING,
+            offset_minutes=3,
+        )
+    )
+    for status in (ExecutionStatus.RUNNING, ExecutionStatus.PENDING):
+        with pytest.raises(ValueError) as invalid_running:
+            repository.append_ledger(
+                make_phase_lifecycle_entry(
+                    run.run_id,
+                    subject_id=subject_id,
+                    status=status,
+                    offset_minutes=4,
+                )
+            )
+        assert invalid_running.value.code is ErrorCode.INVALID_PHASE_TRANSITION
+
+    repository.append_ledger(
+        make_phase_lifecycle_entry(
+            run.run_id,
+            subject_id=subject_id,
+            status=ExecutionStatus.SUCCEEDED,
+            offset_minutes=5,
+        )
+    )
+    for status in (ExecutionStatus.PENDING, ExecutionStatus.RUNNING):
+        with pytest.raises(ValueError) as after_terminal:
+            repository.append_ledger(
+                make_phase_lifecycle_entry(
+                    run.run_id,
+                    subject_id=subject_id,
+                    status=status,
+                    offset_minutes=6,
+                )
+            )
+        assert after_terminal.value.code is ErrorCode.INVALID_PHASE_TRANSITION
+
+    with pytest.raises(ValueError) as duplicate_terminal:
+        repository.append_ledger(
+            make_phase_lifecycle_entry(
+                run.run_id,
+                subject_id=subject_id,
+                status=ExecutionStatus.FAILED_TERMINAL,
+                offset_minutes=7,
+            )
+        )
+    assert duplicate_terminal.value.code is ErrorCode.DUPLICATE_TERMINAL
+
+
+@pytest.mark.parametrize(
+    ("subject_kind", "subject_id", "dimensions"),
+    [
+        (LedgerSubjectKind.RUN, "not-the-run", {}),
+        (
+            LedgerSubjectKind.PHASE,
+            "phase-subject",
+            {"phase_id": "phase-different", "phase": CausalPhase.ANCHOR_LOCALIZE},
+        ),
+        (
+            LedgerSubjectKind.TOOL_CALL,
+            "tool-call-subject",
+            {
+                "phase": CausalPhase.ANCHOR_LOCALIZE,
+                "phase_id": "phase-1",
+                "tool_name": "tool-a",
+                "tool_call_id": "tool-call-different",
+            },
+        ),
+        (
+            LedgerSubjectKind.ATTEMPT,
+            "attempt-subject",
+            {
+                "phase": CausalPhase.ANCHOR_LOCALIZE,
+                "phase_id": "phase-1",
+                "tool_name": "tool-a",
+                "tool_call_id": "tool-call-1",
+                "attempt_id": "attempt-different",
+            },
+        ),
+        (
+            LedgerSubjectKind.PROVIDER_CALL,
+            "provider-subject",
+            {
+                "tool_call_id": "tool-call-1",
+                "attempt_id": "attempt-1",
+                "phase": CausalPhase.ANCHOR_LOCALIZE,
+                "phase_id": "phase-1",
+                "tool_name": "tool-a",
+                "provider_name": "provider-a",
+                "provider_call_id": "provider-different",
+            },
+        ),
+        (
+            LedgerSubjectKind.RESOURCE,
+            "resource-subject",
+            {"resource_class": "gpu", "resource_id": "resource-different"},
+        ),
+    ],
+)
+def test_ledger_subject_kind_requires_its_matching_identity_dimension(
+    subject_kind: LedgerSubjectKind,
+    subject_id: str,
+    dimensions: dict[str, object],
+) -> None:
+    with pytest.raises(ValueError) as rejected:
+        LedgerEntry.create(
+            run_id="run-1",
+            subject_kind=subject_kind,
+            subject_id=subject_id,
+            event_type=f"{subject_kind.value}_pending",
+            status=ExecutionStatus.PENDING,
+            input_digest="sha256:input",
+            budget_before={},
+            budget_after={},
+            created_at=NOW,
+            **dimensions,
+        )
+
+    assert rejected.value.code is ErrorCode.CONTRACT_INVALID
+
+
+def test_ledger_subject_rejects_unrelated_identity_dimensions() -> None:
+    with pytest.raises(ValueError) as rejected:
+        LedgerEntry.create(
+            run_id="run-1",
+            subject_kind=LedgerSubjectKind.TOOL_CALL,
+            subject_id="tool-call-1",
+            event_type="tool_call_pending",
+            status=ExecutionStatus.PENDING,
+            tool_call_id="tool-call-1",
+            attempt_id="attempt-unrelated",
+            input_digest="sha256:input",
+            created_at=NOW,
+        )
+
+    assert rejected.value.code is ErrorCode.CONTRACT_INVALID
+
+
+def test_repository_rejects_ledger_dimensions_owned_by_another_run() -> None:
+    repository = make_repository()
+    run_a = create_persisted_run(repository, "ledger-owner-a")
+    run_b = create_persisted_run(repository, "ledger-owner-b")
+    from tests.runtime.test_tool_attempt_lifecycle import make_tool_call
+
+    attempt = repository.begin_attempt(
+        make_tool_call(run_a.run_id, tool_call_id="tool-call-owner-a")
+    )
+
+    with pytest.raises(ValueError) as tool_mismatch:
+        repository.append_ledger(
+            LedgerEntry.create(
+                run_id=run_b.run_id,
+                subject_kind=LedgerSubjectKind.TOOL_CALL,
+                subject_id=attempt.tool_call_id,
+                event_type="tool_call_pending",
+                status=ExecutionStatus.PENDING,
+                phase=CausalPhase.ANCHOR_CONFIRM,
+                phase_id=attempt.phase_id,
+                tool_name=attempt.tool_name,
+                tool_call_id=attempt.tool_call_id,
+                input_digest=attempt.input_digest,
+                created_at=NOW + timedelta(minutes=1),
+            )
+        )
+    assert tool_mismatch.value.code is ErrorCode.CONTRACT_INVALID
+
+    with pytest.raises(ValueError) as attempt_mismatch:
+        repository.append_ledger(
+            LedgerEntry.create(
+                run_id=run_b.run_id,
+                subject_kind=LedgerSubjectKind.ATTEMPT,
+                subject_id=attempt.attempt_id,
+                event_type="attempt_pending",
+                status=ExecutionStatus.PENDING,
+                phase=CausalPhase.ANCHOR_CONFIRM,
+                phase_id=attempt.phase_id,
+                tool_name=attempt.tool_name,
+                tool_call_id=attempt.tool_call_id,
+                attempt_id=attempt.attempt_id,
+                input_digest=attempt.input_digest,
+                created_at=NOW + timedelta(minutes=1),
+            )
+        )
+    assert attempt_mismatch.value.code is ErrorCode.CONTRACT_INVALID
+
+
+def test_repository_enables_foreign_keys_on_a_default_connection() -> None:
+    connection = sqlite3.connect(":memory:")
+    assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 0
+    MigrationRunner().apply(connection)
+
+    SQLiteRuntimeRepository(connection)
+
+    assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+
+
+def test_repository_rejects_foreign_keys_off_inside_an_existing_transaction() -> None:
+    connection = sqlite3.connect(":memory:")
+    MigrationRunner().apply(connection)
+    connection.execute("BEGIN")
+    connection.execute("SELECT 1")
+
+    with pytest.raises(ValueError) as rejected:
+        SQLiteRuntimeRepository(connection)
+
+    assert rejected.value.code is ErrorCode.CONTRACT_INVALID
+    assert connection.in_transaction
+    assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 0
+    connection.rollback()
+
+
+def test_repository_preserves_an_existing_transaction_when_foreign_keys_are_on() -> None:
+    connection = sqlite3.connect(":memory:")
+    connection.execute("PRAGMA foreign_keys = ON")
+    MigrationRunner().apply(connection)
+    connection.execute("BEGIN")
+    connection.execute("SELECT 1")
+
+    SQLiteRuntimeRepository(connection)
+
+    assert connection.in_transaction
+    assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+    connection.rollback()
+
+
 def test_ledger_lookup_filters_run_phase_tool_provider_and_resource_dimensions() -> None:
     repository = make_repository()
     run = create_persisted_run(repository, "dimensions")
-    entry = repository.append_ledger(
-        LedgerEntry.create(
-            entry_id="ledger-provider-1",
-            run_id=run.run_id,
-            subject_kind=LedgerSubjectKind.PROVIDER_CALL,
-            subject_id="provider-call-1",
-            event_type="provider_running",
-            status=ExecutionStatus.RUNNING,
-            phase=CausalPhase.ANCHOR_CONFIRM,
-            phase_id="phase-confirm-1",
-            tool_name="verify_video_candidate",
-            tool_call_id="tool-call-1",
-            attempt_id="attempt-1",
-            provider_name="provider-a",
-            provider_call_id="provider-call-1",
-            resource_class="gpu",
-            resource_id="gpu-0",
-            input_digest="sha256:provider-input",
-            output_digest=None,
-            schema_version="provider-schema-v1",
-            budget_before={"provider_cost": 1.0, "gpu_seconds": 5.0},
-            budget_after={"provider_cost": 1.0, "gpu_seconds": 5.0},
-            retry_count=2,
-            lease_id="lease-gpu-1",
-            created_at=NOW + timedelta(minutes=1),
-        )
+    from tests.runtime.test_tool_attempt_lifecycle import make_tool_call
+
+    pending = repository.begin_attempt(
+        make_tool_call(run.run_id, tool_call_id="tool-call-1")
     )
+    repository.start_attempt(
+        pending.attempt_id,
+        provider_call_id="provider-call-1",
+    )
+    entry = repository.list_ledger(
+        run_id=run.run_id,
+        subject_kind=LedgerSubjectKind.PROVIDER_CALL,
+        subject_id="provider-call-1",
+        status=ExecutionStatus.RUNNING,
+    )[0]
 
     filters = {
         "run_id": run.run_id,
+        "subject_kind": LedgerSubjectKind.PROVIDER_CALL,
         "phase_id": "phase-confirm-1",
         "tool_call_id": "tool-call-1",
-        "attempt_id": "attempt-1",
+        "attempt_id": pending.attempt_id,
         "provider_call_id": "provider-call-1",
         "resource_id": "gpu-0",
         "lease_id": "lease-gpu-1",
+        "status": ExecutionStatus.RUNNING,
     }
     assert repository.list_ledger(**filters) == (entry,)
     assert repository.list_ledger(run_id=run.run_id, phase=CausalPhase.ANCHOR_CONFIRM)

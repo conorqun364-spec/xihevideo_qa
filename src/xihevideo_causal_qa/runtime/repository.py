@@ -15,6 +15,7 @@ from uuid import uuid4
 from xihevideo_causal_qa.contracts import canonical_json
 from xihevideo_causal_qa.query.causal.contracts import CausalPhase, QuerySnapshot
 from xihevideo_causal_qa.runtime.attempts import (
+    ATTEMPT_RETRYABLE_STATUSES,
     ToolAttempt,
     ToolAttemptTerminal,
     ToolCall,
@@ -35,6 +36,7 @@ from xihevideo_causal_qa.runtime.ledger import (
     LEDGER_TERMINAL_STATUSES,
     LedgerEntry,
     LedgerSubjectKind,
+    validate_ledger_transition,
 )
 from xihevideo_causal_qa.runtime.run import (
     AgentRun,
@@ -42,6 +44,8 @@ from xihevideo_causal_qa.runtime.run import (
     create_run as build_run,
     reserve_run_identity as build_run_identity,
 )
+from xihevideo_causal_qa.runtime.artifacts import ObservationArtifactRef
+from xihevideo_causal_qa.runtime.transcript import TranscriptEntry
 
 
 Clock = Callable[[], datetime]
@@ -106,6 +110,24 @@ class SQLiteRuntimeRepository:
                 "SQLiteRuntimeRepository requires a sqlite3 connection",
             )
         self._connection = connection
+        foreign_keys_enabled = bool(
+            self._connection.execute("PRAGMA foreign_keys").fetchone()[0]
+        )
+        if not foreign_keys_enabled:
+            if self._connection.in_transaction:
+                raise ContractError(
+                    ErrorCode.CONTRACT_INVALID,
+                    "SQLite foreign keys must be enabled before an active transaction",
+                )
+            self._connection.execute("PRAGMA foreign_keys = ON")
+            foreign_keys_enabled = bool(
+                self._connection.execute("PRAGMA foreign_keys").fetchone()[0]
+            )
+        if not foreign_keys_enabled:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "SQLite runtime repository requires foreign key enforcement",
+            )
         self._connection.row_factory = sqlite3.Row
         self._clock = clock
         self._id_factory = id_factory
@@ -484,6 +506,153 @@ class SQLiteRuntimeRepository:
             ).fetchall()
         return tuple(self._ledger_from_row(row) for row in rows)
 
+    def append_transcript_entry(self, entry: TranscriptEntry) -> TranscriptEntry:
+        """Append one immutable transcript metadata row and return its chained form."""
+
+        if not isinstance(entry, TranscriptEntry):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "append_transcript_entry requires a TranscriptEntry",
+            )
+        with self._transaction():
+            return self._append_transcript_entry(entry)
+
+    def list_transcript_entries(
+        self,
+        *,
+        run_id: str | None = None,
+        trace_id: str | None = None,
+        branch_id: str | None = None,
+        tool_call_id: str | None = None,
+        attempt_id: str | None = None,
+        artifact_id: str | None = None,
+    ) -> tuple[TranscriptEntry, ...]:
+        filters: list[str] = []
+        parameters: list[object] = []
+        for column, value in {
+            "run_id": run_id,
+            "trace_id": trace_id,
+            "branch_id": branch_id,
+            "tool_call_id": tool_call_id,
+            "attempt_id": attempt_id,
+            "artifact_id": artifact_id,
+        }.items():
+            if value is not None:
+                filters.append(f"{column} = ?")
+                parameters.append(_required_text(column, value))
+        where = f" WHERE {' AND '.join(filters)}" if filters else ""
+        with self._lock:
+            rows = self._connection.execute(
+                f"""
+                SELECT * FROM transcript_entries{where}
+                ORDER BY run_id, branch_id, sequence_no
+                """,
+                parameters,
+            ).fetchall()
+        return tuple(self._transcript_from_row(row) for row in rows)
+
+    def append_observation_artifact(
+        self,
+        stored: ObservationArtifactRef,
+        *,
+        retention_policy_id: str | None = None,
+        retention_expires_at: datetime | None = None,
+    ) -> str:
+        """Persist an immutable scalar reference; never stores observation bytes."""
+
+        if not isinstance(stored, ObservationArtifactRef):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "append_observation_artifact requires an ObservationArtifactRef",
+            )
+        observation = stored.observation
+        reference = stored.artifact_ref
+        lease_id = stored.lease.lease_id if stored.lease is not None else None
+        with self._transaction():
+            run = self._get_run(observation.run_id)
+            if run.scope_digest != observation.scope.digest():
+                raise ContractError(
+                    ErrorCode.REVISION_MISMATCH,
+                    "observation scope does not match its AgentRun",
+                    details={"run_id": observation.run_id},
+                )
+            observation_ref_id = self._id_factory("observation-ref")
+            try:
+                self._connection.execute(
+                    """
+                    INSERT INTO observation_artifact_refs(
+                        observation_ref_id, observation_id, run_id, trace_id,
+                        phase, phase_id, tool_call_id, attempt_id, artifact_id,
+                        artifact_kind, content_digest, schema_version,
+                        projection_version, scope_digest, lease_id, storage_key,
+                        media_type, size_bytes, source_refs_json, provenance_json,
+                        retention_policy_id, retention_expires_at, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                              ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        observation_ref_id,
+                        observation.observation_id,
+                        observation.run_id,
+                        observation.trace_id,
+                        observation.phase.value,
+                        observation.phase_id,
+                        observation.tool_call_id,
+                        observation.attempt_id,
+                        reference.artifact_id,
+                        reference.kind.value,
+                        reference.content_digest,
+                        observation.schema_version,
+                        observation.projection_version,
+                        observation.scope.digest(),
+                        lease_id,
+                        reference.storage_key,
+                        reference.media_type,
+                        reference.size_bytes,
+                        canonical_json(reference.source_refs),
+                        canonical_json(reference.provenance),
+                        retention_policy_id,
+                        retention_expires_at.isoformat() if retention_expires_at else None,
+                        observation.created_at.isoformat(),
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ContractError(
+                    ErrorCode.CAS_CONFLICT,
+                    "observation artifact reference conflicts with persisted history",
+                    details={"artifact_id": reference.artifact_id},
+                ) from exc
+            return observation_ref_id
+
+    def list_observation_artifact_refs(
+        self,
+        *,
+        run_id: str | None = None,
+        trace_id: str | None = None,
+        artifact_id: str | None = None,
+    ) -> tuple[sqlite3.Row, ...]:
+        filters: list[str] = []
+        parameters: list[object] = []
+        for column, value in {
+            "run_id": run_id,
+            "trace_id": trace_id,
+            "artifact_id": artifact_id,
+        }.items():
+            if value is not None:
+                filters.append(f"{column} = ?")
+                parameters.append(_required_text(column, value))
+        where = f" WHERE {' AND '.join(filters)}" if filters else ""
+        with self._lock:
+            return tuple(
+                self._connection.execute(
+                    f"""
+                    SELECT * FROM observation_artifact_refs{where}
+                    ORDER BY run_id, created_at, observation_ref_id
+                    """,
+                    parameters,
+                ).fetchall()
+            )
+
     def begin_attempt(self, tool_call: ToolCall) -> ToolAttempt:
         if not isinstance(tool_call, ToolCall):
             raise ContractError(
@@ -496,13 +665,30 @@ class SQLiteRuntimeRepository:
                 "begin_attempt requires a new pending ToolCall",
             )
         with self._transaction():
-            if not self._run_exists(tool_call.run_id):
+            run = self._get_run(tool_call.run_id)
+            if tool_call.deadline_at != run.deadline_at:
                 raise ContractError(
                     ErrorCode.CONTRACT_INVALID,
-                    "tool call references an unknown AgentRun",
+                    "tool call deadline must match its AgentRun",
                     details={"run_id": tool_call.run_id},
                 )
-            persisted_call = self._resolve_tool_call(tool_call)
+            persisted_call, call_created = self._resolve_tool_call(tool_call)
+            if persisted_call.deadline_at != run.deadline_at:
+                raise ContractError(
+                    ErrorCode.CONTRACT_INVALID,
+                    "persisted tool call deadline must match its AgentRun",
+                    details={"run_id": persisted_call.run_id},
+                )
+            self._validate_tool_call_budget(run, persisted_call)
+            if persisted_call.is_terminal:
+                raise ContractError(
+                    ErrorCode.DUPLICATE_TERMINAL,
+                    "terminal tool calls cannot create another attempt",
+                    details={
+                        "tool_call_id": persisted_call.tool_call_id,
+                        "status": persisted_call.status.value,
+                    },
+                )
             latest_row = self._connection.execute(
                 """
                 SELECT * FROM tool_attempts
@@ -524,11 +710,15 @@ class SQLiteRuntimeRepository:
                     )
                 if not latest.is_terminal:
                     return latest
-                if latest.status not in {
-                    ExecutionStatus.FAILED_RETRYABLE,
-                    ExecutionStatus.ORPHANED,
-                }:
-                    return latest
+                if latest.status not in ATTEMPT_RETRYABLE_STATUSES:
+                    raise ContractError(
+                        ErrorCode.DUPLICATE_TERMINAL,
+                        "completed tool calls cannot create another attempt",
+                        details={
+                            "tool_call_id": persisted_call.tool_call_id,
+                            "status": latest.status.value,
+                        },
+                    )
 
             retry_count = 0 if latest is None else latest.retry_count + 1
             budget_before = (
@@ -563,21 +753,28 @@ class SQLiteRuntimeRepository:
                 created_at=created_at,
             )
             self._insert_attempt(attempt)
-            self._connection.execute(
+            updated = self._connection.execute(
                 """
                 UPDATE tool_calls
-                SET status = ?, output_digest = NULL, budget_after_json = ?,
-                    retry_count = ?, reason_code = NULL, error_code = NULL,
-                    started_at = NULL, finished_at = NULL
-                WHERE tool_call_id = ?
+                SET budget_after_json = ?, retry_count = ?
+                WHERE tool_call_id = ? AND status IN (?, ?)
                 """,
                 (
-                    ExecutionStatus.PENDING.value,
                     canonical_json(attempt.budget_before),
                     attempt.retry_count,
                     attempt.tool_call_id,
+                    ExecutionStatus.PENDING.value,
+                    ExecutionStatus.RUNNING.value,
                 ),
             )
+            if updated.rowcount != 1:
+                raise ContractError(
+                    ErrorCode.DUPLICATE_TERMINAL,
+                    "tool call became terminal before attempt creation",
+                    details={"tool_call_id": attempt.tool_call_id},
+                )
+            if call_created:
+                self._append_ledger(self._tool_call_ledger_entry(persisted_call))
             self._append_ledger(self._attempt_ledger_entry(attempt))
             return attempt
 
@@ -594,11 +791,33 @@ class SQLiteRuntimeRepository:
         )
         with self._transaction():
             current = self._get_attempt(resolved_attempt_id)
+            tool_call = self._get_tool_call(current.tool_call_id)
+            if tool_call.is_terminal:
+                raise ContractError(
+                    ErrorCode.DUPLICATE_TERMINAL,
+                    "terminal tool calls cannot start another attempt",
+                    details={"tool_call_id": tool_call.tool_call_id},
+                )
             started = activate_attempt(
                 current,
                 started_at=max(self._clock(), current.created_at),
                 provider_call_id=resolved_provider_call_id,
             )
+            if started.provider_call_id is not None:
+                if started.provider_name is None:
+                    raise ContractError(
+                        ErrorCode.CONTRACT_INVALID,
+                        "provider_call_id requires provider_name",
+                        details={"attempt_id": started.attempt_id},
+                    )
+                provider_pending = replace(
+                    current,
+                    provider_call_id=started.provider_call_id,
+                )
+                self._insert_provider_call(provider_pending)
+                self._append_ledger(
+                    self._provider_call_ledger_entry(provider_pending)
+                )
             updated = self._connection.execute(
                 """
                 UPDATE tool_attempts
@@ -619,18 +838,58 @@ class SQLiteRuntimeRepository:
                     "tool attempt start lost its compare-and-set race",
                     details={"attempt_id": started.attempt_id},
                 )
-            self._connection.execute(
+            if started.provider_call_id is not None:
+                provider_started = self._connection.execute(
+                    """
+                    UPDATE provider_calls
+                    SET status = ?, started_at = ?
+                    WHERE run_id = ? AND provider_name = ?
+                        AND provider_call_id = ? AND status = ?
+                    """,
+                    (
+                        ExecutionStatus.RUNNING.value,
+                        started.started_at.isoformat() if started.started_at else None,
+                        started.run_id,
+                        started.provider_name,
+                        started.provider_call_id,
+                        ExecutionStatus.PENDING.value,
+                    ),
+                )
+                if provider_started.rowcount != 1:
+                    raise ContractError(
+                        ErrorCode.CAS_CONFLICT,
+                        "provider call start lost its compare-and-set race",
+                        details={"provider_call_id": started.provider_call_id},
+                    )
+                self._append_ledger(self._provider_call_ledger_entry(started))
+            call_started = self._connection.execute(
                 """
                 UPDATE tool_calls
-                SET status = ?, started_at = ?, finished_at = NULL
-                WHERE tool_call_id = ?
+                SET status = ?, started_at = ?
+                WHERE tool_call_id = ? AND status = ?
                 """,
                 (
                     started.status.value,
                     started.started_at.isoformat() if started.started_at else None,
                     started.tool_call_id,
+                    ExecutionStatus.PENDING.value,
                 ),
             )
+            if call_started.rowcount == 1:
+                started_call = replace(
+                    tool_call,
+                    status=ExecutionStatus.RUNNING,
+                    started_at=started.started_at,
+                )
+                self._append_ledger(self._tool_call_ledger_entry(started_call))
+            else:
+                current_call = self._get_tool_call(started.tool_call_id)
+                if current_call.status is not ExecutionStatus.RUNNING:
+                    raise ContractError(
+                        ErrorCode.CAS_CONFLICT,
+                        "tool call start lost its compare-and-set race",
+                        details={"tool_call_id": current_call.tool_call_id},
+                    )
             self._append_ledger(self._attempt_ledger_entry(started))
             return started
 
@@ -650,6 +909,15 @@ class SQLiteRuntimeRepository:
                         "attempt_id": current.attempt_id,
                         "status": current.status.value,
                     },
+                )
+            if (
+                current.provider_call_id is None
+                and terminal.provider_call_id is not None
+            ):
+                raise ContractError(
+                    ErrorCode.CONTRACT_INVALID,
+                    "provider_call_id cannot first appear at attempt terminal",
+                    details={"attempt_id": current.attempt_id},
                 )
             completed = complete_attempt(current, terminal)
             updated = self._connection.execute(
@@ -681,27 +949,120 @@ class SQLiteRuntimeRepository:
                     "tool attempt terminal compare-and-set lost its race",
                     details={"attempt_id": completed.attempt_id},
                 )
-            self._connection.execute(
+            if completed.provider_call_id is not None:
+                provider_completed = self._connection.execute(
+                    """
+                    UPDATE provider_calls
+                    SET status = ?, output_digest = ?, budget_after_json = ?,
+                        lease_id = ?, resource_id = ?, reason_code = ?,
+                        error_code = ?, finished_at = ?
+                    WHERE run_id = ? AND provider_name = ?
+                        AND provider_call_id = ? AND status = ?
+                    """,
+                    (
+                        completed.status.value,
+                        completed.output_digest,
+                        canonical_json(completed.budget_after),
+                        completed.lease_id,
+                        completed.resource_id,
+                        completed.reason_code,
+                        completed.error_code.value if completed.error_code else None,
+                        (
+                            completed.finished_at.isoformat()
+                            if completed.finished_at
+                            else None
+                        ),
+                        completed.run_id,
+                        completed.provider_name,
+                        completed.provider_call_id,
+                        ExecutionStatus.RUNNING.value,
+                    ),
+                )
+                if provider_completed.rowcount != 1:
+                    raise ContractError(
+                        ErrorCode.DUPLICATE_TERMINAL,
+                        "provider call terminal compare-and-set lost its race",
+                        details={
+                            "provider_call_id": completed.provider_call_id,
+                        },
+                    )
+                self._append_ledger(
+                    self._provider_call_ledger_entry(completed)
+                )
+            self._append_ledger(self._attempt_ledger_entry(completed))
+            if completed.status in ATTEMPT_RETRYABLE_STATUSES:
+                summary_updated = self._connection.execute(
+                    """
+                    UPDATE tool_calls
+                    SET budget_after_json = ?, retry_count = ?, lease_id = ?
+                    WHERE tool_call_id = ? AND status IN (?, ?)
+                    """,
+                    (
+                        canonical_json(completed.budget_after),
+                        completed.retry_count,
+                        completed.lease_id,
+                        completed.tool_call_id,
+                        ExecutionStatus.PENDING.value,
+                        ExecutionStatus.RUNNING.value,
+                    ),
+                )
+                if summary_updated.rowcount != 1:
+                    raise ContractError(
+                        ErrorCode.DUPLICATE_TERMINAL,
+                        "retryable attempt cannot overwrite a terminal tool call",
+                        details={"tool_call_id": completed.tool_call_id},
+                    )
+                return completed
+
+            tool_call = self._get_tool_call(completed.tool_call_id)
+            completed_call = replace(
+                tool_call,
+                status=completed.status,
+                output_digest=completed.output_digest,
+                budget_after=completed.budget_after,
+                retry_count=completed.retry_count,
+                lease_id=completed.lease_id,
+                finished_at=completed.finished_at,
+                reason_code=completed.reason_code,
+                error_code=completed.error_code,
+            )
+            call_updated = self._connection.execute(
                 """
                 UPDATE tool_calls
                 SET status = ?, output_digest = ?, budget_after_json = ?,
                     retry_count = ?, lease_id = ?, reason_code = ?, error_code = ?,
                     finished_at = ?
-                WHERE tool_call_id = ?
+                WHERE tool_call_id = ? AND status IN (?, ?)
                 """,
                 (
-                    completed.status.value,
-                    completed.output_digest,
-                    canonical_json(completed.budget_after),
-                    completed.retry_count,
-                    completed.lease_id,
-                    completed.reason_code,
-                    completed.error_code.value if completed.error_code else None,
-                    completed.finished_at.isoformat() if completed.finished_at else None,
-                    completed.tool_call_id,
+                    completed_call.status.value,
+                    completed_call.output_digest,
+                    canonical_json(completed_call.budget_after),
+                    completed_call.retry_count,
+                    completed_call.lease_id,
+                    completed_call.reason_code,
+                    (
+                        completed_call.error_code.value
+                        if completed_call.error_code
+                        else None
+                    ),
+                    (
+                        completed_call.finished_at.isoformat()
+                        if completed_call.finished_at
+                        else None
+                    ),
+                    completed_call.tool_call_id,
+                    ExecutionStatus.PENDING.value,
+                    ExecutionStatus.RUNNING.value,
                 ),
             )
-            self._append_ledger(self._attempt_ledger_entry(completed))
+            if call_updated.rowcount != 1:
+                raise ContractError(
+                    ErrorCode.DUPLICATE_TERMINAL,
+                    "tool call terminal compare-and-set lost its race",
+                    details={"tool_call_id": completed_call.tool_call_id},
+                )
+            self._append_ledger(self._tool_call_ledger_entry(completed_call))
             return completed
 
     def get_attempt(self, attempt_id: str) -> ToolAttempt:
@@ -718,6 +1079,23 @@ class SQLiteRuntimeRepository:
                 details={"attempt_id": resolved_attempt_id},
             )
         return self._attempt_from_row(row)
+
+    def get_tool_call(self, tool_call_id: str) -> ToolCall:
+        """Return one persisted tool call without opening a write transaction."""
+
+        resolved_tool_call_id = _required_text("tool_call_id", tool_call_id)
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM tool_calls WHERE tool_call_id = ?",
+                (resolved_tool_call_id,),
+            ).fetchone()
+        if row is None:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "tool call does not exist",
+                details={"tool_call_id": resolved_tool_call_id},
+            )
+        return self._tool_call_from_row(row)
 
     def list_attempts(
         self,
@@ -815,7 +1193,7 @@ class SQLiteRuntimeRepository:
                 details={"name": definition.name, "version": definition.version},
             ) from exc
 
-    def _resolve_tool_call(self, candidate: ToolCall) -> ToolCall:
+    def _resolve_tool_call(self, candidate: ToolCall) -> tuple[ToolCall, bool]:
         row: sqlite3.Row | None = None
         if candidate.idempotency_key is not None:
             row = self._connection.execute(
@@ -833,7 +1211,7 @@ class SQLiteRuntimeRepository:
                     "tool idempotency key aliases different immutable input",
                     details={"idempotency_key": candidate.idempotency_key},
                 )
-            return existing
+            return existing, False
 
         conflicting_id = self._connection.execute(
             "SELECT * FROM tool_calls WHERE tool_call_id = ?",
@@ -851,13 +1229,14 @@ class SQLiteRuntimeRepository:
                 INSERT INTO tool_calls(
                     tool_call_id, run_id, phase, phase_id, tool_name, provider_name,
                     resource_class, resource_id, status, input_digest, output_digest,
-                    schema_version, budget_before_json, budget_after_json,
+                    schema_version, budget_ceiling_json, budget_before_json,
+                    budget_after_json,
                     retry_count, lease_id, idempotent, idempotency_key,
-                    identity_digest, reason_code, error_code, created_at,
-                    started_at, finished_at
+                    identity_digest, reason_code, error_code, deadline_at,
+                    created_at, started_at, finished_at
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?
                 )
                 """,
                 (
@@ -873,6 +1252,7 @@ class SQLiteRuntimeRepository:
                     candidate.input_digest,
                     candidate.output_digest,
                     candidate.schema_version,
+                    canonical_json(candidate.budget_ceiling),
                     canonical_json(candidate.budget_before),
                     canonical_json(candidate.budget_after),
                     0,
@@ -882,6 +1262,11 @@ class SQLiteRuntimeRepository:
                     candidate.idempotency_digest(),
                     candidate.reason_code,
                     candidate.error_code.value if candidate.error_code else None,
+                    (
+                        candidate.deadline_at.isoformat()
+                        if candidate.deadline_at
+                        else None
+                    ),
                     candidate.created_at.isoformat(),
                     candidate.started_at.isoformat() if candidate.started_at else None,
                     candidate.finished_at.isoformat() if candidate.finished_at else None,
@@ -893,7 +1278,33 @@ class SQLiteRuntimeRepository:
                 "tool call identity conflicts with persisted history",
                 details={"tool_call_id": candidate.tool_call_id},
             ) from exc
-        return candidate
+        return candidate, True
+
+    @staticmethod
+    def _validate_tool_call_budget(run: AgentRun, tool_call: ToolCall) -> None:
+        run_budget = run.budget_before
+        unknown_resources = set(tool_call.budget_ceiling).difference(run_budget)
+        if unknown_resources:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "tool budget ceiling contains resources outside its AgentRun",
+                details={
+                    "run_id": run.run_id,
+                    "resources": sorted(unknown_resources),
+                },
+            )
+        for resource, ceiling in tool_call.budget_ceiling.items():
+            if ceiling > run_budget[resource]:
+                raise ContractError(
+                    ErrorCode.CONTRACT_INVALID,
+                    "tool budget ceiling cannot exceed its AgentRun budget",
+                    details={
+                        "run_id": run.run_id,
+                        "resource": resource,
+                        "ceiling": ceiling,
+                        "run_budget": run_budget[resource],
+                    },
+                )
 
     def _insert_attempt(self, attempt: ToolAttempt) -> None:
         try:
@@ -903,12 +1314,13 @@ class SQLiteRuntimeRepository:
                     attempt_id, tool_call_id, run_id, phase, phase_id, tool_name,
                     provider_name, provider_call_id, resource_class, resource_id,
                     status, input_digest, output_digest, schema_version,
-                    budget_before_json, budget_after_json, retry_count, lease_id,
-                    idempotent, idempotency_key, reason_code, error_code, created_at,
-                    started_at, finished_at
+                    budget_ceiling_json, budget_before_json, budget_after_json,
+                    retry_count, lease_id, idempotent, idempotency_key,
+                    reason_code, error_code, deadline_at, created_at, started_at,
+                    finished_at
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 """,
                 (
@@ -926,6 +1338,7 @@ class SQLiteRuntimeRepository:
                     attempt.input_digest,
                     attempt.output_digest,
                     attempt.schema_version,
+                    canonical_json(attempt.budget_ceiling),
                     canonical_json(attempt.budget_before),
                     canonical_json(attempt.budget_after),
                     attempt.retry_count,
@@ -934,6 +1347,7 @@ class SQLiteRuntimeRepository:
                     attempt.idempotency_key,
                     attempt.reason_code,
                     attempt.error_code.value if attempt.error_code else None,
+                    attempt.deadline_at.isoformat() if attempt.deadline_at else None,
                     attempt.created_at.isoformat(),
                     attempt.started_at.isoformat() if attempt.started_at else None,
                     attempt.finished_at.isoformat() if attempt.finished_at else None,
@@ -946,6 +1360,63 @@ class SQLiteRuntimeRepository:
                 details={"attempt_id": attempt.attempt_id},
             ) from exc
 
+    def _insert_provider_call(self, attempt: ToolAttempt) -> None:
+        assert attempt.provider_name is not None
+        assert attempt.provider_call_id is not None
+        try:
+            self._connection.execute(
+                """
+                INSERT INTO provider_calls(
+                    run_id, provider_name, provider_call_id, tool_call_id,
+                    attempt_id, phase, phase_id, tool_name, resource_class,
+                    resource_id, status, input_digest, output_digest,
+                    schema_version, budget_ceiling_json, budget_before_json,
+                    budget_after_json, retry_count, lease_id, reason_code,
+                    error_code, deadline_at, created_at, started_at, finished_at
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?
+                )
+                """,
+                (
+                    attempt.run_id,
+                    attempt.provider_name,
+                    attempt.provider_call_id,
+                    attempt.tool_call_id,
+                    attempt.attempt_id,
+                    attempt.phase.value,
+                    attempt.phase_id,
+                    attempt.tool_name,
+                    attempt.resource_class,
+                    attempt.resource_id,
+                    ExecutionStatus.PENDING.value,
+                    attempt.input_digest,
+                    None,
+                    attempt.schema_version,
+                    canonical_json(attempt.budget_ceiling),
+                    canonical_json(attempt.budget_before),
+                    canonical_json(attempt.budget_before),
+                    attempt.retry_count,
+                    attempt.lease_id,
+                    None,
+                    None,
+                    attempt.deadline_at.isoformat() if attempt.deadline_at else None,
+                    attempt.created_at.isoformat(),
+                    None,
+                    None,
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ContractError(
+                ErrorCode.CAS_CONFLICT,
+                "provider call identity conflicts with persisted history",
+                details={
+                    "run_id": attempt.run_id,
+                    "provider_name": attempt.provider_name,
+                    "provider_call_id": attempt.provider_call_id,
+                },
+            ) from exc
+
     def _append_ledger(self, entry: LedgerEntry) -> LedgerEntry:
         if not self._run_exists(entry.run_id):
             raise ContractError(
@@ -953,16 +1424,31 @@ class SQLiteRuntimeRepository:
                 "ledger entry references an unknown AgentRun",
                 details={"run_id": entry.run_id},
             )
-        if entry.is_terminal and self._terminal_ledger_exists(entry):
-            raise ContractError(
-                ErrorCode.DUPLICATE_TERMINAL,
-                "ledger subject already has a terminal entry",
-                details={
+        self._validate_ledger_ownership(entry)
+        previous_subject = self._connection.execute(
+            """
+            SELECT status FROM agent_ledger
+            WHERE run_id = ? AND subject_kind = ? AND subject_id = ?
+            ORDER BY sequence_no DESC LIMIT 1
+            """,
+            (entry.run_id, entry.subject_kind.value, entry.subject_id),
+        ).fetchone()
+        previous_status = (
+            None
+            if previous_subject is None
+            else ExecutionStatus(previous_subject["status"])
+        )
+        try:
+            validate_ledger_transition(previous_status, entry.status)
+        except ContractError as exc:
+            exc.details.update(
+                {
                     "run_id": entry.run_id,
                     "subject_kind": entry.subject_kind.value,
                     "subject_id": entry.subject_id,
-                },
+                }
             )
+            raise
         previous = self._connection.execute(
             """
             SELECT sequence_no, entry_digest FROM agent_ledger
@@ -991,6 +1477,157 @@ class SQLiteRuntimeRepository:
                 details={"entry_id": persisted.entry_id},
             ) from exc
         return persisted
+
+    def _append_transcript_entry(self, entry: TranscriptEntry) -> TranscriptEntry:
+        if not self._run_exists(entry.run_id):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "transcript entry references an unknown AgentRun",
+                details={"run_id": entry.run_id},
+            )
+        run = self._get_run(entry.run_id)
+        if run.trace_id != entry.trace_id:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "transcript trace_id does not match its AgentRun",
+                details={"run_id": entry.run_id, "trace_id": entry.trace_id},
+            )
+        if entry.parent_entry_id is not None:
+            parent = self._connection.execute(
+                """
+                SELECT run_id, branch_id FROM transcript_entries
+                WHERE transcript_entry_id = ?
+                """,
+                (entry.parent_entry_id,),
+            ).fetchone()
+            if parent is None or parent["run_id"] != entry.run_id or parent["branch_id"] != entry.branch_id:
+                raise ContractError(
+                    ErrorCode.CONTRACT_INVALID,
+                    "transcript parent does not belong to the same run branch",
+                )
+        previous = self._connection.execute(
+            """
+            SELECT sequence_no, entry_digest FROM transcript_entries
+            WHERE run_id = ? AND branch_id = ?
+            ORDER BY sequence_no DESC LIMIT 1
+            """,
+            (entry.run_id, entry.branch_id),
+        ).fetchone()
+        sequence_no = 1 if previous is None else int(previous["sequence_no"]) + 1
+        previous_digest = None if previous is None else previous["entry_digest"]
+        persisted = entry.persist(
+            sequence_no=sequence_no,
+            previous_entry_digest=previous_digest,
+        )
+        try:
+            self._connection.execute(
+                """
+                INSERT INTO transcript_entries(
+                    transcript_entry_id, run_id, trace_id, branch_id,
+                    parent_entry_id, sequence_no, entry_kind, phase, phase_id,
+                    decision_id, tool_call_id, attempt_id, artifact_id,
+                    content_digest, schema_version, projection_version,
+                    payload_json, provenance_json, coverage_gap_json,
+                    redaction_version, compaction_version, error_code,
+                    previous_entry_digest, entry_digest, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                          ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    persisted.transcript_entry_id,
+                    persisted.run_id,
+                    persisted.trace_id,
+                    persisted.branch_id,
+                    persisted.parent_entry_id,
+                    persisted.sequence_no,
+                    persisted.entry_kind,
+                    persisted.phase.value if persisted.phase else None,
+                    persisted.phase_id,
+                    persisted.decision_id,
+                    persisted.tool_call_id,
+                    persisted.attempt_id,
+                    persisted.artifact_id,
+                    persisted.content_digest,
+                    persisted.schema_version,
+                    persisted.projection_version,
+                    canonical_json(persisted.payload),
+                    canonical_json(persisted.provenance),
+                    canonical_json(persisted.coverage_gaps),
+                    persisted.redaction_version,
+                    persisted.compaction_version,
+                    persisted.error_code.value if persisted.error_code else None,
+                    persisted.previous_entry_digest,
+                    persisted.entry_digest,
+                    persisted.created_at.isoformat(),
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ContractError(
+                ErrorCode.CAS_CONFLICT,
+                "transcript append conflicts with persisted history",
+                details={"entry_id": persisted.transcript_entry_id},
+            ) from exc
+        return persisted
+
+    def _validate_ledger_ownership(self, entry: LedgerEntry) -> None:
+        if entry.tool_call_id is not None:
+            tool_call = self._connection.execute(
+                "SELECT run_id FROM tool_calls WHERE tool_call_id = ?",
+                (entry.tool_call_id,),
+            ).fetchone()
+            if tool_call is None or tool_call["run_id"] != entry.run_id:
+                raise ContractError(
+                    ErrorCode.CONTRACT_INVALID,
+                    "ledger tool_call_id belongs to another run or is unknown",
+                    details={
+                        "run_id": entry.run_id,
+                        "tool_call_id": entry.tool_call_id,
+                    },
+                )
+        if entry.attempt_id is not None:
+            attempt = self._connection.execute(
+                """
+                SELECT run_id, tool_call_id FROM tool_attempts
+                WHERE attempt_id = ?
+                """,
+                (entry.attempt_id,),
+            ).fetchone()
+            if (
+                attempt is None
+                or attempt["run_id"] != entry.run_id
+                or attempt["tool_call_id"] != entry.tool_call_id
+            ):
+                raise ContractError(
+                    ErrorCode.CONTRACT_INVALID,
+                    "ledger attempt_id does not match its run/tool call",
+                    details={
+                        "run_id": entry.run_id,
+                        "tool_call_id": entry.tool_call_id,
+                        "attempt_id": entry.attempt_id,
+                    },
+                )
+        if entry.provider_call_id is not None:
+            provider_call = self._connection.execute(
+                """
+                SELECT tool_call_id, attempt_id FROM provider_calls
+                WHERE run_id = ? AND provider_name = ? AND provider_call_id = ?
+                """,
+                (entry.run_id, entry.provider_name, entry.provider_call_id),
+            ).fetchone()
+            if (
+                provider_call is None
+                or provider_call["tool_call_id"] != entry.tool_call_id
+                or provider_call["attempt_id"] != entry.attempt_id
+            ):
+                raise ContractError(
+                    ErrorCode.CONTRACT_INVALID,
+                    "ledger provider call does not match its run/tool/attempt",
+                    details={
+                        "run_id": entry.run_id,
+                        "provider_name": entry.provider_name,
+                        "provider_call_id": entry.provider_call_id,
+                    },
+                )
 
     def _insert_ledger(self, entry: LedgerEntry) -> None:
         self._connection.execute(
@@ -1085,6 +1722,74 @@ class SQLiteRuntimeRepository:
             created_at=(run.finished_at or run.started_at or run.created_at),
         )
 
+    def _tool_call_ledger_entry(self, tool_call: ToolCall) -> LedgerEntry:
+        return LedgerEntry.create(
+            entry_id=self._id_factory("ledger"),
+            run_id=tool_call.run_id,
+            subject_kind=LedgerSubjectKind.TOOL_CALL,
+            subject_id=tool_call.tool_call_id,
+            event_type=f"tool_call_{tool_call.status.value}",
+            status=tool_call.status,
+            phase=tool_call.phase,
+            phase_id=tool_call.phase_id,
+            tool_name=tool_call.tool_name,
+            tool_call_id=tool_call.tool_call_id,
+            provider_name=tool_call.provider_name,
+            resource_class=tool_call.resource_class,
+            resource_id=tool_call.resource_id,
+            input_digest=tool_call.input_digest,
+            output_digest=tool_call.output_digest,
+            schema_version=tool_call.schema_version,
+            budget_before=tool_call.budget_before,
+            budget_after=tool_call.budget_after,
+            retry_count=tool_call.retry_count,
+            lease_id=tool_call.lease_id,
+            idempotency_key=tool_call.idempotency_key,
+            reason_code=tool_call.reason_code,
+            error_code=tool_call.error_code,
+            metadata={"idempotent": tool_call.idempotent},
+            created_at=(
+                tool_call.finished_at
+                or tool_call.started_at
+                or tool_call.created_at
+            ),
+        )
+
+    def _provider_call_ledger_entry(self, attempt: ToolAttempt) -> LedgerEntry:
+        assert attempt.provider_name is not None
+        assert attempt.provider_call_id is not None
+        return LedgerEntry.create(
+            entry_id=self._id_factory("ledger"),
+            run_id=attempt.run_id,
+            subject_kind=LedgerSubjectKind.PROVIDER_CALL,
+            subject_id=attempt.provider_call_id,
+            event_type=f"provider_call_{attempt.status.value}",
+            status=attempt.status,
+            phase=attempt.phase,
+            phase_id=attempt.phase_id,
+            tool_name=attempt.tool_name,
+            tool_call_id=attempt.tool_call_id,
+            attempt_id=attempt.attempt_id,
+            provider_name=attempt.provider_name,
+            provider_call_id=attempt.provider_call_id,
+            resource_class=attempt.resource_class,
+            resource_id=attempt.resource_id,
+            input_digest=attempt.input_digest,
+            output_digest=attempt.output_digest,
+            schema_version=attempt.schema_version,
+            budget_before=attempt.budget_before,
+            budget_after=attempt.budget_after,
+            retry_count=attempt.retry_count,
+            lease_id=attempt.lease_id,
+            idempotency_key=attempt.idempotency_key,
+            reason_code=attempt.reason_code,
+            error_code=attempt.error_code,
+            metadata={"attempt_id": attempt.attempt_id},
+            created_at=(
+                attempt.finished_at or attempt.started_at or attempt.created_at
+            ),
+        )
+
     def _attempt_ledger_entry(self, attempt: ToolAttempt) -> LedgerEntry:
         return LedgerEntry.create(
             entry_id=self._id_factory("ledger"),
@@ -1143,6 +1848,19 @@ class SQLiteRuntimeRepository:
                 details={"attempt_id": attempt_id},
             )
         return self._attempt_from_row(row)
+
+    def _get_tool_call(self, tool_call_id: str) -> ToolCall:
+        row = self._connection.execute(
+            "SELECT * FROM tool_calls WHERE tool_call_id = ?",
+            (tool_call_id,),
+        ).fetchone()
+        if row is None:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "tool call does not exist",
+                details={"tool_call_id": tool_call_id},
+            )
+        return self._tool_call_from_row(row)
 
     def _run_exists(self, run_id: str) -> bool:
         return (
@@ -1214,11 +1932,14 @@ class SQLiteRuntimeRepository:
             resource_id=row["resource_id"],
             input_digest=row["input_digest"],
             schema_version=row["schema_version"],
+            budget_ceiling=_json_mapping(row["budget_ceiling_json"]),
             budget_before=_json_mapping(row["budget_before_json"]),
             budget_after=_json_mapping(row["budget_after_json"]),
+            retry_count=row["retry_count"],
             lease_id=row["lease_id"],
             idempotent=bool(row["idempotent"]),
             idempotency_key=row["idempotency_key"],
+            deadline_at=_timestamp(row["deadline_at"]),
             created_at=created_at,
             status=ExecutionStatus(row["status"]),
             output_digest=row["output_digest"],
@@ -1247,12 +1968,14 @@ class SQLiteRuntimeRepository:
             input_digest=row["input_digest"],
             output_digest=row["output_digest"],
             schema_version=row["schema_version"],
+            budget_ceiling=_json_mapping(row["budget_ceiling_json"]),
             budget_before=_json_mapping(row["budget_before_json"]),
             budget_after=_json_mapping(row["budget_after_json"]),
             retry_count=row["retry_count"],
             lease_id=row["lease_id"],
             idempotent=bool(row["idempotent"]),
             idempotency_key=row["idempotency_key"],
+            deadline_at=_timestamp(row["deadline_at"]),
             created_at=created_at,
             started_at=_timestamp(row["started_at"]),
             finished_at=_timestamp(row["finished_at"]),
@@ -1295,6 +2018,41 @@ class SQLiteRuntimeRepository:
             metadata=_json_mapping(row["metadata_json"]),
             previous_entry_digest=row["previous_entry_digest"],
             entry_digest=row["entry_digest"],
+        )
+
+    @staticmethod
+    def _transcript_from_row(row: sqlite3.Row) -> TranscriptEntry:
+        payload = _json_mapping(row["payload_json"])
+        provenance = tuple(json.loads(row["provenance_json"]))
+        coverage_gaps = tuple(json.loads(row["coverage_gap_json"] or "[]"))
+        created_at = _timestamp(row["created_at"])
+        assert created_at is not None
+        return TranscriptEntry(
+            transcript_entry_id=row["transcript_entry_id"],
+            run_id=row["run_id"],
+            trace_id=row["trace_id"],
+            branch_id=row["branch_id"],
+            parent_entry_id=row["parent_entry_id"],
+            sequence_no=row["sequence_no"],
+            entry_kind=row["entry_kind"],
+            phase=None if row["phase"] is None else CausalPhase(row["phase"]),
+            phase_id=row["phase_id"],
+            decision_id=row["decision_id"],
+            tool_call_id=row["tool_call_id"],
+            attempt_id=row["attempt_id"],
+            artifact_id=row["artifact_id"],
+            content_digest=row["content_digest"],
+            schema_version=row["schema_version"],
+            projection_version=row["projection_version"],
+            payload=payload,
+            provenance=provenance,
+            coverage_gaps=coverage_gaps,
+            redaction_version=row["redaction_version"],
+            compaction_version=row["compaction_version"],
+            error_code=_error_code(row["error_code"]),
+            previous_entry_digest=row["previous_entry_digest"],
+            entry_digest=row["entry_digest"],
+            created_at=created_at,
         )
 
 
