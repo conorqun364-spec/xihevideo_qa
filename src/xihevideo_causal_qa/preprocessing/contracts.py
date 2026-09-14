@@ -501,6 +501,10 @@ class SegmentPlan:
             covered_duration_ms=min(duration_ms, covered),
         )
 
+    @property
+    def exhaustive_ready(self) -> bool:
+        return self.status == "ready" and not self.gap_ranges
+
     def digest(self) -> str:
         return sha256_digest(self)
 
