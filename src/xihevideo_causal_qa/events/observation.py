@@ -391,7 +391,6 @@ class EvidenceSpan:
             {
                 "scope": scope,
                 "seed": artifact.root_family_seed,
-                "source_digest": artifact.artifact.content_digest,
             }
         ).split(":", 1)[1][:24]
         identity = {
@@ -658,6 +657,8 @@ class ActionObservation:
     idempotency_key: str
     provenance: tuple[str, ...]
     created_at: datetime
+    input_fingerprint: str | None = None
+    mapping_error_ms: float = 0.0
 
     @classmethod
     def from_provider(
@@ -752,6 +753,12 @@ class ActionObservation:
                 )
             ),
             created_at=context.created_at,
+            input_fingerprint=(
+                None
+                if payload.get("input_fingerprint") is None
+                else str(payload.get("input_fingerprint"))
+            ),
+            mapping_error_ms=float(payload.get("mapping_error_ms", 0.0)),
         )
         observation.validate_fresh(context.revision, context.mapping)
         return observation
@@ -855,6 +862,19 @@ class ActionObservation:
             _require_text("run_id", self.run_id)
         elif self.run_id is not None:
             _require_text("run_id", self.run_id)
+        if self.input_fingerprint is not None:
+            _require_text("input_fingerprint", self.input_fingerprint)
+        if (
+            isinstance(self.mapping_error_ms, bool)
+            or not isinstance(self.mapping_error_ms, (int, float))
+            or float(self.mapping_error_ms) < 0.0
+        ):
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "mapping_error_ms must be a non-negative number",
+                details={"field": "mapping_error_ms"},
+            )
+        object.__setattr__(self, "mapping_error_ms", float(self.mapping_error_ms))
         object.__setattr__(self, "created_at", _require_aware("created_at", self.created_at))
 
     @property
