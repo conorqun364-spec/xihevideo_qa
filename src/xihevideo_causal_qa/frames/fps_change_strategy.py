@@ -93,6 +93,7 @@ class FpsChangeStrategy:
         supplement_limit = _positive_int(snapshot, "change_supplement_limit", max_frames)
         change_threshold = _threshold(snapshot, "change_threshold", 18.0)
         scene_threshold = _threshold(snapshot, "scene_threshold", 0.8)
+        profile_hash = fps_change_profile_hash(snapshot)
         decoded = tuple(sorted(self._decoder.decode(segment), key=lambda frame: (frame.timestamp_ms, frame.pts)))
 
         candidates: list[_Candidate] = []
@@ -155,6 +156,7 @@ class FpsChangeStrategy:
                 "pts": candidate.frame.pts,
                 "strategy": "fps_change",
                 "strategy_version": FPS_CHANGE_VERSION,
+                "profile_hash": profile_hash,
             }
             digest = sha256_digest(identity).split(":", 1)[1][:24]
             selected.append(
@@ -175,7 +177,6 @@ class FpsChangeStrategy:
                     ),
                 )
             )
-        profile_hash = fps_change_profile_hash(snapshot)
         checkpoint_identity = sha256_digest(
             {
                 "analysis_window_id": segment.analysis_window_id,

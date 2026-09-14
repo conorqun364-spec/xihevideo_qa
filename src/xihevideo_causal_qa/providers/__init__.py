@@ -1,15 +1,21 @@
 """Provider-facing adapters used by the standalone processing pipeline."""
 
-from xihevideo_causal_qa.providers.curvestream_sampler import (
-    CurveDecision,
-    CurveState,
-    CurveStreamProfile,
-    CurveStreamSampler,
-)
-from xihevideo_causal_qa.providers.video_providers import (
-    EffectiveStrategy,
-    dispatch_frame_strategy,
-)
+
+def __getattr__(name: str) -> object:
+    if name in {
+        "CurveDecision",
+        "CurveState",
+        "CurveStreamProfile",
+        "CurveStreamSampler",
+    }:
+        from xihevideo_causal_qa.providers import curvestream_sampler
+
+        return getattr(curvestream_sampler, name)
+    if name in {"EffectiveStrategy", "dispatch_frame_strategy"}:
+        from xihevideo_causal_qa.providers import video_providers
+
+        return getattr(video_providers, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
     "CurveDecision",
@@ -19,4 +25,3 @@ __all__ = [
     "EffectiveStrategy",
     "dispatch_frame_strategy",
 ]
-

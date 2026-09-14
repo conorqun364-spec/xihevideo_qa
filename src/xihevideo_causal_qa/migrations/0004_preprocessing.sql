@@ -134,6 +134,7 @@ CREATE TABLE IF NOT EXISTS preprocessing_jobs (
     policy_hash TEXT NOT NULL,
     status TEXT NOT NULL,
     basic_ready INTEGER NOT NULL CHECK (basic_ready IN (0, 1)),
+    stage_status_json TEXT NOT NULL,
     gap_ranges_json TEXT NOT NULL,
     reason_codes_json TEXT NOT NULL,
     created_at TEXT NOT NULL,

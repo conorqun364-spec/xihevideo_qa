@@ -138,6 +138,27 @@ def test_fps_change_does_not_invoke_full_scan() -> None:
     assert decoder.decoded_window_ids == (make_window().analysis_window_id,)
 
 
+def test_profile_change_changes_frame_batch_and_checkpoint_identity() -> None:
+    frames = (frame(0, base=True), frame(1_000, base=True))
+    first = FpsChangeStrategy(SyntheticFrameDecoder(frames)).extract(
+        make_window(),
+        make_policy(max_frames=5, min_interval_ms=100, change_threshold=18.0),
+        make_manifest(),
+    )
+    changed = FpsChangeStrategy(SyntheticFrameDecoder(frames)).extract(
+        make_window(),
+        make_policy(max_frames=5, min_interval_ms=100, change_threshold=24.0),
+        make_manifest(),
+    )
+
+    assert first.strategy_profile_hash != changed.strategy_profile_hash
+    assert first.frame_selection_batch_id != changed.frame_selection_batch_id
+    assert first.checkpoint_identity != changed.checkpoint_identity
+    assert {item.frame_id for item in first.selections}.isdisjoint(
+        item.frame_id for item in changed.selections
+    )
+
+
 def test_invalid_strategy_output_fails_closed() -> None:
     selection = FrameSelection(
         frame_id="frame-invalid",
@@ -171,4 +192,3 @@ def test_invalid_strategy_output_fails_closed() -> None:
 
     assert exc_info.value.code is ErrorCode.CONTRACT_INVALID
     assert exc_info.value.details["reason_code"] == "frame_strategy_invalid"
-

@@ -4,6 +4,8 @@ from dataclasses import dataclass
 
 from xihevideo_causal_qa.contracts import sha256_digest
 from xihevideo_causal_qa.frames.contracts import FrameStrategy
+from xihevideo_causal_qa.frames.curvestream_strategy import curvestream_profile_hash
+from xihevideo_causal_qa.frames.fps_change_strategy import fps_change_profile_hash
 from xihevideo_causal_qa.frames.strategy_registry import FrameStrategyRegistry
 from xihevideo_causal_qa.runtime.errors import ContractError, ErrorCode
 from xihevideo_causal_qa.services.revision_contracts import ProcessingPolicySnapshot
@@ -73,14 +75,22 @@ def dispatch_frame_strategy(
         reusable = False
 
     strategy = registry.resolve(effective_name)
-    effective_profile_hash = sha256_digest(
-        {
-            "requested_strategy_name": requested_method,
-            "effective_strategy_name": effective_name,
-            "fallback_reason": fallback_reason,
-            "policy_config_hash": snapshot.config_hash,
-            "settings": snapshot.settings,
-        }
+    base_profile_hash = (
+        fps_change_profile_hash(snapshot)
+        if effective_name == "fps_change"
+        else curvestream_profile_hash(snapshot)
+    )
+    effective_profile_hash = (
+        base_profile_hash
+        if fallback_reason is None
+        else sha256_digest(
+            {
+                "requested_strategy_name": requested_method,
+                "effective_strategy_name": effective_name,
+                "base_profile_hash": base_profile_hash,
+                "fallback_reason": fallback_reason,
+            }
+        )
     )
     checkpoint_identity = sha256_digest(
         {
@@ -100,4 +110,3 @@ def dispatch_frame_strategy(
 
 
 __all__ = ["EffectiveStrategy", "dispatch_frame_strategy"]
-
