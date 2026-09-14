@@ -82,6 +82,7 @@ def test_media_migration_applies_after_0001_and_is_repeatable() -> None:
         "0001_contract_baseline.sql",
         "0002_media_timeline.sql",
         "0003_agent_runtime.sql",
+        "0004_preprocessing.sql",
     ]
     media_migrations = migrations[:2]
     connection = sqlite3.connect(":memory:")
