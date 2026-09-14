@@ -52,6 +52,29 @@ _BOUNDARY_REFINER_FIELDS = frozenset(
     }
 )
 
+_MERGE_PROFILE_FIELDS = frozenset(
+    {
+        "action_category",
+        "ambiguity_margin",
+        "boundary_refinement_profile",
+        "clustering_algorithm",
+        "hard_cut_policy",
+        "maximum_merged_duration_ms",
+        "max_gap_ms",
+        "minimum_containment",
+        "minimum_medoid_consistency",
+        "minimum_tiou",
+        "object_continuity_policy",
+        "profile_id",
+        "replay_policy",
+        "required_verifier",
+        "state_transition_policy",
+        "subject_continuity_required",
+        "trajectory_continuity_threshold",
+        "version",
+    }
+)
+
 
 def _require_mapping(payload: object, owner: str) -> Mapping[str, Any]:
     if not isinstance(payload, Mapping):
@@ -98,8 +121,28 @@ def validate_boundary_refiner_payload(payload: Mapping[str, Any]) -> None:
     )
 
 
+def validate_merge_profile_payload(payload: Mapping[str, Any]) -> None:
+    resolved = _require_mapping(payload, "action_merge_profile")
+    _reject_fields(
+        "action_merge_profile",
+        set(resolved).difference(_MERGE_PROFILE_FIELDS),
+    )
+    missing = _MERGE_PROFILE_FIELDS.difference(resolved)
+    if missing:
+        raise ContractError(
+            ErrorCode.CONTRACT_INVALID,
+            "action merge profile is missing required immutable fields",
+            details={
+                "owner": "action_merge_profile",
+                "missing_fields": tuple(sorted(missing)),
+                "reason_code": "merge_profile_incomplete",
+            },
+        )
+
+
 __all__ = [
     "validate_boundary_refiner_payload",
+    "validate_merge_profile_payload",
     "validate_observation_payload",
     "validate_verifier_payload",
 ]
