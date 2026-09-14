@@ -15,6 +15,16 @@ from xihevideo_causal_qa.events.observation import (
     VerificationStatus,
     VisibilityScope,
 )
+from xihevideo_causal_qa.events.provider_projection import (
+    ProjectionCommit,
+    ProjectionContext,
+    ProjectionResult,
+    ProjectionStatus,
+    ProviderStatus,
+    RawProviderArtifact,
+    project_action_observations,
+    project_provider_payload,
+)
 
 
 __all__ = [
@@ -30,7 +40,15 @@ __all__ = [
     "EvidenceSpan",
     "ObservationContext",
     "ObservationStatus",
+    "ProjectionCommit",
+    "ProjectionContext",
+    "ProjectionResult",
+    "ProjectionStatus",
+    "ProviderStatus",
+    "RawProviderArtifact",
     "VerificationAggregate",
     "VerificationStatus",
     "VisibilityScope",
+    "project_action_observations",
+    "project_provider_payload",
 ]
