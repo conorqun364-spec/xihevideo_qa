@@ -52,6 +52,10 @@
 - Phase 3B 独占 `src\xihevideo_causal_qa\migrations\0004_preprocessing.sql`。
 - 预处理持久化集中在 `storage\preprocessing_repository.py`；不得修改 Phase 3A media repository、Phase 4A runtime repository 或稳定 migration runner。
 
+### Implementation status（2026-09-15）
+
+本计划的 Task 3B.1–3B.6 已实现并通过阶段测试。已交付一次扫描复用、P95/MAD/robust-z 峰值、连续 shard/window、`fps_change` 与 `curvestream` 策略 registry、checkpoint/resume/readiness，以及 `0004_preprocessing.sql`。运动峰值仍只作为切分和资源信号，不直接发布事件事实。
+
 ## 文件责任地图
 
 | 责任 | Create | Modify | Test |
@@ -314,17 +318,17 @@ AnalysisWindow:
 
 Phase 3B 完成必须同时满足：
 
-- [ ] 同一 revision/snapshot 只执行一次逻辑轻扫；manifest 可校验、复用和重放。
-- [ ] `optical_flow_mean` 与 `normalized_gray_diff` 的算法、归一化、样本数、median/MAD/P95、coverage/gap 和峰值组均可追踪。
-- [ ] 峰值先局部极大值、再 P95/robust-z、1 秒合并、2 秒 NMS；不读取正式 `change_threshold`。
-- [ ] 静态、匀速、突发、压缩噪声、亮度变化和 partial coverage 均有确定性测试；没有峰值不会输出事件不存在。
-- [ ] `SmartSegmentPlanner` 消费峰值引用但不把峰值直接当事件边界；shard 连续无缺口、window 可跨边界。
-- [ ] `fps_change` 与 `curvestream` 真实可切换；显式 `fps_change` 不再被 provider 改成 CurveStream。
-- [ ] `xiherag`、`auto`、`hybrid` 被生产 schema 拒绝；旧值迁移和显式 fallback 有 trace。
-- [ ] 两种策略都满足统一 `FrameStrategy.extract` 协议；queue/max/score/state/provenance 可检索。
-- [ ] 参数变化生成新 profile hash、processing revision 并使旧 checkpoint 失效。
-- [ ] 长视频可从已完成 shard 恢复；任何未完成 required stage 都不会发布 `basic_ready`。
-- [ ] `pytest tests/preprocessing tests/frames -q` 通过，且没有对业务源码之外的文件产生修改。
+- [x] 同一 revision/snapshot 只执行一次逻辑轻扫；manifest 可校验、复用和重放。
+- [x] `optical_flow_mean` 与 `normalized_gray_diff` 的算法、归一化、样本数、median/MAD/P95、coverage/gap 和峰值组均可追踪。
+- [x] 峰值先局部极大值、再 P95/robust-z、1 秒合并、2 秒 NMS；不读取正式 `change_threshold`。
+- [x] 静态、匀速、突发、压缩噪声、亮度变化和 partial coverage 均有确定性测试；没有峰值不会输出事件不存在。
+- [x] `SmartSegmentPlanner` 消费峰值引用但不把峰值直接当事件边界；shard 连续无缺口、window 可跨边界。
+- [x] `fps_change` 与 `curvestream` 真实可切换；显式 `fps_change` 不再被 provider 改成 CurveStream。
+- [x] `xiherag`、`auto`、`hybrid` 被生产 schema 拒绝；旧值迁移和显式 fallback 有 trace。
+- [x] 两种策略都满足统一 `FrameStrategy.extract` 协议；queue/max/score/state/provenance 可检索。
+- [x] 参数变化生成新 profile hash、processing revision 并使旧 checkpoint 失效。
+- [x] 长视频可从已完成 shard 恢复；任何未完成 required stage 都不会发布 `basic_ready`。
+- [x] `pytest tests/preprocessing tests/frames -q` 通过，且没有对业务源码之外的文件产生修改。
 
 Phase 3C 只能读取本阶段发布的 `FrameSelection`、`AnalysisWindow` 和 scan/segment provenance；Phase 3D 只能对本阶段确认为 ready 的 evidence 输入建索引。Phase 2 不得将 motion peak、frame score 或 partial scan 当作 confirmed fact。
 
