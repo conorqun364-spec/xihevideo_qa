@@ -66,6 +66,32 @@ from xihevideo_causal_qa.events.provider_projection import (
     project_action_observations,
     project_provider_payload,
 )
+from xihevideo_causal_qa.events.canonical_event import (
+    CANONICAL_EVENT_SCHEMA_DIGEST,
+    CANONICAL_EVENT_SCHEMA_VERSION,
+    CanonicalEvent,
+    CanonicalReviewStatus,
+    EventOccurrence,
+    EventOccurrenceRevision,
+    EventTimePrecision,
+    OccurrenceStaleStatus,
+)
+from xihevideo_causal_qa.events.occurrence_matrix import (
+    AnswerEligibility,
+    MATRIX_CASE_IDS,
+    MATRIX_CLUSTERING_VERSION,
+    OCCURRENCE_MATRIX_CASES,
+    OCCURRENCE_MATRIX_SCHEMA_DIGEST,
+    OCCURRENCE_MATRIX_SCHEMA_VERSION,
+    MatrixResult,
+    OccurrenceMatrixCaseSpec,
+    derive_coverage_aware_status,
+    run_occurrence_matrix_case,
+)
+from xihevideo_causal_qa.events.query_occurrence_adapter import (
+    issue_query_occurrence,
+    issue_query_occurrences,
+)
 
 
 __all__ = [
@@ -116,7 +142,24 @@ __all__ = [
     "VerificationAggregate",
     "VerificationStatus",
     "VisibilityScope",
+    "CANONICAL_EVENT_SCHEMA_DIGEST",
+    "CANONICAL_EVENT_SCHEMA_VERSION",
+    "CanonicalEvent",
+    "CanonicalReviewStatus",
+    "EventOccurrence",
+    "EventOccurrenceRevision",
+    "EventTimePrecision",
+    "OccurrenceStaleStatus",
+    "AnswerEligibility",
+    "MATRIX_CASE_IDS",
+    "MATRIX_CLUSTERING_VERSION",
+    "OCCURRENCE_MATRIX_CASES",
+    "OCCURRENCE_MATRIX_SCHEMA_DIGEST",
+    "OCCURRENCE_MATRIX_SCHEMA_VERSION",
+    "MatrixResult",
+    "OccurrenceMatrixCaseSpec",
     "derive_root_evidence_family",
+    "derive_coverage_aware_status",
     "fold_duplicate_observations",
     "hard_negative_reasons",
     "load_merge_profile",
@@ -127,4 +170,7 @@ __all__ = [
     "write_cluster_decision",
     "project_action_observations",
     "project_provider_payload",
+    "run_occurrence_matrix_case",
+    "issue_query_occurrence",
+    "issue_query_occurrences",
 ]

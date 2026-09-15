@@ -7,7 +7,9 @@ import pytest
 
 from xihevideo_causal_qa.events.observation import (
     ActionObservation,
+    BoundaryPrecision,
     BoundaryRefinementResult,
+    BoundaryRefinementStatus,
     Coverage,
     ObservationContext,
     VerificationAggregate,
@@ -195,6 +197,26 @@ def test_refiner_contract_cannot_write_action_or_verification_status() -> None:
         "action_type",
         "verification_status",
     )
+
+
+def test_refined_boundary_must_remain_inside_original_coarse_range() -> None:
+    coarse = BoundaryRefinementResult.coarse(
+        GlobalTimeSpan(10_100, 10_300),
+        reason_code="refiner_unavailable",
+    )
+
+    with pytest.raises(ContractError) as exc_info:
+        replace(
+            coarse,
+            refined_start_ms=10_099,
+            refined_end_ms=10_301,
+            boundary_precision=BoundaryPrecision.REFINED,
+            status=BoundaryRefinementStatus.SUCCEEDED,
+            temporal_evidence_refs=("evidence-1",),
+        )
+
+    assert exc_info.value.code is ErrorCode.CONTRACT_INVALID
+    assert exc_info.value.details["reason_code"] == "boundary_outside_original_range"
 
 
 @pytest.mark.parametrize(

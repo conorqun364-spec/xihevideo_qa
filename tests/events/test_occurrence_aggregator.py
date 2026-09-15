@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 from xihevideo_causal_qa.events.merge_profile import load_merge_profile
 from xihevideo_causal_qa.events.occurrence_aggregator import (
     JoinDisposition,
@@ -169,3 +171,24 @@ def test_can_join_requires_all_existing_members_and_real_medoid() -> None:
     assert decision.disposition is JoinDisposition.JOIN
     assert decision.medoid_observation_id in cluster.member_observation_ids
     assert decision.pairwise_decisions
+
+
+def test_mixed_source_revision_is_excluded_from_fresh_aggregation() -> None:
+    profile = load_merge_profile("continuous", "1.0.0")
+    current = occurrence_observation("observation-current")
+    stale_revision = replace(
+        occurrence_observation("observation-old", start_ms=10_500, end_ms=11_500),
+        original_video_revision_id="revision-old",
+        timeline_version="timeline-old",
+        source_checksum="sha256:" + "b" * 64,
+    )
+
+    result = aggregate_occurrences((current, stale_revision), profile, "cluster-v1")
+
+    assert result.excluded_observation_ids == ("observation-old",)
+    assert result.clusters[0].member_observation_ids == ("observation-current",)
+    assert any(
+        decision.reason_codes == ("cross_timeline_mapping_rejected",)
+        for decision in result.cluster_decisions
+        if decision.observation_id == "observation-old"
+    )

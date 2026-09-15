@@ -1196,6 +1196,11 @@ class OccurrenceVerificationAuthority:
             "occurrence_verification", self
         )
 
+    @property
+    def snapshot(self) -> QuerySnapshot:
+        """Return the immutable query scope frozen by the authority root."""
+        return self._snapshot
+
     def issue_confirmed_occurrence(
         self,
         *,
@@ -1212,6 +1217,7 @@ class OccurrenceVerificationAuthority:
         boundary_refinement_result_id: str | None,
         boundary_precision: BoundaryPrecision,
         created_at: datetime,
+        additional_provenance: tuple[str, ...] = (),
     ) -> EventOccurrence:
         if not isinstance(span, GlobalTimeSpan) or not (
             self._snapshot.search_span.start_ms <= span.start_ms
@@ -1245,7 +1251,13 @@ class OccurrenceVerificationAuthority:
             index_generations=self._snapshot.index_generations,
             provenance=tuple(
                 dict.fromkeys(
-                    (*self._provenance, f"query_snapshot:{self._snapshot.query_snapshot_id}")
+                    (
+                        *self._provenance,
+                        *_freeze_refs(
+                            "additional_provenance", additional_provenance
+                        ),
+                        f"query_snapshot:{self._snapshot.query_snapshot_id}",
+                    )
                 )
             ),
             created_at=created_at,

@@ -463,4 +463,5 @@ def test_packaged_migration_discovery_is_lexical_after_merge() -> None:
         "0002_media_timeline.sql",
         "0003_agent_runtime.sql",
         "0004_preprocessing.sql",
+        "0005_occurrences.sql",
     ]

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+import pytest
+
 from xihevideo_causal_qa.events.evidence_families import (
     DedupeProfile,
     EvidenceRef,
@@ -11,6 +13,7 @@ from xihevideo_causal_qa.events.evidence_families import (
 from xihevideo_causal_qa.storage.occurrence_repository import (
     InMemoryOccurrenceRepository,
 )
+from xihevideo_causal_qa.runtime.errors import ContractError, ErrorCode
 
 from tests.events.test_observation_contracts import make_observation
 
@@ -168,3 +171,22 @@ def test_dedupe_replay_is_idempotent() -> None:
     assert first.dedupe_result_id == second.dedupe_result_id
     assert first.digest() == second.digest()
     assert repository.duplicate_relation_count == 2
+
+
+def test_inmemory_observation_idempotency_key_is_unique() -> None:
+    first = observation("observation-a")
+    repository = InMemoryOccurrenceRepository()
+    repository.append_observations((first,))
+    repository.append_observations((first,))
+
+    assert repository.observation_count == 1
+
+    conflicting = replace(
+        first,
+        observation_id="observation-b",
+        idempotency_key=first.idempotency_key,
+    )
+    with pytest.raises(ContractError) as exc_info:
+        repository.append_observations((conflicting,))
+
+    assert exc_info.value.code is ErrorCode.CAS_CONFLICT

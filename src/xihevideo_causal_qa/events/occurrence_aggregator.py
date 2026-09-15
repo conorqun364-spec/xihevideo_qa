@@ -42,6 +42,8 @@ class JoinDisposition(str, Enum):
 @dataclass(frozen=True, slots=True)
 class ProvisionalCluster:
     cluster_id: str
+    profile_id: str
+    profile_version: str
     profile_revision_id: str
     clustering_version: str
     observations: tuple[ActionObservation, ...]
@@ -84,6 +86,8 @@ class ProvisionalCluster:
         cluster_id = "cluster-" + sha256_digest(identity).split(":", 1)[1][:24]
         return cls(
             cluster_id=cluster_id,
+            profile_id=profile.profile_id,
+            profile_version=profile.version,
             profile_revision_id=profile.profile_revision_id,
             clustering_version=clustering_version,
             observations=resolved,
@@ -532,7 +536,43 @@ def aggregate_occurrences(
     cluster_decisions: list[OccurrenceClusterDecision] = []
     unresolved_ids: list[str] = []
     excluded_ids: list[str] = []
+    fresh_reference = next(
+        (
+            item
+            for item in ordered
+            if item.status not in {ObservationStatus.STALE, ObservationStatus.INVALID}
+        ),
+        ordered[0],
+    )
+    source_identity = (
+        fresh_reference.video_id,
+        fresh_reference.original_video_revision_id,
+        fresh_reference.source_checksum,
+        fresh_reference.timeline_version,
+        fresh_reference.timestamp_mapping_version,
+    )
     for observation in ordered:
+        observation_identity = (
+            observation.video_id,
+            observation.original_video_revision_id,
+            observation.source_checksum,
+            observation.timeline_version,
+            observation.timestamp_mapping_version,
+        )
+        if observation_identity != source_identity:
+            excluded_ids.append(observation.observation_id)
+            cluster_decisions.append(
+                _cluster_decision(
+                    observation,
+                    profile,
+                    clustering_version,
+                    (),
+                    None,
+                    JoinDisposition.REJECT,
+                    ("cross_timeline_mapping_rejected",),
+                )
+            )
+            continue
         if observation.status in {ObservationStatus.STALE, ObservationStatus.INVALID}:
             excluded_ids.append(observation.observation_id)
             decision = _cluster_decision(

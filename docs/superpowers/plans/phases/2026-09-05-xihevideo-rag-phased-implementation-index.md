@@ -39,6 +39,13 @@
 | 4B | [Phase 4B 多视频调度](2026-09-05-xihevideo-rag-phase-4b-multivideo-scheduler-implementation.md) | 多视频并发、资源池、公平性、checkpoint/resume | 3A、3B、4A |
 | 5 | [Phase 5 联调与发布](2026-09-05-xihevideo-rag-phase-5-rollout-implementation.md) | 双写、影子流量、灰度、回滚、最终 DoD | 2、3D、4A、4B |
 
+## 当前实施状态（2026-09-15）
+
+- Batch 3 / Phase 3B 已完成：一次轻量扫描、运动峰值、智能切分、shard/window、动态抽帧策略和 checkpoint/readiness 均已落地，归属 `0004_preprocessing.sql`。
+- Batch 4 / Phase 3C 已完成：证据与 observation 投影、去重、版本化聚类、`EventOccurrence`/`CanonicalEvent` 及 coverage-aware absence 语义均已落地，归属 `0005_occurrences.sql`。
+- Phase 3C 到 Phase 2 的 occurrence handoff 通过 `events.query_occurrence_adapter` 完成；只有 root-issued authority 签发的 `confirmed + fresh` 查询层 occurrence 可进入 Phase 2。
+- Phase 3D、完整 Phase 2 ReAct/答案渲染和后续 4B/5 仍按本索引保留为后续阶段。
+
 ## 依赖图
 
 ```text

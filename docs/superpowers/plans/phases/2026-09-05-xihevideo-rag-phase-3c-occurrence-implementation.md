@@ -55,6 +55,10 @@
 - Phase 3C 独占 `src\xihevideo_causal_qa\migrations\0005_occurrences.sql`。
 - occurrence 持久化集中在 `storage\occurrence_repository.py`；不得修改既有 media/runtime/preprocessing repository 或稳定 migration runner。
 
+### Implementation status（2026-09-15）
+
+本计划的 Task 3C.1–3C.7 已实现并通过 events 阶段测试。Phase 3C 与 Phase 2 使用不同的 `EventOccurrence` 类型；`events.query_occurrence_adapter` 负责校验 revision/checksum/timeline 和 `confirmed + fresh` 状态，再请求 root-issued `OccurrenceVerificationAuthority` 签发查询层 occurrence。完整 ReAct、最终答案渲染和向量索引仍不属于本阶段。
+
 ## 文件责任地图
 
 | 责任 | Create | Modify | Test |
@@ -349,15 +353,15 @@ BoundaryRefinementResult:
 
 Phase 3C 完成必须同时满足：
 
-- [ ] 所有 ActionObservation 都绑定 revision/checksum/timeline/mapping/artifact/model provenance，并使用全局半开区间。
-- [ ] 原始 observation append-only；同 idempotency key 重试不制造重复成员，重叠窗口只折叠成员关系。
-- [ ] complete-link/medoid、hard-negative gate、最大持续时间、主体/客体/轨迹/lifecycle/hard-cut/replay policy 和 ambiguity margin 全部由版本化 profile 控制。
-- [ ] 连续动作跨两个、三个或更多 shard 只生成一个 occurrence；时间分离的重复动作和不同主体动作保持多个 occurrence。
-- [ ] Verifier 只能写事实状态/语义字段；BoundaryRefiner 只能写边界字段；越权输出整批拒绝。
-- [ ] 验证失败和边界失败语义可解释；confirmed coarse occurrence 不被伪造为 exact，也不建立依赖精度的关键因果边。
-- [ ] `EventOccurrence` 与 `CanonicalEvent` 分层；replay 在媒体时间上保留多个 occurrence，不能按播放顺序推断 event time。
-- [ ] provider unavailable、partial、stale、invalid、unresolved 不会被转换成 event absent。
-- [ ] 主计划 §9.1 的 18 项矩阵、桥接防护、幂等和回放测试全部通过：`pytest tests/events -q`。
+- [x] 所有 ActionObservation 都绑定 revision/checksum/timeline/mapping/artifact/model provenance，并使用全局半开区间。
+- [x] 原始 observation append-only；同 idempotency key 重试不制造重复成员，重叠窗口只折叠成员关系。
+- [x] complete-link/medoid、hard-negative gate、最大持续时间、主体/客体/轨迹/lifecycle/hard-cut/replay policy 和 ambiguity margin 全部由版本化 profile 控制。
+- [x] 连续动作跨两个、三个或更多 shard 只生成一个 occurrence；时间分离的重复动作和不同主体动作保持多个 occurrence。
+- [x] Verifier 只能写事实状态/语义字段；BoundaryRefiner 只能写边界字段；越权输出整批拒绝。
+- [x] 验证失败和边界失败语义可解释；confirmed coarse occurrence 不被伪造为 exact，也不建立依赖精度的关键因果边。
+- [x] `EventOccurrence` 与 `CanonicalEvent` 分层；replay 在媒体时间上保留多个 occurrence，不能按播放顺序推断 event time。
+- [x] provider unavailable、partial、stale、invalid、unresolved 不会被转换成 event absent。
+- [x] 主计划 §9.1 的 18 项矩阵、桥接防护、幂等和回放测试全部通过：`pytest tests/events -q`。
 
 Phase 2 只能从本阶段读取 `verification_status=confirmed`、`stale_status=fresh` 的 occurrence 作为 anchor；未经验证的 observation、candidate cluster、motion peak 或 embedding hit 不能成为答案或因果节点。Phase 3D 只能对 fresh evidence/occurrence lineage 生成向量记录。
 

@@ -2,6 +2,8 @@
 
 **Date:** 2026-09-05
 
+**Last revised:** 2026-09-15
+
 **Repository:** `E:\code\my\_code\xihevideo_causal_qa`
 
 This document overrides migration file references in the imported phased plans.
@@ -54,7 +56,15 @@ Shared non-SQL interfaces are assigned by
 - Batch 2 Phase 1 must not add or modify SQL migrations.
 - Batch 2 Phase 3A may add only `0002_media_timeline.sql`.
 - Batch 2 Phase 4A may add only `0003_agent_runtime.sql`.
+- Batch 3 Phase 3B may add only `0004_preprocessing.sql`; preprocessing writes
+  remain in `storage\preprocessing_repository.py`.
+- Batch 4 Phase 3C may add only `0005_occurrences.sql`; occurrence/evidence
+  writes remain in `storage\occurrence_repository.py`.
+- Phase 3C may retain scalar lineage fields for media/preprocessing identities,
+  but must not recreate or alter tables owned by earlier phases. The Phase 2
+  query occurrence type is issued by the root-owned authority, not by the
+  occurrence repository.
 - Phase 4A branch gate: apply `0001` then `0003` to a disposable clean database,
   proving `0003` has no dependency on `0002` tables.
-- Post-merge gate: apply `0001`, `0002`, and `0003` from a clean database in
-  lexical order, then repeat discovery/application and verify all checksums.
+- Post-merge gate: apply `0001` through `0005` from a clean database in lexical
+  order, then repeat discovery/application and verify all checksums.

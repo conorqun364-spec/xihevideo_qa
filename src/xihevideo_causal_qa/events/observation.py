@@ -464,6 +464,11 @@ class EvidenceSpan:
     def global_span(self) -> GlobalTimeSpan:
         return GlobalTimeSpan(self.global_start_ms, self.global_end_ms)
 
+    @property
+    def evidence_span_id(self) -> str:
+        """Compatibility name used by the occurrence schema."""
+        return self.evidence_id
+
     def digest(self) -> str:
         return sha256_digest(self)
 
@@ -1175,6 +1180,12 @@ class BoundaryRefinementResult:
             BoundaryPrecision(self.boundary_precision),
         )
         object.__setattr__(self, "status", BoundaryRefinementStatus(self.status))
+        if refined_start < original_start or refined_end > original_end:
+            raise ContractError(
+                ErrorCode.CONTRACT_INVALID,
+                "refined boundary must remain inside the original coarse range",
+                details={"reason_code": "boundary_outside_original_range"},
+            )
         object.__setattr__(
             self,
             "temporal_evidence_refs",
