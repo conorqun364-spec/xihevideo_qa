@@ -7,7 +7,7 @@ disabled. This file records environment boundaries; it is not a human signoff.
 
 | Gate | Available evidence | Remaining requirement |
 | --- | --- | --- |
-| Local contracts and runtime | Pytest, migration upgrade/repeat/checksum/FK tests, full ReAct and replay tests | Final result in the batch verification report |
+| Local contracts and runtime | 1523 post-merge tests passed, including migration upgrade/repeat/checksum/FK, full ReAct and replay; see batches5-8-verification.md | No remaining local verification gate |
 | Occurrence acceptance | All 18 versioned cases, artifact replay and isolated ShadowRunner integration | Evaluation against deployment data and approved profiles |
 | Milvus | Real Milvus 2.5.10 local Docker smoke with SDK, scoped search, manifests, CAS and restore | Target-environment credentials, production encoder quality and scale validation |
 | Metadata | SQLite adapter with immutable history and transactional CAS | Production PostgreSQL adapter and live verification |

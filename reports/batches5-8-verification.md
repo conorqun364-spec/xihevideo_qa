@@ -20,6 +20,19 @@ This was executed after the final review fixes and scheduler performance
 correction. It includes the optional real Milvus test, rather than treating
 its usual environment-dependent skip as live evidence.
 
+## Post-Merge Verification
+
+Implementation commit `fb8d57c` was merged into the root checkout on branch
+`codex/phase0-1-3a-4a`. With the user's existing edits restored, the root full
+suite passed **1523 tests, zero failures, zero skips** in 129.51s using the same
+local Milvus environment and pytest options above.
+
+JUnit evidence: `reports/batches5-8-postmerge-results.xml`.
+Artifact SHA-256: `a538c9c31851e60968ee6fe6f1299dbb7a83abd87ba6e147555675a11aa656c7`.
+Root `compileall` and Git whitespace checks also passed. The user's edits in
+`media/timeline.py`, `services/agent_service.py` and `services/revision_service.py`
+remain unstaged and are excluded from the implementation commit.
+
 ## Delivered Behavior
 
 - Phase 3D: Milvus SDK adapter and schema, evidence projection, scoped ANN,
