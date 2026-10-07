@@ -39,12 +39,17 @@
 | 4B | [Phase 4B 多视频调度](2026-09-05-xihevideo-rag-phase-4b-multivideo-scheduler-implementation.md) | 多视频并发、资源池、公平性、checkpoint/resume | 3A、3B、4A |
 | 5 | [Phase 5 联调与发布](2026-09-05-xihevideo-rag-phase-5-rollout-implementation.md) | 双写、影子流量、灰度、回滚、最终 DoD | 2、3D、4A、4B |
 
-## 当前实施状态（2026-09-15）
+## 当前实施状态（2026-10-07）
 
 - Batch 3 / Phase 3B 已完成：一次轻量扫描、运动峰值、智能切分、shard/window、动态抽帧策略和 checkpoint/readiness 均已落地，归属 `0004_preprocessing.sql`。
 - Batch 4 / Phase 3C 已完成：证据与 observation 投影、去重、版本化聚类、`EventOccurrence`/`CanonicalEvent` 及 coverage-aware absence 语义均已落地，归属 `0005_occurrences.sql`。
 - Phase 3C 到 Phase 2 的 occurrence handoff 通过 `events.query_occurrence_adapter` 完成；只有 root-issued authority 签发的 `confirmed + fresh` 查询层 occurrence 可进入 Phase 2。
-- Phase 3D、完整 Phase 2 ReAct/答案渲染和后续 4B/5 仍按本索引保留为后续阶段。
+- Batch 5 / Phase 3D：已实现 Milvus SDK、scoped ANN、Query/Seed 独立检索、manifest、generation CAS 和历史回滚；新增 `0006_vector_index.sql`。
+- Batch 6 / Phase 2：已接入现有 `runtime.query_engine.QueryEngine` 和 `AgentService.run_query`，包括验证、唯一 fallback、边界、方向证据、sufficiency、答案门禁和回放；新增 `0007_causal_query.sql`。
+- Batch 7 / Phase 4B：已实现有界并发、租户公平、背压、lease fencing、取消回收、checkpoint/retry 和发布门禁；新增 `0008_scheduler.sql`。
+- Batch 8 / Phase 5：已实现双写/影子执行、冻结灰度开关、指标门禁、可审计回滚和发布签核校验；新增 `0009_rollout.sql`。生产发布仍被真实 PostgreSQL、媒体对象存储、部署演练和人工签核门禁阻止，不能以本地测试替代。
+- Phase 0 的 `2.0.0` 基线保持不变；Phase 2 答案契约按显式增量升级为 `2.1.0`。
+- 本批次执行边界见 `../2026-10-07-batches5-8-execution.md`；验证记录见仓库 `reports/` 和 `.superpowers/sdd/`。
 
 ## 依赖图
 

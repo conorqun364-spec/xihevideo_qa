@@ -1,0 +1,374 @@
+{
+  "fixture_version": "section-9.1-v1",
+  "case_id": "11",
+  "artifacts": {
+    "raw_observations": [
+      {
+        "observation_id": "c11-A",
+        "video_id": "video-1",
+        "original_video_revision_id": "revision-1",
+        "processing_shard_id": "c11-shard-0",
+        "analysis_window_id": "c11-window-0",
+        "physical_segment_id": "c11-segment-0",
+        "action_type": "running",
+        "normalized_action_type": "running",
+        "action_phase": "ongoing",
+        "subject_refs": [
+          "vehicle-1"
+        ],
+        "object_refs": [],
+        "track_refs": [
+          "track-1"
+        ],
+        "local_start_ms": 3000,
+        "local_end_ms": 11000,
+        "global_start_ms": 750000,
+        "global_end_ms": 758000,
+        "requested_start_ms": 750000,
+        "requested_end_ms": 758000,
+        "actual_first_pts_ms": 747000,
+        "actual_last_pts_ms": 761000,
+        "timeline_origin_ms": 747000,
+        "source_timebase": "1/90000",
+        "timestamp_mapping_version": "mapping-v1",
+        "confidence": 0.8,
+        "boundary_precision": "coarse",
+        "source_model": "action-model-a",
+        "model_version": "1.0.0",
+        "source_schema_version": "1.0.0",
+        "evidence_refs": [
+          "c11-evidence-A"
+        ],
+        "root_evidence_family_ids": [
+          "c11-root-A"
+        ],
+        "timeline_version": "timeline-v1",
+        "source_checksum": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "status": "observed",
+        "visibility_scope": "base_revision",
+        "run_id": null,
+        "idempotency_key": "c11-key-A",
+        "provenance": [
+          "fixture:occurrence-matrix-v1"
+        ],
+        "input_fingerprint": "c11-fingerprint-A",
+        "mapping_error_ms": 0
+      }
+    ],
+    "profile": {
+      "profile_id": "continuous-action",
+      "version": "1.0.0",
+      "action_category": "continuous_action",
+      "max_gap_ms": 1500,
+      "minimum_tiou": 0.2,
+      "minimum_containment": 0.75,
+      "maximum_merged_duration_ms": 120000,
+      "subject_continuity_required": true,
+      "object_continuity_policy": "when_present",
+      "trajectory_continuity_threshold": 0.5,
+      "minimum_medoid_consistency": 0.45,
+      "ambiguity_margin": 0.05,
+      "hard_cut_policy": "require_continuity",
+      "state_transition_policy": "continuous_lifecycle",
+      "replay_policy": "separate_media_occurrences",
+      "required_verifier": "action-subject-verifier-v1",
+      "boundary_refinement_profile": "continuous-action-boundary-v1",
+      "clustering_algorithm": "medoid_complete_link",
+      "profile_checksum": "sha256:36ab52741d506590e33ee8b3e55cd25a89d72f4931111bc0305741a7f1e50047"
+    },
+    "dedupe": {
+      "dedupe_result_id": "dedupe-result-6aa06e8900a4944626cf210d",
+      "profile_id": "root-evidence-dedupe",
+      "profile_version": "1.0.0",
+      "profile_checksum": "sha256:1390ef4d6e95b158f2a93291839bf17f9fc95f9c6404ac206338ccf7bae611df",
+      "canonical_observation_ids": [
+        "c11-A"
+      ],
+      "duplicate_groups": [],
+      "unresolved_observation_ids": [],
+      "preserved_observation_ids": [
+        "c11-A"
+      ],
+      "decisions": []
+    },
+    "aggregation": {
+      "aggregation_id": "aggregation-ba2ce0447260f68f6e813365",
+      "profile_revision_id": "merge-profile-revision-bd1985d2de246d13c4d8a422",
+      "clustering_version": "occurrence-matrix-v1",
+      "clusters": [
+        {
+          "cluster_id": "cluster-7afe249c4041df1e69a092a8",
+          "profile_id": "continuous-action",
+          "profile_version": "1.0.0",
+          "profile_revision_id": "merge-profile-revision-bd1985d2de246d13c4d8a422",
+          "clustering_version": "occurrence-matrix-v1",
+          "observations": [
+            {
+              "observation_id": "c11-A",
+              "video_id": "video-1",
+              "original_video_revision_id": "revision-1",
+              "processing_shard_id": "c11-shard-0",
+              "analysis_window_id": "c11-window-0",
+              "physical_segment_id": "c11-segment-0",
+              "action_type": "running",
+              "normalized_action_type": "running",
+              "action_phase": "ongoing",
+              "subject_refs": [
+                "vehicle-1"
+              ],
+              "object_refs": [],
+              "track_refs": [
+                "track-1"
+              ],
+              "local_start_ms": 3000,
+              "local_end_ms": 11000,
+              "global_start_ms": 750000,
+              "global_end_ms": 758000,
+              "requested_start_ms": 750000,
+              "requested_end_ms": 758000,
+              "actual_first_pts_ms": 747000,
+              "actual_last_pts_ms": 761000,
+              "timeline_origin_ms": 747000,
+              "source_timebase": "1/90000",
+              "timestamp_mapping_version": "mapping-v1",
+              "confidence": 0.8,
+              "boundary_precision": "coarse",
+              "source_model": "action-model-a",
+              "model_version": "1.0.0",
+              "source_schema_version": "1.0.0",
+              "evidence_refs": [
+                "c11-evidence-A"
+              ],
+              "root_evidence_family_ids": [
+                "c11-root-A"
+              ],
+              "timeline_version": "timeline-v1",
+              "source_checksum": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "status": "observed",
+              "visibility_scope": "base_revision",
+              "run_id": null,
+              "idempotency_key": "c11-key-A",
+              "provenance": [
+                "fixture:occurrence-matrix-v1"
+              ],
+              "input_fingerprint": "c11-fingerprint-A",
+              "mapping_error_ms": 0
+            }
+          ],
+          "medoid_observation_id": "c11-A",
+          "status": "provisional"
+        }
+      ],
+      "join_decisions": [],
+      "cluster_decisions": [
+        {
+          "decision_id": "cluster-decision-1230f9e1890bcccf1f30bd5d",
+          "clustering_version": "occurrence-matrix-v1",
+          "profile_revision_id": "merge-profile-revision-bd1985d2de246d13c4d8a422",
+          "observation_id": "c11-A",
+          "candidate_cluster_ids": [],
+          "selected_cluster_id": null,
+          "disposition": "new_cluster",
+          "reason_codes": [
+            "no_compatible_cluster"
+          ],
+          "join_decision_ids": []
+        }
+      ],
+      "unresolved_observation_ids": [],
+      "excluded_observation_ids": []
+    },
+    "verification_inputs": [
+      {
+        "members": [
+          "c11-A"
+        ],
+        "status": "confirmed",
+        "coverage_ranges": [
+          [
+            750000,
+            758000
+          ]
+        ],
+        "supporting_evidence_ids": [
+          "c11-evidence-A"
+        ],
+        "contradicting_evidence_ids": [],
+        "conflict_summary": null,
+        "boundary": {
+          "status": "unresolved",
+          "global_range": [
+            750000,
+            758000
+          ],
+          "precision": "coarse",
+          "reason_code": "refiner_unavailable"
+        }
+      }
+    ],
+    "verification_failures": [],
+    "occurrence_revisions": [
+      {
+        "action_type": "running",
+        "boundary_precision": "coarse",
+        "boundary_refinement_result_id": "boundary-e4381223e5e602c5085ba6f2",
+        "boundary_source": "window_merge",
+        "canonical_event_id": null,
+        "cluster_decision_id": "cluster-decision-24adcbbb52cb004f2a009dff",
+        "clustering_version": "occurrence-matrix-v1",
+        "confidence": null,
+        "contradicting_evidence_ids": [],
+        "end_ms": 758000,
+        "event_time_end": null,
+        "event_time_precision": "unknown",
+        "event_time_start": null,
+        "idempotency_key": "occurrence-publish-4a92d6945abacb959ec3ed7d",
+        "is_replay": false,
+        "member_observation_ids": [
+          "c11-A"
+        ],
+        "merge_profile_id": "continuous-action",
+        "merge_profile_version": "1.0.0",
+        "normalized_action_type": "running",
+        "object_refs": [],
+        "occurrence_id": "occurrence-2ed2c2243b6ce17ad37388eb",
+        "occurrence_revision": 1,
+        "occurrence_revision_id": "occurrence-revision-f9c7c38de9c08a40a1e1dca3",
+        "order_constraints": [],
+        "original_video_revision_id": "revision-1",
+        "provenance": [
+          "fixture:occurrence-matrix-v1",
+          "acceptance:frozen-verifier-output",
+          "boundary:coarse",
+          "merge_profile:continuous-action:1.0.0",
+          "clustering:occurrence-matrix-v1"
+        ],
+        "source_checksum": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "stale_status": "fresh",
+        "start_ms": 750000,
+        "subject_refs": [
+          "vehicle-1"
+        ],
+        "supporting_evidence_ids": [
+          "c11-evidence-A"
+        ],
+        "time_source": "unknown",
+        "timeline_version": "timeline-v1",
+        "verification_aggregate_id": "acceptance-verification-c11-A",
+        "verification_status": "confirmed",
+        "video_id": "video-1"
+      }
+    ],
+    "persisted_decisions": [
+      {
+        "decision": {
+          "candidate_cluster_ids": [],
+          "clustering_version": "occurrence-matrix-v1",
+          "decision_id": "cluster-decision-1230f9e1890bcccf1f30bd5d",
+          "disposition": "new_cluster",
+          "join_decision_ids": [],
+          "observation_id": "c11-A",
+          "profile_revision_id": "merge-profile-revision-bd1985d2de246d13c4d8a422",
+          "reason_codes": [
+            "no_compatible_cluster"
+          ],
+          "selected_cluster_id": null
+        },
+        "medoid_observation_id": null,
+        "member_observation_ids": [],
+        "merge_profile_id": "continuous-action",
+        "merge_profile_version": "1.0.0",
+        "pairwise_decisions": [],
+        "provenance": [
+          "aggregation:aggregation-ba2ce0447260f68f6e813365"
+        ]
+      },
+      {
+        "decision": {
+          "candidate_cluster_ids": [
+            "cluster-7afe249c4041df1e69a092a8"
+          ],
+          "clustering_version": "occurrence-matrix-v1",
+          "decision_id": "cluster-decision-24adcbbb52cb004f2a009dff",
+          "disposition": "new_cluster",
+          "join_decision_ids": [],
+          "observation_id": "c11-A",
+          "profile_revision_id": "merge-profile-revision-bd1985d2de246d13c4d8a422",
+          "reason_codes": [
+            "occurrence_published"
+          ],
+          "selected_cluster_id": "cluster-7afe249c4041df1e69a092a8"
+        },
+        "medoid_observation_id": "c11-A",
+        "member_observation_ids": [
+          "c11-A"
+        ],
+        "merge_profile_id": "continuous-action",
+        "merge_profile_version": "1.0.0",
+        "pairwise_decisions": [],
+        "provenance": [
+          "fixture:occurrence-matrix-v1",
+          "acceptance:frozen-verifier-output",
+          "boundary:coarse",
+          "merge_profile:continuous-action:1.0.0",
+          "clustering:occurrence-matrix-v1"
+        ]
+      }
+    ],
+    "matrix": {
+      "case_id": "11",
+      "profile_revision_id": "merge-profile-revision-bd1985d2de246d13c4d8a422",
+      "clustering_version": "occurrence-matrix-v1",
+      "input_observation_ids": [
+        "c11-A"
+      ],
+      "mapping_digest": "sha256:d07f29c40792d0fb1bcf71532434a3365a11f7cf48763455d2347e6993b69cc9",
+      "cluster_decision_digest": "sha256:6509820e2e5793e984fdc055e85e00890cd6f4dd310b32d7e256eb768ac96ade",
+      "cluster_member_observation_ids": [
+        [
+          "c11-A"
+        ]
+      ],
+      "cluster_spans": [
+        [
+          750000,
+          758000
+        ]
+      ],
+      "occurrence_revision_ids": [
+        "occurrence-revision-f9c7c38de9c08a40a1e1dca3"
+      ],
+      "verification_statuses": [
+        "confirmed"
+      ],
+      "boundary_precisions": [
+        "coarse"
+      ],
+      "replay_occurrence_ids": [],
+      "canonical_event_links": [],
+      "coverage_ranges": [
+        [
+          750000,
+          758000
+        ]
+      ],
+      "coverage_gaps": [],
+      "unresolved_observation_ids": [],
+      "excluded_observation_ids": [],
+      "prohibited_behavior_assertions": [
+        "coarse_to_exact_fabrication"
+      ]
+    },
+    "answer": {
+      "status": "answered",
+      "ranges": [
+        [
+          750000,
+          758000
+        ]
+      ],
+      "text": "vehicle-1: approximately 12:30-12:38. Action confirmed; boundaries are approximate.",
+      "event_time_text": null
+    }
+  }
+}

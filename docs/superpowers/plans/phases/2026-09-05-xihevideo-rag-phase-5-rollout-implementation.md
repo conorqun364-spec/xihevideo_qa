@@ -12,6 +12,14 @@
 
 ## Global Constraints
 
+**2026-10-07 implementation mapping:** Rollout controls are implemented in
+`rollout/`, with query/index wiring in `services/rollout_service.py` and
+`services/agent_service.py`. The executable query engine remains
+`runtime/query_engine.py`; the operational runbook is `docs/rollout-runbook.md`.
+Local controls and integration tests do not imply production rollout. Live
+PostgreSQL/media object storage, deployment drills and actual named signoffs
+remain required by `release-checklist.md` and `release-signoff-template.md`.
+
 - 运行中的 QuerySnapshot 不因 flag 或后台新 revision 改变。
 - 新 generation 发布前必须通过 manifest、Milvus queryability、row/digest/schema/过滤字段一致性和 readiness CAS。
 - 灰度期间保留旧 active revision、旧答案依赖的 evidence lineage 和 trace。

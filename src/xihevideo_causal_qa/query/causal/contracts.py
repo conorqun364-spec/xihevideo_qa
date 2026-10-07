@@ -19,7 +19,7 @@ from xihevideo_causal_qa.services.revision_contracts import (
 )
 
 
-CAUSAL_SCHEMA_VERSION = "2.0.0"
+CAUSAL_SCHEMA_VERSION = "2.1.0"
 
 
 def _require_text(name: str, value: str) -> None:
@@ -737,6 +737,11 @@ class AnswerEnvelope:
     provenance: tuple[str, ...]
     issued_at: datetime
     event_absence_proof: object | None
+    answer_text: str = ""
+    question_kind: str = "general"
+    causal_level: str | None = None
+    gaps: tuple[str, ...] = ()
+    citations: tuple[Mapping[str, Any], ...] = ()
 
     def __init__(self, *_args: object, **_kwargs: object) -> None:
         raise ContractError(
@@ -747,6 +752,8 @@ class AnswerEnvelope:
     @classmethod
     def _issue(cls, **values: Any) -> "AnswerEnvelope":
         payload = dict(values)
+        for name in ('answer_text', 'question_kind', 'causal_level', 'gaps', 'citations'):
+            payload.setdefault(name, cls.__dataclass_fields__[name].default)
         instance = object.__new__(cls)
         object.__setattr__(instance, "answer_envelope_id", _answer_envelope_id(payload))
         for name, value in payload.items():
@@ -776,6 +783,7 @@ class AnswerEnvelope:
             AnswerStatus.ANSWERED,
             AnswerStatus.ANSWERED_WITH_LIMITATIONS,
             AnswerStatus.EVENT_ABSENT,
+            AnswerStatus.UNRESOLVED,
         }:
             raise ContractError(
                 ErrorCode.SUFFICIENCY_FAILED,
@@ -798,7 +806,7 @@ class AnswerEnvelope:
             )
         receipt = self.sufficiency_receipt
         if (
-            not receipt.passed
+            (receipt.passed != (self.answer_status is not AnswerStatus.UNRESOLVED))
             or receipt.controller_id != self.controller_id
             or receipt.query_snapshot_id != self.query_snapshot_id
             or receipt.run_id != self.run_id
@@ -877,6 +885,12 @@ class AnswerEnvelope:
                 "only event_absent envelopes may carry an absence proof",
             )
         object.__setattr__(self, "occurrences", occurrences)
+        object.__setattr__(self, "gaps", _freeze_refs('gaps', self.gaps))
+        if self.gaps and self.answer_status is AnswerStatus.ANSWERED:
+            raise ContractError(ErrorCode.SUFFICIENCY_FAILED, 'coverage gaps require limitations or unresolved')
+        if self.causal_level not in (None, 'reported', 'observed_mechanism', 'inferred_explanation'):
+            raise ContractError(ErrorCode.SUFFICIENCY_FAILED, 'unknown causal answer level')
+        object.__setattr__(self, "citations", tuple(freeze_value(dict(row)) for row in self.citations))
         object.__setattr__(
             self,
             "provenance",
@@ -1621,6 +1635,11 @@ class CausalTransitionController:
         occurrences: tuple[EventOccurrence, ...] = (),
         event_absence_proof: object | None = None,
         provenance: tuple[str, ...],
+        answer_text: str = "",
+        question_kind: str = "general",
+        causal_level: str | None = None,
+        gaps: tuple[str, ...] = (),
+        citations: tuple[Mapping[str, Any], ...] = (),
     ) -> AnswerEnvelope:
         if (
             not isinstance(state, TransitionState)
@@ -1759,6 +1778,8 @@ class CausalTransitionController:
             ),
             issued_at=receipt.decided_at,
             event_absence_proof=event_absence_proof,
+            answer_text=answer_text, question_kind=question_kind, causal_level=causal_level,
+            gaps=tuple(gaps), citations=tuple(citations),
         )
         self._consumed_state_ids.add(state.state_id)
         self._answer_envelopes[envelope.answer_envelope_id] = envelope

@@ -1,0 +1,81 @@
+{
+  "fixture_version": "section-9.1-v1",
+  "case_id": "15",
+  "artifacts": {
+    "raw_observations": [],
+    "profile": {
+      "profile_id": "continuous-action",
+      "version": "1.0.0",
+      "action_category": "continuous_action",
+      "max_gap_ms": 1500,
+      "minimum_tiou": 0.2,
+      "minimum_containment": 0.75,
+      "maximum_merged_duration_ms": 120000,
+      "subject_continuity_required": true,
+      "object_continuity_policy": "when_present",
+      "trajectory_continuity_threshold": 0.5,
+      "minimum_medoid_consistency": 0.45,
+      "ambiguity_margin": 0.05,
+      "hard_cut_policy": "require_continuity",
+      "state_transition_policy": "continuous_lifecycle",
+      "replay_policy": "separate_media_occurrences",
+      "required_verifier": "action-subject-verifier-v1",
+      "boundary_refinement_profile": "continuous-action-boundary-v1",
+      "clustering_algorithm": "medoid_complete_link",
+      "profile_checksum": "sha256:36ab52741d506590e33ee8b3e55cd25a89d72f4931111bc0305741a7f1e50047"
+    },
+    "dedupe": null,
+    "aggregation": {
+      "aggregation_id": "aggregation-686e501d50c289caeec9abed",
+      "profile_revision_id": "merge-profile-revision-bd1985d2de246d13c4d8a422",
+      "clustering_version": "occurrence-matrix-v1",
+      "clusters": [],
+      "join_decisions": [],
+      "cluster_decisions": [],
+      "unresolved_observation_ids": [],
+      "excluded_observation_ids": []
+    },
+    "verification_inputs": [],
+    "verification_failures": [],
+    "occurrence_revisions": [],
+    "persisted_decisions": [],
+    "matrix": {
+      "case_id": "15",
+      "profile_revision_id": "merge-profile-revision-bd1985d2de246d13c4d8a422",
+      "clustering_version": "occurrence-matrix-v1",
+      "input_observation_ids": [],
+      "mapping_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "cluster_decision_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "cluster_member_observation_ids": [],
+      "cluster_spans": [],
+      "occurrence_revision_ids": [],
+      "verification_statuses": [],
+      "boundary_precisions": [],
+      "replay_occurrence_ids": [],
+      "canonical_event_links": [],
+      "coverage_ranges": [
+        [
+          0,
+          60000
+        ]
+      ],
+      "coverage_gaps": [
+        [
+          0,
+          60000
+        ]
+      ],
+      "unresolved_observation_ids": [],
+      "excluded_observation_ids": [],
+      "prohibited_behavior_assertions": [
+        "technical_empty_means_absent"
+      ]
+    },
+    "answer": {
+      "status": "unresolved",
+      "ranges": [],
+      "text": "Coverage or provider limitations prevent a complete determination.",
+      "event_time_text": null
+    }
+  }
+}

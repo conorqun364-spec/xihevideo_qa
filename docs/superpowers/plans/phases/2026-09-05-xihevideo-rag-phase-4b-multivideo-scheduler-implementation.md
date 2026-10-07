@@ -12,6 +12,12 @@
 
 ## Global Constraints
 
+**2026-10-07 implementation mapping:** `batch/scheduler.py::VideoBatchScheduler`
+uses the durable `batch/repository.py`, `workers/video_worker.py` and existing
+runtime ledger through `batch/runtime_hooks.py`. Batch workers own migration
+`0008_scheduler.sql`. Recovery/publication tests and remaining deployment
+limitations are recorded in `.superpowers/sdd/batch7-report.md` and `reports/`.
+
 - 单视频失败不得阻塞其他视频；单 shard 失败不得使整批隐式成功。
 - 所有资源必须有 lease、heartbeat、deadline、释放动作和 owner；租约过期由 supervisor 回收。
 - 不允许无界任务提交或无界 `gather`；并发度按 tenant、video、shard、resource class 分层限制。

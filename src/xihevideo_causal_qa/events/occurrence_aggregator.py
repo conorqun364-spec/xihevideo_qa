@@ -5,6 +5,7 @@ from enum import Enum
 from typing import Sequence
 
 from xihevideo_causal_qa.contracts import sha256_digest
+from xihevideo_causal_qa.events.coverage import covers_span
 from xihevideo_causal_qa.events.merge_profile import (
     ActionMergeProfile,
     PairwiseDecision,
@@ -13,6 +14,7 @@ from xihevideo_causal_qa.events.merge_profile import (
 )
 from xihevideo_causal_qa.events.observation import (
     ActionObservation,
+    Coverage,
     ObservationStatus,
 )
 from xihevideo_causal_qa.runtime.errors import ContractError, ErrorCode
@@ -347,6 +349,8 @@ def can_join(
     cluster: ProvisionalCluster,
     observation: ActionObservation,
     profile: ActionMergeProfile,
+    *,
+    coverage: Coverage | None = None,
 ) -> JoinDecision:
     if not isinstance(cluster, ProvisionalCluster):
         raise ContractError(ErrorCode.CONTRACT_INVALID, "can_join requires a typed cluster")
@@ -396,6 +400,12 @@ def can_join(
             for reason in item.reason_codes
             if reason not in reasons
         )
+    elif coverage is not None and not covers_span(
+        coverage,
+        GlobalTimeSpan(min(cluster.start_ms, observation.global_start_ms), max(cluster.end_ms, observation.global_end_ms)),
+    ):
+        disposition = JoinDisposition.UNRESOLVED
+        reasons.append("coverage_incomplete_between_members")
     else:
         medoid = cluster.medoid_observation
         medoid_decision = pairwise_merge_decision(medoid, observation, profile)
@@ -500,9 +510,11 @@ def aggregate_occurrences(
     observations: Sequence[ActionObservation],
     profile: ActionMergeProfile,
     clustering_version: str,
+    *,
+    coverage: Coverage | None = None,
 ) -> AggregationResult:
     resolved = tuple(observations)
-    if not resolved or any(not isinstance(item, ActionObservation) for item in resolved):
+    if any(not isinstance(item, ActionObservation) for item in resolved):
         raise ContractError(
             ErrorCode.CONTRACT_INVALID,
             "occurrence aggregation requires typed observations",
@@ -514,6 +526,8 @@ def aggregate_occurrences(
             "occurrence aggregation requires a versioned merge profile",
         )
     _require_text("clustering_version", clustering_version)
+    if coverage is not None and not isinstance(coverage, Coverage):
+        raise ContractError(ErrorCode.CONTRACT_INVALID, "aggregation coverage must be typed")
     ordered = tuple(
         sorted(
             resolved,
@@ -542,9 +556,9 @@ def aggregate_occurrences(
             for item in ordered
             if item.status not in {ObservationStatus.STALE, ObservationStatus.INVALID}
         ),
-        ordered[0],
+        ordered[0] if ordered else None,
     )
-    source_identity = (
+    source_identity = None if fresh_reference is None else (
         fresh_reference.video_id,
         fresh_reference.original_video_revision_id,
         fresh_reference.source_checksum,
@@ -587,8 +601,10 @@ def aggregate_occurrences(
             cluster_decisions.append(decision)
             continue
         candidates: list[JoinDecision] = []
+        evaluated: list[JoinDecision] = []
         for cluster in clusters:
-            decision = can_join(cluster, observation, profile)
+            decision = can_join(cluster, observation, profile, coverage=coverage)
+            evaluated.append(decision)
             join_decisions.append(decision)
             if decision.disposition is JoinDisposition.JOIN:
                 candidates.append(decision)
@@ -616,7 +632,7 @@ def aggregate_occurrences(
                     observation,
                     profile,
                     clustering_version,
-                    (),
+                    evaluated,
                     None,
                     JoinDisposition.UNRESOLVED if unresolved else JoinDisposition.NEW_CLUSTER,
                     (
@@ -648,7 +664,7 @@ def aggregate_occurrences(
                         observation,
                         profile,
                         clustering_version,
-                        candidates,
+                        evaluated,
                         None,
                         JoinDisposition.UNRESOLVED,
                         ("ambiguous_cluster_assignment",),
@@ -677,7 +693,7 @@ def aggregate_occurrences(
                 observation,
                 profile,
                 clustering_version,
-                candidates,
+                evaluated,
                 selected,
                 JoinDisposition.JOIN,
                 ("selected_best_cluster",),

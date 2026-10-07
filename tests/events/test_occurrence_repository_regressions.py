@@ -88,6 +88,24 @@ def test_persist_aggregation_populates_decision_lineage_columns() -> None:
     assert json.loads(row[13]) == list(decision.reason_codes)
 
 
+def test_persist_aggregation_infers_profile_version_without_explicit_profile() -> None:
+    connection, repository = make_repository()
+    profile = load_merge_profile("continuous", "1.0.0")
+    cluster = make_cluster(("observation-a", "observation-b"))
+    repository.append_observations(cluster.observations)
+    result = aggregate_occurrences(cluster.observations, profile, "cluster-v1")
+
+    repository.persist_aggregation(result)
+    repository.persist_aggregation(result)
+
+    rows = connection.execute(
+        "SELECT merge_profile_id, merge_profile_version, profile_revision_id "
+        "FROM occurrence_cluster_decisions"
+    ).fetchall()
+    assert rows == [(profile.profile_id, profile.version, profile.profile_revision_id)] * 2
+    connection.close()
+
+
 def test_evidence_span_persistence_uses_evidence_id_as_schema_span_id() -> None:
     _connection, repository = make_repository()
     span = make_evidence_span()

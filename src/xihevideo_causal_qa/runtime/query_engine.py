@@ -405,6 +405,18 @@ class QueryEngine:
 
     execute = execute_step
 
+    def run_query(self, request=None, context=None, *, config=None, rollout_context=None, ports=None):
+        """Run the unified code-gated workflow using this engine's executor/ledger."""
+        from xihevideo_causal_qa.query.workflow import run_query
+        return run_query(self, request, context, config=config, rollout_context=rollout_context, ports=ports)
+
+    def replay_query_trace(self, trace_id, mode="read_only"):
+        from xihevideo_causal_qa.runtime.supervisor import RuntimeSupervisor
+        run = self.repository.get_run(self.snapshot.run_id)
+        if trace_id != run.trace_id:
+            raise ContractError(ErrorCode.CAS_CONFLICT, "trace does not belong to this query")
+        return RuntimeSupervisor(self.repository, artifact_store=self.tool_executor.artifact_store).replay_run(run.run_id, mode)
+
     def _load_and_validate_run(
         self,
         run_id: str,

@@ -148,8 +148,7 @@ def test_phase_plans_do_not_target_reference_repository_for_writes() -> None:
 def test_standalone_override_is_present_in_every_phase_plan() -> None:
     phase_plans = [
         path
-        for path in PHASES.glob("*.md")
-        if not path.name.endswith("phased-implementation-index.md")
+        for path in PHASES.glob("*-phase-*-implementation.md")
     ]
 
     assert len(phase_plans) == 10

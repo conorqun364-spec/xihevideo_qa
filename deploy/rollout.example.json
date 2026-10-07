@@ -1,0 +1,13 @@
+{
+  "version": "canary-2026-10-07-v1",
+  "tenant_allowlist": [],
+  "percentage": 0,
+  "emergency_off": false,
+  "flags": {
+    "progressive_indexing_enabled": false,
+    "hybrid_video_retrieval_enabled": false,
+    "progressive_causal_qa_enabled": false,
+    "causal_media_enrichment_enabled": false,
+    "new_scheduler_enabled": false
+  }
+}

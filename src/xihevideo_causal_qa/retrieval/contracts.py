@@ -1014,6 +1014,9 @@ class CandidateSearchResult:
     query_branch_status: str
     seed_branch_status: str
     gap_reasons: tuple[str, ...] = ()
+    branch_traces: tuple[object, ...] = ()
+    qualified_but_not_scheduled: tuple[str, ...] = ()
+    coverage_complete: bool = False
 
 
 RETRIEVAL_SCHEMA_DIGEST = sha256_digest(

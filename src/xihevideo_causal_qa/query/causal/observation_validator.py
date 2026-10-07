@@ -374,7 +374,9 @@ def _succeeded_semantic_missing(
                 if boundary.get(name) is None:
                     missing.append(f"boundary_refinement.{name}")
     elif role is CausalRole.CAUSAL_EVIDENCE:
-        for name in ("before", "target", "after"):
+        direction = payload.get('search_direction')
+        names = (direction,) if direction in ('before', 'target', 'after') else ('before', 'target', 'after')
+        for name in names:
             if not payload.get(name):
                 missing.append(name)
     elif role is CausalRole.SUFFICIENCY:
@@ -417,6 +419,12 @@ def validate_causal_observation(
         status = None
     if status is ExecutionStatus.SUCCEEDED:
         missing.extend(_succeeded_semantic_missing(spec.role, payload))
+        if 'search_direction' in payload and (
+            spec.canonical_name != 'search_temporal_evidence' or
+            payload['search_direction'] not in ('before', 'target', 'after') or
+            any(payload.get(name) for name in ('before', 'target', 'after') if name != payload['search_direction'])
+        ):
+            forbidden.add('search_direction')
     elif status in _NONTERMINAL_HANDLER_STATUSES:
         missing.append("status.terminal")
     elif status is not None:

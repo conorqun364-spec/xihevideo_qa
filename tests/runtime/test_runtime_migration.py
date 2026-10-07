@@ -464,4 +464,8 @@ def test_packaged_migration_discovery_is_lexical_after_merge() -> None:
         "0003_agent_runtime.sql",
         "0004_preprocessing.sql",
         "0005_occurrences.sql",
+        "0006_vector_index.sql",
+        "0007_causal_query.sql",
+        "0008_scheduler.sql",
+        "0009_rollout.sql",
     ]

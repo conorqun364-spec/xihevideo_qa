@@ -2,7 +2,7 @@
 
 **Date:** 2026-09-05
 
-**Last revised:** 2026-09-15
+**Last revised:** 2026-10-07
 
 **Repository:** `E:\code\my\_code\xihevideo_causal_qa`
 
@@ -46,7 +46,7 @@ Shared non-SQL interfaces are assigned by
 | `0005_occurrences.sql` | Phase 3C | Action observations, evidence spans, occurrence revisions/members, canonical events |
 | `0006_vector_index.sql` | Phase 3D | Embedding records, index manifests, generation validation, active base-index pointers |
 | `0007_causal_query.sql` | Phase 2 | Query snapshots, query overlays, selected anchors, causal packets, sufficiency decisions |
-| `0008_scheduler.sql` | Phase 4B | Batch work items, resource leases, checkpoints, fairness state |
+| `0008_scheduler.sql` | Phase 4B | Batch work items, resource leases, checkpoints, fairness state; scoped AgentDefinition uniqueness upgrade |
 | `0009_rollout.sql` | Phase 5 | Feature-flag rollout audit and release checkpoints only |
 
 ## Current batch boundaries
@@ -66,5 +66,17 @@ Shared non-SQL interfaces are assigned by
   occurrence repository.
 - Phase 4A branch gate: apply `0001` then `0003` to a disposable clean database,
   proving `0003` has no dependency on `0002` tables.
-- Post-merge gate: apply `0001` through `0005` from a clean database in lexical
-  order, then repeat discovery/application and verify all checksums.
+- Batch 5 Phase 3D adds only `0006_vector_index.sql`; metadata contains scalar
+  vector identities and digests, never embedding arrays.
+- Batch 6 Phase 2 adds only `0007_causal_query.sql`; query records freeze config,
+  snapshots, decisions, evidence packets and answers for the existing runtime.
+- Batch 7 Phase 4B adds only `0008_scheduler.sql`; scheduler ownership covers
+  durable work, resources, checkpoints and runtime integration. The append-only
+  upgrade changes AgentDefinition uniqueness to `(name, version, scope_digest)`
+  without changing migration 0003, preserving historical definitions and run FKs.
+- Batch 8 Phase 5 adds only `0009_rollout.sql`; rollout audit and checkpoints
+  do not redefine business tables.
+- Post-merge gate: apply `0001` through `0009` from a clean database in lexical
+  order, then repeat discovery/application and verify all checksums. Also upgrade
+  a database with `0001` through `0005` already applied; validate foreign keys,
+  integrity and fail-closed checksum rejection.

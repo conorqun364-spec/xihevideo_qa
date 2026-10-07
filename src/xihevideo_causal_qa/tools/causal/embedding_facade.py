@@ -6,6 +6,7 @@ from xihevideo_causal_qa.retrieval.contracts import (
     AdaptiveCandidatePolicy,
     CandidateSearchResult,
     RetrievalSeedSpan,
+    EmbeddingDecision,
 )
 from xihevideo_causal_qa.runtime.errors import ContractError, ErrorCode
 from xihevideo_causal_qa.services.embedding_retrieval_service import EmbeddingRetrievalService
@@ -41,6 +42,7 @@ class EmbeddingFacade:
         self._policy = policy
         self._known_seeds = {seed.retrieval_seed_id: seed for seed in seeds}
         self._audit_records: list[EmbeddingInvocationAudit] = []
+        self._results: dict[str, CandidateSearchResult] = {}
 
     @property
     def service(self) -> EmbeddingRetrievalService:
@@ -49,6 +51,22 @@ class EmbeddingFacade:
     @property
     def audit_records(self) -> tuple[EmbeddingInvocationAudit, ...]:
         return tuple(self._audit_records)
+
+    def register_seeds(self, seeds, context):
+        for seed in seeds:
+            if not context.localization_seed_authority.is_issued_seed(seed) or not seed.qualified:
+                raise ContractError(ErrorCode.RETRIEVAL_CONTRACT_MISMATCH, 'only fresh root-issued seeds can expand')
+            self._known_seeds[seed.retrieval_seed_id] = seed
+
+    def result_for(self, request_id):
+        try:
+            return self._results[request_id]
+        except KeyError as exc:
+            raise ContractError(ErrorCode.REPLAY_INCOMPLETE, 'embedding facade did not execute this request') from exc
+
+    @property
+    def policy(self):
+        return self._policy
 
     def search_video_embeddings(
         self,
@@ -77,12 +95,21 @@ class EmbeddingFacade:
             for seed_id in request.retrieval_seed_ids
             if (seed := self._known_seeds.get(seed_id)) is not None
             and context.localization_seed_authority.is_issued_seed(seed)
+            and seed.qualified
         )
-        result = self._service.expand_similar_occurrences(
-            context.snapshot,
-            selected,
-            self._policy,
-        )
+        if not selected:
+            snapshot = context.snapshot
+            decision = EmbeddingDecision('use_embedding', 'unavailable', 'no_qualified_retrieval_seed',
+                snapshot.query_snapshot_id, snapshot.original_user_query_digest, snapshot.scope, snapshot.search_span,
+                snapshot.base_index_revision, snapshot.index_generations, (), (), self._policy.policy_id,
+                ('embedding_facade:no-qualified-seed',))
+            result = CandidateSearchResult(decision, (), 'not_started', 'not_started', ('localization_seed_unavailable',))
+        else:
+            result = self._service.expand_similar_occurrences(
+                context.snapshot,
+                selected,
+                self._policy,
+            )
         self._record(
             request.request_id,
             "expand_similar_occurrences",
@@ -120,6 +147,7 @@ class EmbeddingFacade:
                 gap_reasons=result.gap_reasons,
             )
         )
+        self._results[request_id] = result
 
 
 def search_video_embeddings(

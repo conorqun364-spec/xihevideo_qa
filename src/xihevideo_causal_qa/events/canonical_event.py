@@ -6,6 +6,7 @@ from enum import Enum
 from typing import Any, Mapping, Sequence
 
 from xihevideo_causal_qa.contracts import sha256_digest
+from xihevideo_causal_qa.events.coverage import covers_span
 from xihevideo_causal_qa.events.observation import (
     BoundaryPrecision,
     BoundaryRefinementResult,
@@ -384,6 +385,18 @@ class EventOccurrence:
                 ErrorCode.CANDIDATE_UNVERIFIED,
                 "verification aggregate action does not match occurrence cluster",
                 details={"reason_code": "verification_action_mismatch"},
+            )
+        if not covers_span(verification.coverage, cluster.span):
+            raise ContractError(
+                ErrorCode.CANDIDATE_UNVERIFIED,
+                "verification aggregate does not cover the occurrence time range",
+                details={"reason_code": "verification_temporal_coverage_incomplete"},
+            )
+        if verification.conflict_summary is not None:
+            raise ContractError(
+                ErrorCode.CANDIDATE_UNVERIFIED,
+                "unresolved verification conflicts cannot publish a confirmed occurrence",
+                details={"reason_code": "verification_conflict_unresolved"},
             )
         expected_subjects = {
             reference for item in members for reference in item.subject_refs

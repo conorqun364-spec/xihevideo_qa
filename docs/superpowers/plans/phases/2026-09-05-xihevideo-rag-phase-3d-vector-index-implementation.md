@@ -12,6 +12,13 @@
 
 ## Global Constraints
 
+**2026-10-07 implementation mapping:** `retrieval/composition.py::VectorIndexRuntime`
+binds the evidence indexer, Milvus SDK, metadata repository and Phase 0 authorities.
+Only explicit encoder/artifact providers are accepted. The optional real-server
+test is `tests/indexing/test_live_milvus.py`; scoped local and live verification
+is recorded in `.superpowers/sdd/batch5-report.md`. SQLite remains the local metadata
+adapter, and production PostgreSQL acceptance is a separate Phase 5 gate.
+
 - PostgreSQL：保存 `EmbeddingRecord`、`vector_index_entries`、`index_manifests`、`base_index_revisions`、evidence lineage、状态和版本；禁止实际 float vector 数组。
 - Milvus：保存实际浮点向量、ANN index、generation 和召回前过滤字段；未登记的孤儿向量不可查询。
 - 对象存储：保存原视频、片段、帧、音频和 evidence artifact；不作为向量/状态权威。

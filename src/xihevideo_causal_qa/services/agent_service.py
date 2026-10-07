@@ -131,6 +131,8 @@ class AgentService:
         controller_factory: Any = CausalTransitionController,
         clock: Any | None = None,
         max_retries: int = 1,
+        rollout_policy_provider: Any | None = None,
+        query_config: Any | None = None,
     ) -> None:
         if not isinstance(runtime_enabled, bool):
             raise ContractError(
@@ -151,6 +153,9 @@ class AgentService:
         self.controller_factory = controller_factory
         self.clock = clock or getattr(repository, "_clock", _utc_now)
         self.max_retries = max_retries
+        self.rollout_policy_provider = rollout_policy_provider
+        self.query_config = query_config
+        self._query_settings: dict[str, tuple[Any, Any]] = {}
         self._engines: dict[str, QueryEngine] = {}
 
         if self.runtime_enabled:
@@ -325,6 +330,35 @@ class AgentService:
             clock=self.clock,
             max_retries=self.max_retries,
         )
+        if self.query_config is not None or self.rollout_policy_provider is not None:
+            self._freeze_query_settings(run, snapshot)
+
+    def _freeze_query_settings(self, run: AgentRun, snapshot: QuerySnapshot) -> None:
+        from xihevideo_causal_qa.query.query_snapshot import QueryConfig
+        from xihevideo_causal_qa.services.rollout_service import freeze_query_rollout
+
+        self._query_settings[run.run_id] = freeze_query_rollout(
+            self.repository.connection, run, snapshot,
+            self.query_config if self.query_config is not None else QueryConfig(),
+            self.rollout_policy_provider,
+        )
+
+    def run_query(self, run_id: str, context: Any, *, ports: Any | None = None) -> Any:
+        """Execute the full query on the registered engine and its frozen rollout."""
+        from dataclasses import replace
+        from xihevideo_causal_qa.query.workflow import QueryPorts
+
+        engine = self.query_engine(run_id)
+        run = self.repository.get_run(run_id)
+        if run_id not in self._query_settings:
+            self._freeze_query_settings(run, engine.snapshot)
+        config, rollout_context = self._query_settings[run_id]
+        ports = ports or QueryPorts()
+        if ports.legacy_handler is None and self.legacy_handler is not None:
+            ports = replace(ports, legacy_handler=lambda request, _: self._call_legacy(
+                request, request_id=run.request_id))
+        return engine.run_query(context=context, config=config,
+                                rollout_context=rollout_context, ports=ports)
 
     def _existing_run_for_identity(self, identity: Any) -> AgentRun | None:
         try:

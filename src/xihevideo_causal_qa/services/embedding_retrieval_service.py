@@ -94,6 +94,11 @@ class EmbeddingRetrievalService:
             )
         self._query_contracts = contracts
 
+    @property
+    def query_contracts(self) -> tuple[QueryEmbeddingContract, ...]:
+        """Exact authority-issued objects for trusted facade composition."""
+        return self._query_contracts
+
     def search_video_embeddings(
         self,
         snapshot: QuerySnapshot,

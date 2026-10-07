@@ -12,6 +12,14 @@
 
 ## Global Constraints
 
+**2026-10-07 implementation mapping:** The single executable engine is
+`src/xihevideo_causal_qa/runtime/query_engine.py`; references below to
+`query/QueryEngine.py` identify that same existing engine. Orchestration lives in
+`query/workflow.py`, with the public frozen-rollout entry in `AgentService.run_query`.
+The answer contract is `2.1.0`; archived Phase 0 `2.0.0` artifacts are unchanged.
+Local verification and deployment limitations are recorded in `reports/` and
+`.superpowers/sdd/batch6-report.md`. Production flags remain off until Phase 5 gates pass.
+
 - 第一个有效外部工具调用必须属于 localization role；只有同一 frozen snapshot 下 fresh cached anchor 才能跳过重复定位，但仍必须重新验证。
 - 初定位输出 `LocalizationObservation + RetrievalSeedSpan`；相似度只生成 `CandidateSpan`；确认事实必须经过 `verify_video_candidate`。
 - `expand_similar_occurrences` 只在 `embedding_decision` 阶段执行，必须分别编码冻结原始 Query 和合格 Retrieval Seed；无合格 seed 时 handler 调用次数为 0。

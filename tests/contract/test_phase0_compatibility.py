@@ -22,13 +22,26 @@ from tests.fixtures.phase0_contract_fixtures import (
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def test_phase2_contract_upgrade_preserves_unmodified_phase0_contracts():
+    baseline = json.loads((ROOT / "tests" / "fixtures" / "schema_compatibility.json").read_text(encoding="utf-8"))
+    current = contract_manifest()
+    assert current == {
+        **baseline["contracts"],
+        "causal": {
+            "version": "2.1.0",
+            "digest": "sha256:9f06c459a688fc23c3c2a5fd455982ac98b0407da1680d63f2b84ff83972a75b",
+        },
+    }
+
+
 def test_compatibility_matrix_matches_frozen_contract_manifest() -> None:
     compatibility = json.loads(
         (ROOT / "tests" / "fixtures" / "schema_compatibility.json").read_text(encoding="utf-8")
     )
 
     assert compatibility["schema_version"] == "2.0.0"
-    assert compatibility["contracts"] == contract_manifest()
+    report = json.loads((ROOT / "reports" / "phase0-contract-baseline.json").read_text(encoding="utf-8"))
+    assert compatibility["contracts"] == report["contracts"]
     assert compatibility["fixture_digests"] == fixture_digests()
     assert compatibility["readable_versions"] == ["2.0.0"]
     assert compatibility["writable_version"] == "2.0.0"
@@ -57,7 +70,8 @@ def test_machine_readable_phase0_report_archives_versions_and_digests() -> None:
 
     assert report["phase"] == "0"
     assert report["schema_version"] == "2.0.0"
-    assert report["contracts"] == contract_manifest()
+    baseline = json.loads((ROOT / "tests" / "fixtures" / "schema_compatibility.json").read_text(encoding="utf-8"))
+    assert report["contracts"] == baseline["contracts"]
     assert report["migration_versions"] == ["0001"]
     assert report["fixture_digests"] == fixture_digests()
     discovered = discover_migrations()

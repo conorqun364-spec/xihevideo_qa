@@ -981,7 +981,11 @@ class OccurrenceRepository:
                 details={"profile_revision_id": result.profile_revision_id},
             )
         resolved_profile_id = profile_source.profile_id
-        resolved_profile_version = profile_source.version
+        resolved_profile_version = (
+            profile_source.version
+            if profile is not None
+            else profile_source.profile_version
+        )
         with self._write_transaction():
             for decision in result.cluster_decisions:
                 cluster = next(

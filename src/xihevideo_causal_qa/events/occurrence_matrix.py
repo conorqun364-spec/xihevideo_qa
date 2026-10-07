@@ -6,12 +6,12 @@ from typing import Mapping, Sequence
 
 from xihevideo_causal_qa.contracts import sha256_digest
 from xihevideo_causal_qa.events.canonical_event import EventOccurrence, OccurrenceStaleStatus
+from xihevideo_causal_qa.events.coverage import covers_span
 from xihevideo_causal_qa.events.merge_profile import ActionMergeProfile
 from xihevideo_causal_qa.events.observation import (
     ActionObservation,
     Coverage,
     CoverageStatus,
-    ObservationStatus,
     VerificationStatus,
 )
 from xihevideo_causal_qa.events.occurrence_aggregator import (
@@ -23,7 +23,7 @@ from xihevideo_causal_qa.query.causal.contracts import AnswerStatus
 from xihevideo_causal_qa.runtime.errors import ContractError, ErrorCode
 
 
-OCCURRENCE_MATRIX_SCHEMA_VERSION = "1.0.0"
+OCCURRENCE_MATRIX_SCHEMA_VERSION = "1.1.0"
 MATRIX_CLUSTERING_VERSION = "occurrence-matrix-v1"
 MATRIX_CASE_IDS = tuple(str(index) for index in range(1, 19))
 
@@ -164,8 +164,8 @@ class MatrixResult:
             ),
         )
         object.__setattr__(self, "occurrence_revision_ids", _freeze_refs("occurrence_revision_ids", self.occurrence_revision_ids))
-        object.__setattr__(self, "verification_statuses", _freeze_refs("verification_statuses", self.verification_statuses))
-        object.__setattr__(self, "boundary_precisions", _freeze_refs("boundary_precisions", self.boundary_precisions))
+        object.__setattr__(self, "verification_statuses", tuple(self.verification_statuses))
+        object.__setattr__(self, "boundary_precisions", tuple(self.boundary_precisions))
         object.__setattr__(self, "replay_occurrence_ids", _freeze_refs("replay_occurrence_ids", self.replay_occurrence_ids))
         object.__setattr__(self, "prohibited_behavior_assertions", _freeze_refs("prohibited_behavior_assertions", self.prohibited_behavior_assertions))
         object.__setattr__(
@@ -181,11 +181,13 @@ class MatrixResult:
                 ErrorCode.CONTRACT_INVALID,
                 "matrix clusters and spans must have equal cardinality",
             )
-        if len(self.cluster_member_observation_ids) != len(self.occurrence_revision_ids):
+        if len(self.occurrence_revision_ids) > len(self.cluster_member_observation_ids):
             raise ContractError(
                 ErrorCode.CONTRACT_INVALID,
-                "matrix clusters and occurrence revisions must have equal cardinality",
+                "matrix cannot publish more occurrences than clusters",
             )
+        if not (len(self.occurrence_revision_ids) == len(self.verification_statuses) == len(self.boundary_precisions)):
+            raise ContractError(ErrorCode.CONTRACT_INVALID, "matrix occurrence metadata must align with revisions")
 
     def digest(self) -> str:
         return sha256_digest(self)
@@ -254,36 +256,16 @@ def _mapping_digest(observations: Sequence[ActionObservation]) -> str:
     )
 
 
-def _matrix_revision_id(
-    case_id: str,
-    cluster_digest: str,
-    profile: ActionMergeProfile,
-) -> str:
-    identity = {
-        "case_id": case_id,
-        "cluster_digest": cluster_digest,
-        "profile_revision_id": profile.profile_revision_id,
-        "clustering_version": MATRIX_CLUSTERING_VERSION,
-    }
-    return "matrix-occurrence-revision-" + sha256_digest(identity).split(":", 1)[1][:24]
-
-
 def _matrix_result(
     case_id: str,
     profile: ActionMergeProfile,
     result: AggregationResult,
     observations: Sequence[ActionObservation],
+    occurrences: Sequence[EventOccurrence],
+    coverage: Coverage | None,
 ) -> MatrixResult:
     spec = OCCURRENCE_MATRIX_CASES[case_id]
     clusters = tuple(result.clusters)
-    revision_ids = tuple(
-        _matrix_revision_id(case_id, cluster.digest(), profile) for cluster in clusters
-    )
-    replay_ids = tuple(
-        revision_id
-        for revision_id, cluster in zip(revision_ids, clusters)
-        if any("replay:true" in member.provenance for member in cluster.observations)
-    )
     return MatrixResult(
         case_id=case_id,
         profile_revision_id=profile.profile_revision_id,
@@ -300,16 +282,16 @@ def _matrix_result(
             cluster.member_observation_ids for cluster in clusters
         ),
         cluster_spans=tuple((cluster.start_ms, cluster.end_ms) for cluster in clusters),
-        occurrence_revision_ids=revision_ids,
-        verification_statuses=tuple("provisional" for _ in clusters),
-        boundary_precisions=tuple("coarse" for _ in clusters),
-        replay_occurrence_ids=replay_ids,
-        canonical_event_links=(),
-        coverage_ranges=tuple(
-            (item.global_start_ms, item.global_end_ms)
-            for item in sorted(observations, key=lambda value: value.observation_id)
+        occurrence_revision_ids=tuple(item.occurrence_revision_id for item in occurrences),
+        verification_statuses=tuple(item.verification_status.value for item in occurrences),
+        boundary_precisions=tuple(item.boundary_precision.value for item in occurrences),
+        replay_occurrence_ids=tuple(item.occurrence_id for item in occurrences if item.is_replay),
+        canonical_event_links=tuple(
+            (item.occurrence_id, item.canonical_event_id)
+            for item in occurrences if item.canonical_event_id is not None
         ),
-        coverage_gaps=(),
+        coverage_ranges=() if coverage is None else tuple((span.start_ms, span.end_ms) for span in coverage.ranges),
+        coverage_gaps=() if coverage is None else tuple((span.start_ms, span.end_ms) for span in coverage.gap_ranges),
         unresolved_observation_ids=result.unresolved_observation_ids,
         excluded_observation_ids=result.excluded_observation_ids,
         prohibited_behavior_assertions=spec.prohibited_behaviors,
@@ -320,7 +302,14 @@ def run_occurrence_matrix_case(
     case_id: str,
     observations: Sequence[ActionObservation],
     profile: ActionMergeProfile,
+    *,
+    occurrences: Sequence[EventOccurrence] = (),
+    coverage: Coverage | None = None,
 ) -> MatrixResult:
+    """Audit clustering with optional published revisions and declared coverage.
+
+    Clustering alone cannot manufacture verification, publication or search coverage.
+    """
     resolved_case_id = _require_text("case_id", case_id)
     if resolved_case_id not in OCCURRENCE_MATRIX_CASES:
         raise ContractError(
@@ -334,7 +323,7 @@ def run_occurrence_matrix_case(
             "occurrence matrix requires a versioned merge profile",
         )
     resolved_observations = tuple(observations)
-    if not resolved_observations or any(
+    if any(
         not isinstance(item, ActionObservation) for item in resolved_observations
     ):
         raise ContractError(
@@ -345,8 +334,34 @@ def run_occurrence_matrix_case(
         resolved_observations,
         profile,
         MATRIX_CLUSTERING_VERSION,
+        coverage=coverage,
     )
-    return _matrix_result(resolved_case_id, profile, aggregation, resolved_observations)
+    if coverage is not None and not isinstance(coverage, Coverage):
+        raise ContractError(ErrorCode.CONTRACT_INVALID, "matrix coverage must be typed")
+    resolved_occurrences = tuple(occurrences)
+    if any(not isinstance(item, EventOccurrence) for item in resolved_occurrences):
+        raise ContractError(ErrorCode.CONTRACT_INVALID, "matrix occurrences must be typed")
+    seen: set[str] = set()
+    for occurrence in resolved_occurrences:
+        cluster = next((c for c in aggregation.clusters if c.member_observation_ids == occurrence.member_observation_ids), None)
+        if (
+            cluster is None
+            or occurrence.occurrence_id in seen
+            or not _candidate_is_fresh_confirmed(occurrence)
+            or occurrence.merge_profile_id != profile.profile_id
+            or occurrence.merge_profile_version != profile.version
+            or occurrence.clustering_version != aggregation.clustering_version
+            or (occurrence.video_id, occurrence.original_video_revision_id, occurrence.source_checksum, occurrence.timeline_version)
+            != (cluster.observations[0].video_id, cluster.observations[0].original_video_revision_id,
+                cluster.observations[0].source_checksum, cluster.observations[0].timeline_version)
+        ):
+            raise ContractError(ErrorCode.CONTRACT_INVALID, "matrix occurrence does not match an eligible cluster")
+        seen.add(occurrence.occurrence_id)
+    resolved_occurrences = tuple(sorted(resolved_occurrences, key=lambda o: (o.start_ms, o.end_ms, o.occurrence_id)))
+    return _matrix_result(
+        resolved_case_id, profile, aggregation, resolved_observations,
+        resolved_occurrences, coverage,
+    )
 
 
 def _candidate_is_fresh_confirmed(candidate: EventOccurrence) -> bool:
@@ -392,10 +407,27 @@ def derive_coverage_aware_status(
             "coverage-aware verifier gates must be boolean",
         )
 
+    # A stale successor invalidates earlier fresh revisions of that same occurrence.
+    latest: dict[str, EventOccurrence] = {}
+    for item in resolved_candidates:
+        previous = latest.get(item.occurrence_id)
+        if previous is None or item.occurrence_revision > previous.occurrence_revision:
+            latest[item.occurrence_id] = item
+        elif item.occurrence_revision == previous.occurrence_revision and item.digest() != previous.digest():
+            raise ContractError(ErrorCode.CAS_CONFLICT, "conflicting occurrence revision payloads")
+    resolved_candidates = tuple(latest.values())
+
     eligible = tuple(
         item.occurrence_id
         for item in resolved_candidates
-        if _candidate_is_fresh_confirmed(item)
+        if _candidate_is_fresh_confirmed(item) and covers_span(coverage, item.global_span)
+    )
+    obsolete_or_unverified = tuple(
+        item
+        for item in resolved_candidates
+        if item.stale_status is not OccurrenceStaleStatus.FRESH
+        or item.verification_status is VerificationStatus.UNRESOLVED
+        or not covers_span(coverage, item.global_span)
     )
     reasons: list[str] = []
     if coverage.status is not CoverageStatus.SEARCHED_COMPLETE or coverage.gap_ranges:
@@ -404,6 +436,13 @@ def derive_coverage_aware_status(
         reasons.append(f"provider_{resolved_provider_status.value}")
     if resolved_candidates and not eligible:
         reasons.append("no_fresh_confirmed_occurrence")
+    if obsolete_or_unverified:
+        if any(not covers_span(coverage, item.global_span) for item in obsolete_or_unverified):
+            reasons.append("candidate_outside_coverage")
+        if any(item.stale_status is not OccurrenceStaleStatus.FRESH for item in obsolete_or_unverified):
+            reasons.append("candidate_stale_or_invalid")
+        if any(item.verification_status is VerificationStatus.UNRESOLVED for item in obsolete_or_unverified):
+            reasons.append("candidate_unresolved")
 
     complete_normal = (
         coverage.complete_search
@@ -411,6 +450,7 @@ def derive_coverage_aware_status(
     )
     can_prove_absence = (
         not eligible
+        and not obsolete_or_unverified
         and complete_normal
         and verifier_completed
         and verifier_exclusion_confirmed
@@ -422,7 +462,7 @@ def derive_coverage_aware_status(
     elif eligible:
         status = (
             AnswerStatus.ANSWERED
-            if complete_normal
+            if complete_normal and not obsolete_or_unverified
             else AnswerStatus.ANSWERED_WITH_LIMITATIONS
         )
     else:

@@ -13,6 +13,9 @@ authors = [{ name = "XiheVideo" }]
 dependencies = []
 
 [project.optional-dependencies]
+milvus = [
+  "pymilvus>=2.5,<2.6",
+]
 dev = [
   "pytest>=8.2,<9",
   "pytest-cov>=5,<7",
