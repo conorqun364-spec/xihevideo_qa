@@ -3,6 +3,11 @@
 Date: 2026-10-11. Reviewed against Task 3 and the global constraints in
 `docs/superpowers/plans/2026-10-11-complete-application.md`.
 
+Subsequent coordinator verification and internal-cancellation fix are recorded
+in [application-verification.md](application-verification.md). Docker, live
+ingestion and the full root regression have since been exercised successfully;
+the original environment limitations below remain as historical evidence.
+
 Scope: `src/xihevideo_causal_qa/app/ingestion.py` and
 `src/xihevideo_causal_qa/app/preprocessing_adapter.py`, with read-only inspection
 of the existing scheduler and publication authorities. Ingestion/preprocessing

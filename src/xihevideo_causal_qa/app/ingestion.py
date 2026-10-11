@@ -12,6 +12,7 @@ from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 from pathlib import Path
+from threading import Event
 
 from xihevideo_causal_qa.app.indexing import build_index_runtime
 from xihevideo_causal_qa.app.media import MediaProcessor
@@ -50,6 +51,27 @@ def _now():
 
 def _digest(payload):
     return "sha256:" + hashlib.sha256(payload).hexdigest()
+
+
+class _IngestionCancellation:
+    """Stop an internal stage without changing the caller's cancellation intent."""
+
+    def __init__(self, requested):
+        self.requested = requested
+        self.stopped = Event()
+
+    @property
+    def user_cancelled(self):
+        return self.requested is not None and self.requested.is_set()
+
+    def is_set(self):
+        return self.user_cancelled or self.stopped.is_set()
+
+    def set(self):
+        self.stopped.set()
+
+    def clear(self):
+        self.stopped.clear()
 
 
 def validate_captions(content, timestamps):
@@ -257,6 +279,7 @@ class IngestionService:
                                compute_source_checksum(str(self.objects.path_for(key))))
 
     def analyze(self, video_id, job_id, cancel_event):
+        cancel_event = _IngestionCancellation(cancel_event)
         check_cancel(cancel_event)
         video = self.repository.get_video(video_id)
         if video is None:
@@ -337,6 +360,7 @@ class IngestionService:
                             break
                     if task.done() and not task.cancelled():
                         task.exception()
+                    state["cancel"].clear()
                     raise
                 except IngestionCancelled:
                     raise
@@ -367,7 +391,7 @@ class IngestionService:
             scheduler.submit_batch(BatchRequest("ingest-" + job_id, tuple(items), (publication,)))
             running = asyncio.create_task(scheduler.run_batch("ingest-" + job_id))
             while not running.done():
-                if state["cancel"].is_set():
+                if state["cancel"].user_cancelled:
                     await scheduler.cancel_batch("ingest-" + job_id)
                 await asyncio.wait({running}, timeout=.05)
             result = await running

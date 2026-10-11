@@ -17,7 +17,11 @@ export function gapLabel(gap) {
     coarse_boundary: '时间边界为近似值，无法精确定位',
     coverage_incomplete: '证据尚未覆盖完整视频',
     bounded_frame_sampling: '画面采样有限，部分细节可能未被覆盖',
+    bounded_video_summary: '结论仅涵盖已采样的视频片段',
     occurrence_verification_pending: '事件证据尚待核验',
+    no_observations: '未获得可用于核验的观测证据',
+    localization_unavailable: '事件定位未能完成',
+    candidate_unverified: '候选事件尚未通过证据核验',
     index_not_ready: '视频索引尚未就绪',
     no_occurrences: '未找到可核验的事件',
     no_evidence: '未找到相关证据',
@@ -44,6 +48,10 @@ export function gapLabel(gap) {
     budget_exhausted: '已达到处理限额，证据核验未完成',
     timeout: '处理超时，证据核验未完成',
   };
+  if (/^candidate:[^:]+:coverage_incomplete$/.test(value)) return '候选事件的证据覆盖不完整';
+  if (/^provider_[0-9]+:status_partial$/.test(value)) return '模型仅返回部分证据';
+  if (value === 'verification_status:partial') return '证据核验仅部分完成';
+  if (/^(candidate:|provider_[0-9]+:|verification_status:)/.test(value)) return '存在尚未解决的证据缺口';
   return labels[value] || (/^[a-z][a-z0-9_]*_[a-z0-9_]+$/.test(value) ? '存在尚未解决的证据缺口' : value) || '未说明的证据缺口';
 }
 

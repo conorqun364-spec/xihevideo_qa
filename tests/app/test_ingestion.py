@@ -211,6 +211,40 @@ def test_cancel_drains_provider_before_releasing_reservation(real_ingestion, mon
         assert conn.execute("SELECT count(*) FROM base_index_revisions").fetchone()[0] == 0
 
 
+def test_scheduler_failure_does_not_become_user_cancellation(real_ingestion, monkeypatch):
+    import sqlite3
+    from xihevideo_causal_qa.batch.repository import BatchRepository
+    from xihevideo_causal_qa.batch.retry import WorkFailure
+
+    service, _, _, models, video, job, _, _ = real_ingestion
+    entered, fault, release, cancelled = Event(), Event(), Event(), Event()
+    original_chat = models.chat
+    original_check = BatchRepository.is_cancel_requested
+
+    def chat(*args, **kwargs):
+        entered.set()
+        assert release.wait(15)
+        return original_chat(*args, **kwargs)
+
+    def check(repository, claim):
+        if entered.is_set() and not fault.is_set():
+            fault.set()
+            raise sqlite3.OperationalError("scheduler connection unavailable")
+        return original_check(repository, claim)
+
+    monkeypatch.setattr(models, "chat", chat)
+    monkeypatch.setattr(BatchRepository, "is_cancel_requested", check)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        running = pool.submit(service.analyze, video["id"], job["id"], cancelled)
+        try:
+            assert fault.wait(15)
+        finally:
+            release.set()
+        with pytest.raises(WorkFailure):
+            running.result(timeout=15)
+    assert not cancelled.is_set()
+
+
 def test_unavailable_optional_asr_keeps_visual_evidence_with_explicit_gap(real_ingestion, monkeypatch):
     from xihevideo_causal_qa.app.providers import ProviderError
     service, repo, _, models, video, job, client, _ = real_ingestion

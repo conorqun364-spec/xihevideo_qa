@@ -64,11 +64,14 @@ Read-only verification against an already running API with an ingested video:
 
 ```powershell
 $env:FRONTEND_LIVE_URL = 'http://127.0.0.1:8765'
+# Optional: otherwise the first ready video is selected.
+$env:FRONTEND_VIDEO_ID = 'an-ingested-video-id'
 node --experimental-default-type=module tests/frontend/live.smoke.mjs
 ```
 
 This check reads actual video/evidence/history, verifies timestamp labels and
-Chinese gaps, loads thumbnails, seeks the decoded video, and captures 1614x725
+Chinese gaps, loads thumbnails, plays and pauses decoded media, seeks to a
+nonzero evidence timestamp when available, and captures 1614x725
 desktop and 390x844 mobile views. Desktop player height is capped at
 `min(48vh, 560px)` with `object-fit: contain`; the evidence heading stays visible.
 It does not upload, analyze, submit questions, or alter existing server records.

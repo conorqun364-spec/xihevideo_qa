@@ -197,7 +197,7 @@ export function renderQueries(container, queries, evidence, selected, { loading,
     if (answer.gaps.length) {
       const gaps = node('div', 'gaps');
       const list = node('ul');
-      for (const gap of answer.gaps) list.append(node('li', '', gapLabel(gap)));
+      for (const label of new Set(answer.gaps.map(gapLabel))) list.append(node('li', '', label));
       gaps.append(node('strong', '', '证据缺口'), list);
       article.append(gaps);
     }

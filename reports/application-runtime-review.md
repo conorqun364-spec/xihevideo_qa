@@ -2,6 +2,11 @@
 
 Date: 2026-10-11 (Asia/Shanghai).
 
+Final coordinator evidence: [application-verification.md](application-verification.md).
+The full root suite subsequently passed with real backends (1893 passed, two
+Windows privilege skips), resolving the fresh-suite verification limitation
+recorded below. Historical failures and the original review scope remain intact.
+
 Baseline: `docs/superpowers/plans/2026-10-11-complete-application.md`, especially
 Tasks 2-4, durable recovery, truthful dependency reporting, upload validation,
 authentication, and secret-free errors. Reviewed the shared `phase3b-3c` worktree

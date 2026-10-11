@@ -2,6 +2,10 @@
 
 Date: 2026-10-11
 
+Final joint application/PostgreSQL/S3 restart and cold-cache verification is
+recorded in [application-verification.md](application-verification.md). The
+earlier adapter results and environment observations below are retained.
+
 ## Result
 
 The PostgreSQL adapter suite passed against a real native PostgreSQL service:

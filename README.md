@@ -30,6 +30,19 @@ starts the local Milvus stack, and runs the application in the current terminal.
 Stop the application with Ctrl+C. An occupied port is reported; use `-Port 8766`
 or another free port. This does not stop other projects or remove volumes.
 
+For a background instance started by this project's script, use
+`./scripts/stop.ps1 -Port 8765` (`-WhatIf` previews the target). It checks that the
+listener runs this checkout's `xihevideo serve` command and refuses unrelated
+processes. Ctrl+C is the graceful option; the stop script terminates the process,
+and interrupted jobs are recovered on restart. Milvus and stored data are retained.
+
+Etcd requires low-latency durable writes. When Docker's disk is on an HDD,
+`-EtcdDataDirectory C:/path/to/dedicated-etcd` selects the optional SSD bind
+mount in `deploy/compose.milvus.ssd.yaml`; vectors remain in the Docker volume.
+For existing data, stop this project's stack and copy `/etcd` from its stopped
+container into that directory before switching mounts. Keep the old volume for
+rollback. Do not point the override at an empty directory for an existing index.
+
 Existing XiheVideo/XiHeRAG server configuration can be explicitly reused without
 copying credentials:
 
@@ -144,6 +157,8 @@ release: deployment evidence and architecture, operations, data and security
 signoffs are checked by the release gate. See [rollout runbook](docs/rollout-runbook.md).
 
 See `.superpowers/sdd/progress.md` for the verified implementation status.
+The current local application results, restart commands and remaining production
+requirements are in [the acceptance report](reports/application-verification.md).
 
 ## Development
 

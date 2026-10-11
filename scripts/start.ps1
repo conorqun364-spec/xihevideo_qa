@@ -3,7 +3,8 @@ param(
     [string[]]$ConfigFile = @(),
     [switch]$ReuseReferenceConfig,
     [switch]$SkipMilvus,
-    [string]$MilvusProject = 'xihevideo-causal-qa-final'
+    [string]$MilvusProject = 'xihevideo-causal-qa-final',
+    [string]$EtcdDataDirectory = ''
 )
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
@@ -37,10 +38,15 @@ if (-not $SkipMilvus) {
         docker info --format '{{.ServerVersion}}' | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'Docker engine is not ready. Retry after Docker Desktop starts.' }
     }
-    docker compose -p $MilvusProject -f deploy/compose.milvus.yaml up -d --wait --wait-timeout 120
+    $composeFiles = @('-f', 'deploy/compose.milvus.yaml')
+    if ($EtcdDataDirectory) {
+        $env:XIHE_ETCD_DATA_DIR = (Resolve-Path -LiteralPath $EtcdDataDirectory -ErrorAction Stop).Path
+        $composeFiles += @('-f', 'deploy/compose.milvus.ssd.yaml')
+    }
+    docker compose -p $MilvusProject @composeFiles up -d --wait --wait-timeout 180
     if ($LASTEXITCODE -ne 0) { throw 'Milvus did not pass its startup health check.' }
 }
-uv sync --locked --extra milvus --extra postgres --extra s3
+uv sync --locked --inexact --extra milvus --extra postgres --extra s3
 if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed.' }
 Write-Host "XiheVideo: http://127.0.0.1:$Port"
 uv run --no-sync xihevideo serve --port $Port

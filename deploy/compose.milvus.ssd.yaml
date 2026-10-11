@@ -1,0 +1,7 @@
+# Optional SSD-backed etcd metadata; bulk vectors stay in the Docker data volume.
+services:
+  etcd:
+    volumes:
+      - type: bind
+        source: ${XIHE_ETCD_DATA_DIR:?Set XIHE_ETCD_DATA_DIR to the dedicated etcd directory}
+        target: /etcd

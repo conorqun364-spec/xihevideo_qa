@@ -1,5 +1,10 @@
 # Independent Application Query Review
 
+Coordinator update: the indexing constructor-failure observation below was
+closed and reproduced in `application-runtime-review.md`. Final real-backend
+regression and delivery evidence: [application-verification.md](application-verification.md).
+The independent review's original verdict and reproductions are retained below.
+
 Reviewed 2026-10-11 before integration. Scope: `app/query_service.py`, `app/query_providers.py`, `app/indexing.py`, and changes to `query/workflow.py`, `query/causal/answer_renderer.py`, `query/causal/phase_controller.py`.
 
 Repository root: `E:/code/my/_code/xihevideo_causal_qa/.worktrees/phase3b-3c`. All abbreviated source paths below are under `src/xihevideo_causal_qa/`. Production code was read-only; this report is the only source-tree write by this review. Reproductions used disposable databases and the existing test provider/SDK injection boundaries. No live provider requests or secret configuration reads.

@@ -56,8 +56,13 @@ def main():
                 answer = request('GET', '/api/queries/' + query['id'])
                 if answer['status'] not in ('pending', 'running'):
                     assert answer['status'] not in ('failed', 'cancelled', 'interrupted'), answer.get('error')
+                    trace = request('GET', '/api/queries/' + query['id'] + '/trace')
+                    assert trace.get('complete'), 'query trace is incomplete'
+                    assert trace.get('status') in ('succeeded', 'unresolved'), (
+                        'query execution failed: ' + str(trace.get('status')))
                     print(json.dumps({'query_id': query['id'], 'status': answer['status'], 'answer': answer.get('answer'),
-                                      'citations': answer.get('citations'), 'gaps': answer.get('gaps')}, ensure_ascii=True), flush=True)
+                                      'citations': answer.get('citations'), 'gaps': answer.get('gaps'),
+                                      'trace_complete': True, 'execution_status': trace['status']}, ensure_ascii=True), flush=True)
                     break
                 time.sleep(1)
             else:

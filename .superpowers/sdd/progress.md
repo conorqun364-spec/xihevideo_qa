@@ -26,3 +26,14 @@ Batches 5-8 (2026-10-07), branch codex/batches5-8 from 5202c25:
 - Packaging smoke after final code changes: uv build succeeded; wheel includes all nine migrations. Artifacts: C:/Users/hl/AppData/Local/Temp/xihe-batches5-8-dist.
 - Root checkout retains the user's unstaged edits in media/timeline.py, services/agent_service.py and services/revision_service.py. All original added lines were preserved; timeline.py and revision_service.py match the pre-merge contents after newline normalization. Backup diff: C:/Users/hl/AppData/Local/Temp/xihe-root-user-changes-before-batch8.patch. The older root stash predates this work and remains untouched.
 - Local test Milvus stack: compose project xihevideo-causal-qa-test, URI http://127.0.0.1:19530. Process-local no_proxy/no_grpc_proxy includes localhost. No production deployment performed.
+
+Standalone application delivery (2026-10-11):
+
+- Root integrated application commit d2bfefc with the user's three core-file edits retained. Chinese browser workspace, FastAPI/CLI, real FFmpeg/model adapters, persistent jobs, evidence and audited queries are implemented.
+- PostgreSQL and immutable filesystem/S3 backends are implemented. Joint PostgreSQL/S3 ingestion, query, restart and cold-cache media/thumbnail hash verification passed using dedicated local services.
+- Final full root regression with real Milvus/PostgreSQL/S3: **1893 passed, 2 skipped** in 443.28 seconds. Both skips require Windows symlink privileges. Evidence: reports/application-final-pytest.xml.
+- Corrected internal worker-stop signals being mistaken for user cancellation; regression was reproduced before the fix. Smoke queries now require complete traces and acceptable execution status. Provider failures are not counted as successful evidence-gap queries.
+- Desktop/mobile browser checks passed with decoded media, three thumbnails, timestamp seeking, no overflow and zero console errors. Chinese gap labels preserve raw audit codes in the backend.
+- Docker data migrated to E: with the original virtual disk retained. The current Milvus compose project is xihevideo-causal-qa-final-clean; etcd metadata uses the SSD after measured HDD fsync stalls. Vector data remains on E:.
+- Windows start/stop operations and packaging are provided. Main application runs at http://127.0.0.1:8765. Local acceptance, restart commands, retained recovery data and limitations: reports/application-verification.md.
+- Production release is still gated on target-environment evidence, representative model evaluation, operational drills and named human signoffs. No production deployment is claimed.
