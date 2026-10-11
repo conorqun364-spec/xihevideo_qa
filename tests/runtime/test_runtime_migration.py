@@ -468,4 +468,5 @@ def test_packaged_migration_discovery_is_lexical_after_merge() -> None:
         "0007_causal_query.sql",
         "0008_scheduler.sql",
         "0009_rollout.sql",
+        "0010_application.sql",
     ]

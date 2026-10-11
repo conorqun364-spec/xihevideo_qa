@@ -1,6 +1,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 import math
+import re
 
 from xihevideo_causal_qa.contracts import sha256_digest
 from xihevideo_causal_qa.query.causal.contracts import AnswerStatus, BoundaryPrecision
@@ -75,7 +76,16 @@ def _valid_claim_row(row, *, direction, occurrence, packet, search_span, levels,
     )
 
 
-def check_sufficiency(kind, occurrences, packet, authority, *, gaps=()):
+def chinese_question(snapshot):
+    return bool(re.search(r'[\u3400-\u9fff]', snapshot.original_user_query_text))
+
+
+def unresolved_text(snapshot):
+    return ('\u73b0\u6709\u8bc1\u636e\u4e0d\u8db3\uff0c\u65e0\u6cd5\u56de\u7b54\u8fd9\u4e2a\u95ee\u9898\u3002'
+            if chinese_question(snapshot) else 'The available evidence cannot resolve this question.')
+
+
+def check_sufficiency(kind, occurrences, packet, authority, *, gaps=(), verified_descriptions=None):
     kind = QuestionKind(kind)
     missing = list(gaps)
     anchor_refs = tuple(
@@ -87,6 +97,20 @@ def check_sufficiency(kind, occurrences, packet, authority, *, gaps=()):
         return AnswerAudit(False, 'critical_evidence_conflict', anchor_refs, tuple(missing), None, ())
     if kind is QuestionKind.TEMPORAL_LOCALIZATION:
         return AnswerAudit(True, 'verified_localizations', anchor_refs, tuple(missing), None, ())
+    if kind is QuestionKind.GENERAL:
+        descriptions = verified_descriptions or {}
+        claims = []
+        for occurrence in occurrences:
+            row = descriptions.get(occurrence.verification_aggregate_id, {})
+            if (row.get('verification_aggregate_id') != occurrence.verification_aggregate_id or
+                    not isinstance(row.get('description'), str) or not row['description'].strip() or
+                    not occurrence.supporting_evidence_ids):
+                return AnswerAudit(False, 'verified_description_missing', anchor_refs, tuple(missing), None, ())
+            claims.append(dict(description=row['description'], evidence_ref=occurrence.supporting_evidence_ids[0],
+                start_ms=occurrence.span.start_ms, end_ms=occurrence.span.end_ms,
+                relation='observed_event', causal_level=None))
+        missing.append('bounded_video_summary')
+        return AnswerAudit(True, 'verified_descriptions', anchor_refs, tuple(dict.fromkeys(missing)), None, tuple(claims))
     if packet is None or packet.target_occurrence_id != occurrences[0].occurrence_id:
         return AnswerAudit(False, 'causal_packet_missing', anchor_refs, tuple(missing), None, ())
     if packet.scope != authority.snapshot.scope or packet.query_snapshot_id != authority.snapshot.query_snapshot_id:
@@ -178,13 +202,22 @@ def render_answer(controller, state, receipt, audit, occurrences, kind):
         for row in audit.claims
     )
     citations = (*occurrence_citations, *claim_citations)
-    spans = '; '.join(
-        f'Approximately {math.floor(item.span.start_ms/1000)}-{math.ceil(item.span.end_ms/1000)}s'
-        if item.boundary_precision is BoundaryPrecision.COARSE else f'{item.span.start_ms/1000:g}-{item.span.end_ms/1000:g}s'
-        for item in occurrences)
-    prefix = {'reported': 'The recorded report states: ', 'observed_mechanism': 'The observed mechanism is: ',
-              'inferred_explanation': 'A possible explanation is: '}.get(audit.causal_level, '')
+    chinese = chinese_question(controller._snapshot)
+    def span_text(item):
+        if item.boundary_precision is BoundaryPrecision.COARSE:
+            return (f'\u7ea6 {math.floor(item.span.start_ms/1000)}-{math.ceil(item.span.end_ms/1000)} \u79d2'
+                    if chinese else f'Approximately {math.floor(item.span.start_ms/1000)}-{math.ceil(item.span.end_ms/1000)}s')
+        return f'{item.span.start_ms/1000:g}-{item.span.end_ms/1000:g}' + (' \u79d2' if chinese else 's')
+    spans = '; '.join(span_text(item) for item in occurrences)
+    prefixes = ({'reported': '\u8bb0\u5f55\u4e2d\u63d0\u5230\uff1a', 'observed_mechanism': '\u89c2\u5bdf\u5230\u7684\u673a\u5236\u662f\uff1a',
+                 'inferred_explanation': '\u4e00\u79cd\u53ef\u80fd\u7684\u89e3\u91ca\u662f\uff1a'} if chinese else
+                {'reported': 'The recorded report states: ', 'observed_mechanism': 'The observed mechanism is: ',
+                 'inferred_explanation': 'A possible explanation is: '})
+    prefix = prefixes.get(audit.causal_level, '')
     text = spans + ('. ' + prefix + ' '.join(row['description'] for row in audit.claims) if audit.claims else '')
+    if kind is QuestionKind.GENERAL:
+        text = ('\u5df2\u6838\u5b9e\u7684\u753b\u9762\u7247\u6bb5\uff1a' if chinese else 'Verified video observations: ') + '; '.join(
+            span_text(item) + ': ' + row['description'] for item, row in zip(occurrences, audit.claims))
     gaps = tuple(dict.fromkeys((*audit.gaps, *(('coarse_boundary',) if any(item.boundary_precision is BoundaryPrecision.COARSE for item in occurrences) else ()))))
     return controller.issue_answer_envelope(state, receipt,
         answer_status=AnswerStatus.ANSWERED_WITH_LIMITATIONS if gaps else AnswerStatus.ANSWERED,

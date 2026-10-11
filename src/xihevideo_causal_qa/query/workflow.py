@@ -42,6 +42,13 @@ class QueryPorts:
     cached_anchors: tuple = ()
     candidate_sink: object = None
     cancellation_token: object = None
+    evidence_gaps: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        if (not isinstance(self.evidence_gaps, (tuple, list)) or len(self.evidence_gaps) > 128 or
+                any(not isinstance(gap, str) or not gap.strip() or len(gap) > 256 for gap in self.evidence_gaps)):
+            raise ContractError(ErrorCode.CONTRACT_INVALID, 'evidence gaps must be bounded nonempty strings')
+        object.__setattr__(self, 'evidence_gaps', tuple(dict.fromkeys(self.evidence_gaps)))
 
 
 def frozen_config(config, rollout_context, snapshot, run):
@@ -89,7 +96,7 @@ def run_query(engine, request=None, context=None, *, config=None, rollout_contex
     kind = classify_question_kind(snapshot)
     records = QueryRepository(engine.repository.connection)
     records.freeze(snapshot, effective)
-    if not effective.progressive_causal_qa_enabled or kind is QuestionKind.GENERAL:
+    if not effective.progressive_causal_qa_enabled:
         if hasattr(engine, '_legacy_query_answer'):
             return engine._legacy_query_answer
         if run.is_terminal:
@@ -142,7 +149,9 @@ def _run(engine, context, config, ports, kind, records, run):
     state = controller.initial_state()
     engine._last_state = state
     transcript = TranscriptStore(engine.repository, run_id=run.run_id, trace_id=run.trace_id)
-    gaps, occurrences = [], []
+    gaps, occurrences = list(ports.evidence_gaps), []
+    verified_descriptions = {}
+    descriptive = kind in (QuestionKind.GENERAL, QuestionKind.TEMPORAL_LOCALIZATION)
     budget = VerificationBudget(config.verification_limit)
     if ports.embedding_facade is not None:
         budget.limit = min(budget.limit, ports.embedding_facade.policy.verification_candidate_cap)
@@ -185,6 +194,8 @@ def _run(engine, context, config, ports, kind, records, run):
         try:
             proposal = ports.model({'phase': state.current_phase.value, 'allowed_actions': (action,),
                 'candidate_ids': tuple(choices), 'observation': last_observation})
+        except ContractError:
+            raise
         except Exception as exc:
             raise ContractError(ErrorCode.PROVIDER_UNAVAILABLE, 'structured model provider unavailable') from exc
         if not isinstance(proposal, Mapping) or set(proposal) - {'action', 'requested_policy', 'candidate_id'} or proposal.get('action') != action:
@@ -278,6 +289,14 @@ def _run(engine, context, config, ports, kind, records, run):
                 verification_aggregate_id=sha256_digest(aggregate), boundary_refinement_result_id=None,
                 boundary_precision=BoundaryPrecision.COARSE, created_at=engine.clock())
             occurrences.append(occurrence)
+            # Only independently verified event fields may enter a descriptive
+            # answer. Retrieval captions and model proposals never write claims.
+            if kind is QuestionKind.GENERAL:
+                description = fields.get('description', fields['action_type'])
+                if isinstance(description, str) and description.strip():
+                    verified_descriptions[occurrence.verification_aggregate_id] = {
+                        'description': description, 'verification_aggregate_id': occurrence.verification_aggregate_id,
+                    }
             records.put(run.run_id, 'anchor', occurrence.occurrence_revision_id, occurrence)
 
     def fallback():
@@ -352,12 +371,13 @@ def _run(engine, context, config, ports, kind, records, run):
             verify(selected)
         if not occurrences:
             raise ContractError(ErrorCode.CANDIDATE_UNVERIFIED, 'no candidate was confirmed')
+        gaps[:] = [gap for gap in gaps if gap != 'occurrence_verification_pending']
         if config.selected_anchor_candidate_id is not None:
             occurrences[:] = [item for item in occurrences if config.selected_anchor_candidate_id in item.member_observation_ids]
             if not occurrences:
                 gaps.append('selected_anchor_unconfirmed')
                 raise ContractError(ErrorCode.CANDIDATE_UNVERIFIED, 'trusted selection was not confirmed')
-        if kind is not QuestionKind.TEMPORAL_LOCALIZATION and len(occurrences) > 1:
+        if not descriptive and len(occurrences) > 1:
             gaps.append('anchor_ambiguous')
             raise ContractError(ErrorCode.CANDIDATE_UNVERIFIED, 'multiple confirmed anchors require disambiguation')
         advance('selected_anchor')
@@ -377,7 +397,7 @@ def _run(engine, context, config, ports, kind, records, run):
         anchor = occurrences[0]
         advance('temporal_expand')
         packet = None
-        if kind is not QuestionKind.TEMPORAL_LOCALIZATION:
+        if not descriptive:
             if ports.evidence_facade is None:
                 raise ContractError(ErrorCode.PROVIDER_UNAVAILABLE, 'directional evidence facade is required')
             plan = build_temporal_plan(kind, anchor, snapshot.search_span, config.temporal_window_ms)
@@ -394,13 +414,14 @@ def _run(engine, context, config, ports, kind, records, run):
                 value = external('search_temporal_evidence', {'request_id': request_id, 'anchor_occurrence_id': anchor.occurrence_id})
                 records.put(run.run_id, 'temporal', request_id, {'step': step, 'coverage': value['coverage'], 'stop_reason': 'bounded_interval_complete' if value['coverage']['complete'] else 'coverage_gap'})
         advance('evidence_assemble')
-        if kind is not QuestionKind.TEMPORAL_LOCALIZATION:
+        if not descriptive:
             value = external('retrieve_causal_evidence', {'target_occurrence_id': anchor.occurrence_id})
             packet = CausalEvidencePacket(anchor.occurrence_id, snapshot.query_snapshot_id, snapshot.scope,
                 ExecutionStatus(value['status']), tuple(value['before']), tuple(value['target']), tuple(value['after']),
                 value['coverage']['complete'], tuple(value['coverage']['gaps']), tuple(value['source_refs']), tuple(value['provenance']))
             records.put(run.run_id, 'packet', anchor.occurrence_id, packet_audit(packet, anchor, plan, gaps))
-        audit = check_sufficiency(kind, tuple(occurrences), packet, authority, gaps=tuple(dict.fromkeys(gaps)))
+        audit = check_sufficiency(kind, tuple(occurrences), packet, authority,
+            gaps=tuple(dict.fromkeys(gaps)), verified_descriptions=verified_descriptions)
         records.put(run.run_id, 'sufficiency', state.state_id, audit)
         transition, receipt = controller.record_sufficiency(state, passed=audit.passed, reason_code=audit.reason,
             evidence_refs=audit.evidence_refs, claim_audit_digest=audit.digest(), final_gate_digest=audit.digest(), decided_at=engine.clock())

@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>羲和 · 视频工作区</title>
+  <link rel="icon" type="image/svg+xml" href="/static/vendor/film.svg">
+  <link rel="stylesheet" href="/static/styles.css">
+  <script type="module" src="/static/app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#workspace">跳至工作区</a>
+  <header class="toolbar">
+    <a class="brand" href="/" aria-label="羲和视频工作区"><span class="brand-mark"><i class="icon" data-icon="film"></i></span><span>羲和<span class="brand-sub">视频工作区</span></span></a>
+    <div class="toolbar-actions">
+      <button id="provider-open" class="health-button" title="服务状态" aria-label="服务状态"><span id="health-dot" class="status-dot"></span><span id="health-label">连接中</span><i class="icon" data-icon="chevron-down"></i></button>
+      <button id="refresh" class="icon-button" aria-label="刷新工作区" title="刷新工作区"><i class="icon" data-icon="refresh-cw"></i></button>
+      <button id="session-button" class="icon-button" aria-label="登录工作区" title="登录工作区"><i class="icon" data-icon="log-in"></i></button>
+      <span class="toolbar-divider"></span>
+      <button id="upload-open" class="button primary"><i class="icon" data-icon="plus"></i><span>上传视频</span></button>
+    </div>
+  </header>
+
+  <div id="connection-banner" class="connection-banner" role="status" hidden></div>
+  <div class="shell" data-view="workspace">
+    <aside id="library" class="library pane" aria-label="视频库">
+      <div class="section-heading"><h2>视频库 <span id="video-count" class="count">0</span></h2><i class="icon muted" data-icon="folder-open"></i></div>
+      <label class="search-field"><i class="icon" data-icon="search"></i><input id="video-search" type="search" placeholder="搜索视频" aria-label="搜索视频" autocomplete="off"></label>
+      <div class="library-filter"><label class="sr-only" for="video-filter">视频状态</label><select id="video-filter"><option value="all">全部视频</option><option value="ready">已完成</option><option value="pending">处理中</option><option value="failed">失败 / 已取消</option></select><span id="filtered-count" class="muted"></span></div>
+      <div id="video-list" class="video-list" aria-label="视频列表" aria-busy="true"></div>
+      <footer class="library-footer"><span class="status-dot" id="storage-dot"></span><span id="storage-label">存储状态未知</span></footer>
+    </aside>
+
+    <main id="workspace" class="workspace pane" tabindex="-1">
+      <div class="workspace-heading"><div class="video-heading"><span class="eyebrow">当前视频</span><h1 id="video-title">尚未选择视频</h1><p id="video-metadata" class="muted">--:--</p></div><button id="analyze" class="button secondary" disabled><i class="icon" data-icon="play"></i><span>开始分析</span></button></div>
+      <div id="detail-error" class="inline-error" role="status" hidden></div>
+      <section class="player-section" aria-label="视频播放器">
+        <div id="player-stage" class="player-stage empty-stage">
+          <video id="player" controls playsinline preload="metadata" aria-label="视频播放" hidden></video>
+          <div id="player-empty" class="player-empty"><i class="icon" data-icon="video"></i><h2>暂无视频</h2><button id="empty-upload" class="button secondary"><i class="icon" data-icon="upload"></i>上传视频</button></div>
+        </div>
+        <div class="playback-status"><span id="playback-time" class="mono">00:00 / --:--</span><span id="media-error" class="error-text" role="status"></span><span id="video-state" class="status-badge">未选择</span></div>
+      </section>
+
+      <section class="evidence-section" aria-labelledby="evidence-heading">
+        <div class="section-heading"><h2 id="evidence-heading">证据时间线 <span id="evidence-count" class="count">0</span></h2><label class="compact-select"><span class="sr-only">证据类型</span><select id="evidence-filter" aria-label="证据类型"><option value="all">全部类型</option><option value="visual">画面</option><option value="audio">音频</option><option value="text">文本</option></select></label></div>
+        <div id="timeline-track" class="timeline-track" role="group" aria-label="证据定位"><span id="timeline-cursor" class="timeline-cursor" hidden></span></div>
+        <div class="timeline-scale"><span>00:00</span><span id="timeline-duration">--:--</span></div>
+        <div id="evidence-list" class="evidence-list"></div>
+      </section>
+
+      <section class="jobs-section" aria-labelledby="jobs-heading"><div class="section-heading"><h2 id="jobs-heading">处理任务 <span id="job-count" class="count">0</span></h2><span id="active-jobs" class="muted"></span></div><div id="job-list" class="job-list"></div></section>
+    </main>
+
+    <aside id="questions" class="questions pane" aria-label="问答记录">
+      <div class="section-heading"><h2>问答记录 <span id="query-count" class="count">0</span></h2><i class="icon muted" data-icon="message-square"></i></div>
+      <div id="query-list" class="query-list" aria-busy="false"></div>
+      <form id="question-form" class="composer"><label for="question">关于这个视频</label><textarea id="question" rows="3" maxlength="8000" placeholder="输入问题…" disabled required></textarea><div class="composer-footer"><span id="question-hint" class="muted">尚未选择视频</span><button id="ask-submit" class="icon-button send-button" type="submit" aria-label="发送问题" title="发送问题" disabled><i class="icon" data-icon="arrow-right"></i></button></div><p id="question-error" class="error-text" role="alert" hidden></p></form>
+    </aside>
+  </div>
+
+  <nav class="mobile-nav" aria-label="工作区导航"><button type="button" data-view="library" aria-controls="library" aria-pressed="false"><i class="icon" data-icon="folder-open"></i><span>视频库</span></button><button type="button" data-view="workspace" aria-controls="workspace" aria-pressed="true"><i class="icon" data-icon="video"></i><span>工作区</span></button><button type="button" data-view="questions" aria-controls="questions" aria-pressed="false"><i class="icon" data-icon="message-square"></i><span>问答</span></button></nav>
+
+  <dialog id="upload-dialog" aria-labelledby="upload-title"><form id="upload-form"><div class="dialog-heading"><h2 id="upload-title">上传视频</h2><button id="upload-close" class="icon-button" type="button" aria-label="关闭上传" title="关闭"><i class="icon" data-icon="x"></i></button></div><div class="dialog-body"><label id="dropzone" class="dropzone"><i class="icon" data-icon="upload"></i><strong>拖放视频到此处</strong><span>选择文件</span><input id="upload-files" type="file" name="files" accept="video/*,.mkv,.mov,.avi,.webm,.m4v,.mp4" multiple aria-label="选择视频文件"></label><div id="upload-file-list" class="upload-file-list"></div><div id="upload-progress" hidden><progress aria-label="视频上传中"></progress><p class="muted">正在上传…</p></div><p id="upload-error" class="error-text" role="alert" hidden></p></div><div class="dialog-footer"><button id="upload-cancel" type="button" class="button secondary">取消</button><button id="upload-submit" type="submit" class="button primary" disabled><i class="icon" data-icon="upload"></i><span>开始上传</span></button></div></form></dialog>
+
+  <dialog id="login-dialog" aria-labelledby="login-title"><form id="login-form"><div class="dialog-heading"><h2 id="login-title">登录工作区</h2><button id="login-close" type="button" class="icon-button" aria-label="关闭登录" title="关闭"><i class="icon" data-icon="x"></i></button></div><div class="dialog-body"><label class="field-label" for="token">访问令牌</label><input id="token" type="password" autocomplete="current-password" required><p id="login-error" class="error-text" role="alert" hidden></p></div><div class="dialog-footer"><button id="login-submit" type="submit" class="button primary"><i class="icon" data-icon="log-in"></i><span>登录</span></button></div></form></dialog>
+
+  <dialog id="provider-dialog" aria-labelledby="provider-title"><div class="dialog-heading"><h2 id="provider-title">服务状态</h2><button id="provider-close" type="button" class="icon-button" aria-label="关闭服务状态" title="关闭"><i class="icon" data-icon="x"></i></button></div><div class="dialog-body"><div id="provider-list"></div><dl id="system-status" class="system-status"></dl></div></dialog>
+  <div id="toast" class="toast" role="status" hidden></div>
+  <noscript><p class="noscript">此工作区需要启用 JavaScript。</p></noscript>
+</body>
+</html>

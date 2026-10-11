@@ -1,0 +1,57 @@
+name: xihevideo-application
+services:
+  app:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      milvus:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8765:8765"
+    env_file:
+      - ../.env
+    environment:
+      XIHE_HOST: 0.0.0.0
+      XIHE_PORT: 8765
+      XIHE_DATA_DIR: /data
+      XIHE_API_TOKEN: ${XIHE_API_TOKEN:?Set XIHE_API_TOKEN for the container listener}
+      XIHE_MILVUS_URI: http://milvus:19530
+      no_proxy: localhost,127.0.0.1,milvus
+      no_grpc_proxy: localhost,127.0.0.1,milvus
+    volumes:
+      - application-data:/data
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.18
+    restart: unless-stopped
+    command: etcd --advertise-client-urls=http://etcd:2379 --listen-client-urls=http://0.0.0.0:2379 --data-dir=/etcd
+    environment:
+      ETCD_AUTO_COMPACTION_MODE: revision
+      ETCD_AUTO_COMPACTION_RETENTION: "1000"
+      ETCD_QUOTA_BACKEND_BYTES: "4294967296"
+    volumes:
+      - etcd-data:/etcd
+  milvus:
+    image: milvusdb/milvus:v2.5.10
+    restart: unless-stopped
+    command: [milvus, run, standalone]
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      ETCD_ENDPOINTS: etcd:2379
+      COMMON_STORAGETYPE: local
+    depends_on:
+      - etcd
+    volumes:
+      - milvus-data:/var/lib/milvus
+    healthcheck:
+      test: [CMD, curl, -f, http://localhost:9091/healthz]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 90s
+volumes:
+  application-data:
+  etcd-data:
+  milvus-data:

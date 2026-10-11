@@ -7,4 +7,12 @@ __pycache__/
 htmlcov/
 .worktrees/
 .superpowers/sdd/*.tmp
+data/
+.env
+.env.local
+*.log
+dist/
+build/
+node_modules/
+playwright-results/
 

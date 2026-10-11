@@ -1,0 +1,10 @@
+.git
+.worktrees
+.venv
+.env*
+data
+tests
+reports
+node_modules
+__pycache__
+*.log
