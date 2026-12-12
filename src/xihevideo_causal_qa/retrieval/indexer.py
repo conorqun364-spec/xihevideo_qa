@@ -4,7 +4,7 @@ import hashlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from xihevideo_causal_qa.retrieval.encoders import vector_checksum
+from xihevideo_causal_qa.retrieval.encoders import validate_vector, vector_checksum
 from xihevideo_causal_qa.retrieval.milvus_schema import build_milvus_schema
 from xihevideo_causal_qa.retrieval.records import IndexGeneration, create_embedding_record
 from xihevideo_causal_qa.services.index_manifest_contracts import VectorIndexEntry
@@ -36,12 +36,19 @@ def row_metadata(record, evidence, schema, checksum):
 
 
 class EvidenceIndexer:
-    def __init__(self, repository, store, encoders, objects, artifact_lookup):
+    def __init__(self, repository, store, encoders, objects, artifact_lookup, *,
+                 batch_size=32, max_batch_bytes=128 * 1024):
+        if type(batch_size) is not int or batch_size < 1:
+            raise ValueError('positive integer encoder batch size required')
+        if type(max_batch_bytes) is not int or max_batch_bytes < 1:
+            raise ValueError('positive integer encoder batch byte budget required')
         self.repository = repository
         self.store = store
         self.encoders = encoders
         self.objects = objects
         self.artifact_lookup = artifact_lookup
+        self.batch_size = batch_size
+        self.max_batch_bytes = max_batch_bytes
 
     def validate_evidence(self, scope, evidence_id):
         evidence = self.repository.fresh_evidence(scope, evidence_id)
@@ -65,29 +72,80 @@ class EvidenceIndexer:
         if current.status == 'ready':
             return current
         self.repository.set_generation_state(generation, 'building')
+        batch, batch_bytes = [], 0
         for evidence_id in current.evidence_ids:
-            evidence = self.repository.fresh_evidence(scope, evidence_id)
-            record = self.repository.stage_record(create_embedding_record(evidence, current))
             evidence, payload = self.validate_evidence(scope, evidence_id)
-            vector = self.encoders.encode(payload, contract, role='evidence')
+            if batch and batch_bytes + len(payload) > self.max_batch_bytes:
+                self._stage_batch(current, schema, batch)
+                batch, batch_bytes = [], 0
+            record = self.repository.stage_record(create_embedding_record(evidence, current))
+            batch.append((record, evidence, payload))
+            batch_bytes += len(payload)
+            # Preserve oversized evidence as a singleton rather than truncating it.
+            if len(batch) >= self.batch_size or batch_bytes >= self.max_batch_bytes:
+                self._stage_batch(current, schema, batch)
+                batch, batch_bytes = [], 0
+        if batch:
+            self._stage_batch(current, schema, batch)
+        return self.repository.set_generation_state(generation, 'validating')
+
+    def _stage_batch(self, generation, schema, batch):
+        contract = generation.contract
+        lookup = getattr(self.store, 'lookup_vector', None)
+        vectors, missing = [], []
+        for index, (record, evidence, payload) in enumerate(batch):
+            persisted = lookup(schema, record.vector_primary_key) if callable(lookup) else None
+            if persisted is None:
+                missing.append(index)
+                vectors.append(None)
+                continue
+            vector = validate_vector(persisted['vector'], contract)
+            expected = row_metadata(record, evidence, schema, vector_checksum(vector))
+            if {k: v for k, v in persisted.items() if k != 'vector'} != expected:
+                raise ValueError('persisted vector lineage mismatch')
+            vectors.append(vector)
+        if missing:
+            payloads = tuple(batch[index][2] for index in missing)
+            encode_many = getattr(self.encoders, 'encode_many', None)
+            encoded = tuple(encode_many(payloads, contract, role='evidence')) if callable(encode_many) else tuple(
+                self.encoders.encode(payload, contract, role='evidence') for payload in payloads)
+            if len(encoded) != len(missing):
+                raise ValueError('encoder batch cardinality mismatch')
+            validated = tuple(validate_vector(vector, contract) for vector in encoded)
+            for index, vector in zip(missing, validated):
+                vectors[index] = vector
+        rows = []
+        for (record, evidence, _), vector in zip(batch, vectors):
             checksum = vector_checksum(vector)
             row = row_metadata(record, evidence, schema, checksum)
-            self.store.upsert_vectors(schema, (dict(row, vector=vector),))
-            # Confirm one exact row before making the metadata mapping queryable.
-            stored = [r for r in self.store.query_rows(schema) if r.get('milvus_primary_key') == record.vector_primary_key]
-            if len(stored) != 1 or {k: v for k, v in stored[0].items() if k != 'vector'} != row:
+            rows.append(dict(row, vector=vector))
+        if missing:
+            self.store.upsert_vectors(schema, tuple(rows[index] for index in missing))
+        # Validate the entire readback before exposing any mapping from this batch.
+        if callable(lookup):
+            stored_rows = [lookup(schema, record.vector_primary_key) for record, _, _ in batch]
+        else:
+            by_key = {}
+            for row in self.store.query_rows(schema):
+                key = row.get('milvus_primary_key')
+                if key in by_key:
+                    raise ValueError('Milvus projection readback mismatch')
+                by_key[key] = row
+            stored_rows = [by_key.get(record.vector_primary_key) for record, _, _ in batch]
+        for row, stored in zip(rows, stored_rows):
+            metadata = {k: v for k, v in row.items() if k != 'vector'}
+            if stored is None or {k: v for k, v in stored.items() if k != 'vector'} != metadata:
                 raise ValueError('Milvus projection readback mismatch')
-            from xihevideo_causal_qa.retrieval.encoders import validate_vector
-            if vector_checksum(validate_vector(stored[0]['vector'], contract)) != checksum:
+            if vector_checksum(validate_vector(stored['vector'], contract)) != row['vector_checksum']:
                 raise ValueError('Milvus vector readback mismatch')
+        for (record, _, _), row in zip(batch, rows):
             self.repository.bind_vector_primary_key(record, VectorIndexEntry(
                 vector_index_entry_id='entry-' + record.embedding_record_id,
-                embedding_record_id=record.embedding_record_id, scope=scope,
-                base_index_revision=base_index_revision, milvus_database=schema.database,
+                embedding_record_id=record.embedding_record_id, scope=generation.scope,
+                base_index_revision=generation.base_index_revision, milvus_database=schema.database,
                 collection_name=schema.collection, partition_name=schema.partition,
-                primary_key=record.vector_primary_key, index_generation=generation,
+                primary_key=record.vector_primary_key, index_generation=generation.generation_id,
                 schema_version=schema.schema_version, vector_field_name='vector',
-                filter_scope_digest=scope.digest(), vector_checksum=checksum,
+                filter_scope_digest=generation.scope.digest(), vector_checksum=row['vector_checksum'],
                 write_status='ready', provenance=record.provenance, written_at=datetime.now(timezone.utc),
             ))
-        return self.repository.set_generation_state(generation, 'validating')

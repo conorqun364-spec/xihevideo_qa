@@ -1,0 +1,21 @@
+{
+  "version": "fixed-geometry-v1",
+  "cameras": {
+    "camera-dev": {
+      "valid_area": [[0, 0], [1, 0], [1, 1], [0, 1]],
+      "ignore_areas": [],
+      "zones": [
+        {"id": "curb", "polygon": [[0.15, 0.45], [0.80, 0.45], [0.90, 0.85], [0.05, 0.85]], "parking_s": 60},
+        {"id": "east_lane", "polygon": [[0.05, 0.35], [0.95, 0.35], [0.95, 0.62], [0.05, 0.62]], "allowed_direction": [1, 0]}
+      ],
+      "lines": [{"id": "gate", "points": [[0.5, 0.35], [0.5, 0.85]]}]
+    },
+    "camera-held-out": {
+      "zones": [
+        {"id": "loading", "polygon": [[0.1, 0.5], [0.75, 0.5], [0.75, 0.9], [0.1, 0.9]], "parking_s": 90},
+        {"id": "north_lane", "polygon": [[0.3, 0.1], [0.8, 0.1], [0.8, 0.95], [0.3, 0.95]], "allowed_direction": [0, -1]}
+      ],
+      "lines": [{"id": "gate", "points": [[0.3, 0.6], [0.8, 0.6]]}]
+    }
+  }
+}

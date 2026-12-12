@@ -1,0 +1,7 @@
+{
+  "candidates": [
+    {"name": "v1-reference", "input": "v1-10fps", "parameters": {}},
+    {"name": "v3-reference", "input": "v3-10fps", "parameters": {}},
+    {"name": "v3-wider-stop-radius", "input": "v3-10fps", "parameters": {"stationary_radius": 0.02}}
+  ]
+}

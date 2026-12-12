@@ -18,12 +18,21 @@ dependencies = [
   "python-dotenv>=1.0,<2",
   "Pillow>=11,<13",
   "websockets>=15,<17",
+  "sqlite-vec>=0.1.6,<0.2",
 ]
 
 [project.scripts]
 xihevideo = "xihevideo_causal_qa.app.__main__:main"
 
 [project.optional-dependencies]
+local-models = [
+  "numpy>=1.26,<2",
+  "torch==2.5.1",
+  "torchvision==0.20.1",
+  "pytorchvideo==0.1.5",
+  "opencv-python-headless>=4.11,<4.12",
+  "vosk>=0.3.45,<0.4",
+]
 milvus = [
   "pymilvus>=2.5,<2.6",
 ]

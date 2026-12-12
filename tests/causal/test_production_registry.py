@@ -136,6 +136,10 @@ def invocation_for(name: str, context) -> FacadeInvocationRequest:
             "request_id": "verify-1",
             "candidate_id": "candidate-1",
         },
+        "verify_video_candidates": {
+            "request_id": "verify-batch-1",
+            "candidate_ids": ("candidate-1",),
+        },
         "refine_span_boundary": {
             "request_id": "boundary-1",
             "candidate_id": "candidate-1",
@@ -265,6 +269,20 @@ class RecordingFacadeSet:
 
     def verify_video_candidate(self, _request, context):
         return self._result("verify_video_candidate", context)
+
+    def verify_video_candidates(self, request, context):
+        observation = self._result("verify_video_candidate", context)
+        self.calls[-1] = "verify_video_candidates"
+        return {
+            "status": "succeeded",
+            "query_snapshot_id": context.snapshot.query_snapshot_id,
+            "scope": context.scope,
+            "candidate_ids": request.candidate_ids,
+            "results": (observation,),
+            "coverage": {"complete": True, "gaps": ()},
+            "source_refs": observation["source_refs"],
+            "provenance": ("fixture:verification-batch",),
+        }
 
     def refine_span_boundary(self, _request, context):
         return self._result("refine_span_boundary", context)
@@ -540,7 +558,7 @@ def test_conflicting_alias_health_records_fail_closed() -> None:
     assert exc_info.value.code is ErrorCode.CONTRACT_INVALID
 
 
-def test_production_composition_invokes_all_eight_bound_handlers_through_executor() -> None:
+def test_production_composition_invokes_all_bound_handlers_through_executor() -> None:
     composition_type = import_module(
         "xihevideo_causal_qa.tools.causal.composition"
     ).CausalToolComposition

@@ -309,6 +309,21 @@ class CandidateVerificationRequest:
 
 
 @dataclass(frozen=True, slots=True)
+class CandidateVerificationBatchRequest:
+    request_id: str
+    candidate_ids: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        _require_text("request_id", self.request_id)
+        if not isinstance(self.candidate_ids, (tuple, list)):
+            raise ContractError(ErrorCode.CONTRACT_INVALID, "candidate ids must be an ordered sequence")
+        ids = _freeze_refs("candidate_ids", self.candidate_ids)
+        if len(ids) > 8 or len(set(ids)) != len(ids):
+            raise ContractError(ErrorCode.CONTRACT_INVALID, "batch requires at most eight unique candidate ids")
+        object.__setattr__(self, "candidate_ids", ids)
+
+
+@dataclass(frozen=True, slots=True)
 class BoundaryRequest:
     request_id: str
     candidate_id: str
@@ -776,6 +791,7 @@ __all__ = [
     "BoundaryRequest",
     "CanonicalToolRef",
     "CandidateVerificationRequest",
+    "CandidateVerificationBatchRequest",
     "CausalEvidencePacket",
     "CausalEvidenceRequest",
     "EmbeddingInvocationAudit",

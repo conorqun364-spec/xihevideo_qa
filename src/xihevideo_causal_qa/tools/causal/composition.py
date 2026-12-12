@@ -272,6 +272,14 @@ class CausalToolComposition:
                     verification_facade,
                     "verify_video_candidate",
                 ),
+                "verify_video_candidates": _bind_handler(
+                    "verify_video_candidates",
+                    verification_facade
+                    if callable(getattr(verification_facade, "verify_video_candidates", None))
+                    and getattr(verification_facade, "batch_provider_configured", True) is True
+                    else None,
+                    "verify_video_candidates",
+                ),
                 "refine_span_boundary": _bind_handler(
                     "refine_span_boundary",
                     verification_facade,

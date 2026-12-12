@@ -10,6 +10,68 @@ from pathlib import Path
 from uuid import uuid4
 
 from xihevideo_causal_qa.services.migrations import MigrationRunner
+from xihevideo_causal_qa.app.telemetry import CURRENT_TELEMETRY
+
+
+@contextmanager
+def _measure_database(name):
+    telemetry = CURRENT_TELEMETRY.get()
+    if telemetry is None:
+        yield
+        return
+    try:
+        measurement = telemetry.measure(name)
+        measurement.__enter__()
+    except Exception:
+        measurement = None
+    try:
+        yield
+    finally:
+        if measurement is not None:
+            try:
+                measurement.__exit__(None, None, None)
+            except Exception:
+                pass
+
+
+class _TimedCursor(sqlite3.Cursor):
+    def execute(self, *args, **kwargs):
+        with _measure_database("db.execute"):
+            return super().execute(*args, **kwargs)
+
+    def executemany(self, *args, **kwargs):
+        with _measure_database("db.execute"):
+            return super().executemany(*args, **kwargs)
+
+    def executescript(self, *args, **kwargs):
+        with _measure_database("db.execute"):
+            return super().executescript(*args, **kwargs)
+
+
+class _TimedConnection(sqlite3.Connection):
+    def cursor(self, factory=None):
+        return super().cursor(factory or _TimedCursor)
+
+    def execute(self, *args, **kwargs):
+        return self.cursor().execute(*args, **kwargs)
+
+    def executemany(self, *args, **kwargs):
+        return self.cursor().executemany(*args, **kwargs)
+
+    def executescript(self, *args, **kwargs):
+        return self.cursor().executescript(*args, **kwargs)
+
+    def commit(self):
+        with _measure_database("db.commit"):
+            return super().commit()
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        # sqlite3's context exit commits in C without calling self.commit().
+        # Retain its rollback-on-failure behavior and count only real commits.
+        if exc_type is None and self.in_transaction:
+            with _measure_database("db.commit"):
+                return super().__exit__(exc_type, exc_value, traceback)
+        return super().__exit__(exc_type, exc_value, traceback)
 
 
 def _now() -> str:
@@ -51,7 +113,7 @@ class AppRepository:
             from xihevideo_causal_qa.storage.postgres import connect
             conn = connect(self._database_url, timeout=15)
         else:
-            conn = sqlite3.connect(str(self.database_path), timeout=15)
+            conn = sqlite3.connect(str(self.database_path), timeout=15, factory=_TimedConnection)
         conn.row_factory = sqlite3.Row
         if not self.uses_postgres:
             conn.execute("PRAGMA foreign_keys = ON")
@@ -60,10 +122,23 @@ class AppRepository:
 
     def _get(self, table, record_id):
         with closing(self.connection()) as conn:
-            return _record(conn.execute(f"SELECT * FROM {table} WHERE id = ?", (record_id,)).fetchone())
+            return _record(conn.execute(f"SELECT * FROM {table} WHERE id = ? AND {self._visible(table)}", (record_id,)).fetchone())
+
+    @staticmethod
+    def _visible(table):
+        if table == 'app_videos':
+            return "status != 'deleted'"
+        return (f"EXISTS (SELECT 1 FROM app_videos WHERE app_videos.id = {table}.video_id "
+                "AND app_videos.status != 'deleted')")
+
+    @staticmethod
+    def _guard_deleted_video(conn, video_id):
+        row = conn.execute('SELECT status FROM app_videos WHERE id = ?', (video_id,)).fetchone()
+        if row is not None and row['status'] == 'deleted':
+            raise KeyError(video_id)
 
     def _list(self, table, *, video_id=None, query_id=None, status=None, limit=None):
-        terms, args = [], []
+        terms, args = [self._visible(table)], []
         for key, value in (("video_id", video_id), ("query_id", query_id), ("status", status)):
             if value is not None:
                 terms.append(f"{key} = ?")
@@ -98,7 +173,7 @@ class AppRepository:
         values["updated_at"] = _now()
         assignments = ", ".join(f"{key} = ?" for key in values)
         with self._write(connection) as conn:
-            cursor = conn.execute(f"UPDATE {table} SET {assignments} WHERE id = ?", (*values.values(), record_id))
+            cursor = conn.execute(f"UPDATE {table} SET {assignments} WHERE id = ? AND {self._visible(table)}", (*values.values(), record_id))
             if cursor.rowcount == 0:
                 raise KeyError(record_id)
             return _record(conn.execute(f"SELECT * FROM {table} WHERE id = ?", (record_id,)).fetchone())
@@ -123,6 +198,27 @@ class AppRepository:
     def update_video(self, video_id, **values):
         return self._update("app_videos", video_id, values, {"duration_ms", "status", "revision_id", "metadata"})
 
+    def delete_video(self, video_id):
+        """Remove an idle video from the workspace, retaining immutable history.
+
+        The write lock is shared with query/job admission. Pending queries also
+        fence the gap between creation and JobManager dispatch. Repeated removal
+        succeeds; neither source objects nor core audit identities are erased.
+        """
+        with closing(self.connection()) as conn, conn:
+            conn.execute('BEGIN IMMEDIATE')
+            row = conn.execute('SELECT status FROM app_videos WHERE id = ?', (video_id,)).fetchone()
+            if row is None:
+                return False
+            if row['status'] == 'deleted':
+                return True
+            if (row['status'] in {'pending', 'running', 'processing', 'analyzing'} or
+                    conn.execute("SELECT 1 FROM app_jobs WHERE video_id = ? AND status IN ('pending', 'running') LIMIT 1", (video_id,)).fetchone() or
+                    conn.execute("SELECT 1 FROM app_queries WHERE video_id = ? AND status IN ('pending', 'running') LIMIT 1", (video_id,)).fetchone()):
+                raise ValueError('video_busy')
+            conn.execute("UPDATE app_videos SET status = 'deleted', updated_at = ? WHERE id = ?", (_now(), video_id))
+            return True
+
     def save_evidence(self, video_id, items, *, _connection=None):
         """Atomically replace a video's evidence, rejecting IDs owned elsewhere."""
         with self._write(_connection) as conn:
@@ -130,6 +226,7 @@ class AppRepository:
                 conn.execute("BEGIN IMMEDIATE")
             if conn.execute("SELECT id FROM app_videos WHERE id = ?", (video_id,)).fetchone() is None:
                 raise KeyError(video_id)
+            self._guard_deleted_video(conn, video_id)
             conn.execute("DELETE FROM app_evidence WHERE video_id = ?", (video_id,))
             for item in items:
                 if item.get("video_id", video_id) != video_id:
@@ -152,6 +249,8 @@ class AppRepository:
     def create_query(self, *, video_id, question, query_id=None):
         record_id, now = query_id or uuid4().hex, _now()
         with closing(self.connection()) as conn, conn:
+            conn.execute('BEGIN IMMEDIATE')
+            self._guard_deleted_video(conn, video_id)
             conn.execute(
                 "INSERT INTO app_queries(id, video_id, question, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
                 (record_id, video_id, question, now, now),
@@ -172,6 +271,7 @@ class AppRepository:
         record_id, now = job_id or uuid4().hex, _now()
         with closing(self.connection()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
+            self._guard_deleted_video(conn, video_id)
             existing = conn.execute(
                 "SELECT * FROM app_jobs WHERE video_id = ? AND kind = ? AND query_id IS ? "
                 "AND status IN ('pending', 'running')", (video_id, kind, query_id),

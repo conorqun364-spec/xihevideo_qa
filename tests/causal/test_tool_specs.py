@@ -19,6 +19,7 @@ EXPECTED_NAMES = (
     "search_video_embeddings",
     "expand_similar_occurrences",
     "verify_video_candidate",
+    "verify_video_candidates",
     "refine_span_boundary",
     "retrieve_causal_evidence",
     "search_temporal_evidence",

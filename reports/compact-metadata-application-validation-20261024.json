@@ -1,0 +1,18 @@
+{
+  "status": "validated",
+  "sha256": "4e314e000cfab4927d0eb8e4d9aa3c42abbddc44f18018a4fb8d142fe9df61bd",
+  "revisions": 7,
+  "groups": 7,
+  "rows": 8249,
+  "validation": {
+    "groups_total": 7,
+    "groups_converted": 0,
+    "groups_skipped": 7,
+    "rows_validated": 8249,
+    "rows_converted": 0,
+    "bytes_before": 7728576,
+    "bytes_after": 7728576
+  },
+  "application_reads": "passed",
+  "candidate_unchanged": true
+}

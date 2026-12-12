@@ -54,4 +54,10 @@ def classify_question_kind(snapshot_or_text) -> QuestionKind:
     return next((kind for kind, pattern in patterns if re.search(pattern, text, re.I)), QuestionKind.GENERAL)
 
 
+def asks_first_occurrence(snapshot_or_text) -> bool:
+    text = getattr(snapshot_or_text, 'original_user_query_text', snapshot_or_text)
+    return (classify_question_kind(text) is QuestionKind.TEMPORAL_LOCALIZATION and
+            bool(re.search(r'\bfirst\b|\bearliest\b|\u7b2c\u4e00\u6b21|\u7b2c\u4e00\u4e2a|\u9996\u6b21|\u6700\u65e9', text, re.I)))
+
+
 __all__ = ["Intent", "QuestionKind", "route_intent", "classify_question_kind"]

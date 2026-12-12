@@ -1,0 +1,9 @@
+ACTIVE_DATABASE_VALIDATED
+{
+  "Active": "C:/Users/hl/AppData/Local/XiheVideo/causal-qa-20261012/application.sqlite3",
+  "RetainedOriginal": "C:/Users/hl/AppData/Local/XiheVideo/causal-qa-20261012/application.sqlite3.precompact-20261024",
+  "Sha256": "759C3E371DD580A4CFA9945350F17F192BF60F493F17ACD9D3B46A95F0A5C3B8",
+  "Bytes": 21680128,
+  "LockHolder": 7100,
+  "Timestamp": "2026-10-24T20:41:44.6124408+08:00"
+}

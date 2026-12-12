@@ -7,6 +7,7 @@ import ssl
 import tempfile
 import time
 from contextlib import contextmanager
+from functools import wraps
 from pathlib import Path
 from threading import Lock, Timer
 from typing import Any, Callable
@@ -15,6 +16,8 @@ from urllib.parse import urlencode
 import httpx
 
 from .settings import Settings
+from .model_request_context import (carry_model_diagnostics, guard_model_request, model_call_diagnostics, network_slot,
+                                    record_http_status, request_deadline, shared_network_limiter)
 
 
 class ProviderError(RuntimeError):
@@ -27,6 +30,18 @@ class ProviderError(RuntimeError):
         super().__init__(f"Model provider: {code}" + (f" (HTTP {status_code})" if status_code else ""))
 
 
+def _diagnosed(service):
+    def decorate(method):
+        @wraps(method)
+        def call(self, *args, **kwargs):
+            actual_service = 'agent' if service == 'vlm' and kwargs.get('agent') else service
+            with model_call_diagnostics(actual_service) as diagnostic:
+                result = method(self, *args, **kwargs)
+                return carry_model_diagnostics(result, diagnostic) if isinstance(result, str) else result
+        return call
+    return decorate
+
+
 class ModelClient:
     def __init__(self, settings: Settings, *, transport: httpx.BaseTransport | None = None,
                  asr_transport: Callable[[str, dict[str, str], bytes], dict[str, Any]] | None = None):
@@ -34,6 +49,7 @@ class ModelClient:
         self._asr_transport = asr_transport
         self._inference: dict[str, dict[str, Any]] = {}
         self._inference_lock = Lock()
+        self._network_limiter = shared_network_limiter(settings.max_workers)
         self._client = httpx.Client(
             timeout=settings.timeout, verify=settings.tls_verify,
             transport=transport, follow_redirects=False,
@@ -65,6 +81,8 @@ class ModelClient:
         return base, key, model
 
     def _request(self, service: str, method: str, endpoint: str, **kwargs: Any) -> dict[str, Any]:
+        deadline = request_deadline(min(kwargs.pop("timeout", self.settings.timeout), self.settings.timeout))
+        guard_model_request(deadline)
         base, key, _ = self._service(service)
         if not base:
             raise ProviderError("not_configured")
@@ -76,33 +94,37 @@ class ModelClient:
             raise ProviderError("invalid_configuration") from None
         headers = {"Authorization": f"Bearer {key}"} if key else {}
         request_url = str(url.copy_with(path=endpoint)) if endpoint.startswith("/") else f"{base}/{endpoint}"
-        timeout = kwargs.pop("timeout", self.settings.timeout)
-        deadline = time.monotonic() + timeout
         try:
-            with self._client.stream(method, request_url, headers=headers, timeout=timeout, **kwargs) as response:
-                if time.monotonic() >= deadline:
-                    raise ProviderError("timeout", retryable=True)
-                if not 200 <= response.status_code < 300:
-                    status = response.status_code
-                    raise ProviderError("http_error", status_code=status, retryable=status in {408, 409, 429} or (status >= 500 and status != 501))
-                body = bytearray()
-                for chunk in response.iter_bytes():
-                    if time.monotonic() >= deadline:
-                        raise ProviderError("timeout", retryable=True)
-                    if len(body) + len(chunk) > 16 * 1024 * 1024:
-                        raise ProviderError("response_too_large")
-                    body.extend(chunk)
-                payload = json.loads(body)
-                if not isinstance(payload, dict):
-                    raise ProviderError("invalid_response")
-                return payload
+            with network_slot(self._network_limiter, deadline):
+                timeout = guard_model_request(deadline)
+                with self._client.stream(method, request_url, headers=headers, timeout=timeout, **kwargs) as response:
+                    record_http_status(response.status_code)
+                    guard_model_request(deadline)
+                    if not 200 <= response.status_code < 300:
+                        status = response.status_code
+                        raise ProviderError("http_error", status_code=status, retryable=status in {408, 409, 429} or (status >= 500 and status != 501))
+                    body = bytearray()
+                    for chunk in response.iter_bytes():
+                        guard_model_request(deadline)
+                        if len(body) + len(chunk) > 16 * 1024 * 1024:
+                            raise ProviderError("response_too_large")
+                        body.extend(chunk)
+                    guard_model_request(deadline)
+                    payload = json.loads(body)
+                    if not isinstance(payload, dict):
+                        raise ProviderError("invalid_response")
+                    guard_model_request(deadline)
+                    return payload
         except httpx.TimeoutException:
+            guard_model_request(deadline)
             raise ProviderError("timeout", retryable=True) from None
         except httpx.TransportError:
+            guard_model_request(deadline)
             raise ProviderError("transport_error", retryable=True) from None
         except (ValueError, UnicodeError):
             raise ProviderError("invalid_response") from None
 
+    @_diagnosed('vlm')
     def chat(self, messages: list[dict[str, Any]], *, model: str | None = None,
              json_mode: bool = False, agent: bool = False) -> str:
         service = "agent" if agent else "vlm"
@@ -128,6 +150,7 @@ class ModelClient:
         self._record_inference(service)
         return content
 
+    @_diagnosed('embedding')
     def embed(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
@@ -167,6 +190,7 @@ class ModelClient:
         except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
             raise ProviderError("invalid_response") from None
 
+    @_diagnosed('asr')
     def transcribe(self, path: str | Path) -> dict[str, Any]:
         path = Path(path)
         try:

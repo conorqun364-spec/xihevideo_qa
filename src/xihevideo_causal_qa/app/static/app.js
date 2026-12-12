@@ -1,6 +1,6 @@
-import { ApiClient } from './api.js';
-import { text, items, normalizeVideo, normalizeEvidence, formatTime, milliseconds, isPending, isFailure, isCancelled, hasPendingAnalysis, statusLabel, readableError } from './model.js';
-import { node, icon, initIcons, tone, renderVideos, renderEvidence, renderJobs, renderQueries, renderProviders, iconButton } from './views.js';
+import { ApiClient } from './api.js?v=20261108-delete';
+import { text, items, normalizeVideo, normalizeEvidence, formatTime, milliseconds, isPending, isFailure, isCancelled, hasPendingAnalysis, canAskQuestion, canDeleteVideo, statusLabel, readableError } from './model.js?v=20261108-delete';
+import { node, icon, initIcons, tone, renderVideos, renderEvidence, renderJobs, renderQueries, renderQuestionControls, renderProviders, iconButton } from './views.js';
 
 const $ = id => document.getElementById(id);
 const state = {
@@ -10,6 +10,8 @@ const state = {
   queryBusy: false, pollErrors: {}, files: [], uploading: false, uploadController: null,
   selectionController: null, refreshPromise: null, timer: null, toastTimer: null, failures: 0,
   mediaId: '', pendingSeek: null, viewVersion: 0, lastEvidence: '', lastQueries: '', mutationVersion: 0,
+  healthPromise: null, healthRequested: false, healthError: '', healthVersion: 0,
+  deleteTarget: null, deleting: false,
 };
 
 const api = new ApiClient({ onUnauthorized: requireLogin });
@@ -35,6 +37,11 @@ function ignored(error) { return error?.name === 'AbortError' || error?.status =
 function requireLogin() {
   if (state.disposed) return;
   state.locked = true;
+  state.healthRequested = false;
+  state.healthVersion += 1;
+  state.healthError = '';
+  state.status = null;
+  renderHealth();
   clearTimeout(state.timer);
   $('player').pause();
   $('player').removeAttribute('src');
@@ -43,6 +50,7 @@ function requireLogin() {
   showError('connection-banner', '需要登录后继续');
   hideDialog('provider-dialog');
   hideDialog('upload-dialog');
+  hideDialog('delete-dialog');
   showDialog('login-dialog');
   updateControls();
 }
@@ -53,14 +61,18 @@ function switchView(view) {
 }
 
 function updateControls() {
-  const available = Boolean(state.video && !state.locked);
+  const available = Boolean(state.video && !state.locked && !state.deleting);
   const pending = hasPendingAnalysis(state.jobs, state.selected);
   const retry = isFailure(state.video?.status) || isCancelled(state.video?.status);
   $('analyze').disabled = !available || pending || state.busy.has(`analyze:${state.selected}`);
   $('analyze').querySelector('span').textContent = pending ? '分析中' : retry ? '重试分析' : '开始分析';
-  $('question').disabled = !available;
-  $('ask-submit').disabled = !available || state.queryBusy || !$('question').value.trim();
-  $('question-hint').textContent = state.locked ? '需要登录' : !available ? '尚未选择视频' : state.queryBusy ? '正在提交…' : '当前视频';
+  renderQuestionControls($('question'), $('ask-submit'), $('question-hint'), state.video, { locked: state.locked, busy: state.queryBusy || state.deleting });
+  const removable = canDeleteVideo(state.video, state.jobs, state.queries);
+  $('delete-video').disabled = !available || !removable || state.queryBusy || state.busy.has('analyze:' + state.selected);
+  $('delete-video').title = !state.video ? '请先选择视频' : removable ? '删除当前视频' : '请等待分析或问答任务结束后再删除';
+  $('delete-confirm').disabled = state.deleting || state.locked;
+  $('delete-confirm').textContent = state.deleting ? '正在删除…' : '确认删除';
+  $('delete-cancel').disabled = $('delete-close').disabled = state.deleting;
   $('session-button').setAttribute('aria-label', state.sessionKnown && !state.locked ? '退出登录' : '登录工作区');
   $('session-button').title = state.sessionKnown && !state.locked ? '退出登录' : '登录工作区';
   $('session-button').replaceChildren(icon(state.sessionKnown && !state.locked ? 'log-out' : 'log-in'));
@@ -76,13 +88,33 @@ function renderLibrary() {
 }
 
 function renderHealth() {
-  const status = state.status;
-  $('health-label').textContent = status ? statusLabel(status.status) : '未连接';
-  $('health-dot').className = `status-dot ${status ? tone(status.status) : 'bad'}`;
+  const status = state.status && { ...state.status, checking: Boolean(state.healthPromise || state.status.checking), check_error: state.healthError || state.status.check_error };
+  const summary = status?.checking ? 'checking' : status?.status;
+  $('health-label').textContent = status ? statusLabel(summary) : '未连接';
+  $('health-dot').className = `status-dot ${status ? tone(summary) : 'bad'}`;
   const storage = typeof status?.storage === 'string' ? status.storage : status?.storage?.status;
   $('storage-label').textContent = storage ? `存储 · ${statusLabel(storage)}` : '存储状态未知';
   $('storage-dot').className = `status-dot ${tone(storage)}`;
   renderProviders($('provider-list'), $('system-status'), status);
+}
+
+function checkHealth() {
+  if (state.disposed || state.locked) return Promise.resolve();
+  if (state.healthPromise) return state.healthPromise;
+  state.healthRequested = true;
+  state.healthError = '';
+  state.healthVersion += 1;
+  state.healthPromise = api.checkStatus().then(status => {
+    if (!state.disposed && !state.locked) state.status = status;
+  }).catch(error => {
+    if (!ignored(error) && ![404, 405].includes(error.status)) state.healthError = 'health_check_failed';
+  }).finally(() => {
+    state.healthVersion += 1;
+    state.healthPromise = null;
+    if (!state.disposed) { renderHealth(); schedule(); }
+  });
+  renderHealth();
+  return state.healthPromise;
 }
 
 function mediaDuration() {
@@ -104,14 +136,15 @@ function renderEvidenceView(force = false) {
 }
 
 function renderQuestionView(force = false) {
-  const key = JSON.stringify([state.queries, state.evidence, state.selected, state.detailLoading, state.historyError, state.pollErrors, state.queryBusy]);
+  const ready = canAskQuestion(state.video, state.locked);
+  const key = JSON.stringify([state.queries, state.evidence, state.selected, state.detailLoading, state.historyError, state.pollErrors, state.queryBusy, ready]);
   if (!force && key === state.lastQueries) return;
   state.lastQueries = key;
   const list = $('query-list');
   const atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 50;
   const position = list.scrollTop;
   $('query-count').textContent = state.queries.length;
-  renderQueries(list, state.queries, state.evidence, state.selected, { loading: state.detailLoading, error: state.historyError, pollErrors: state.pollErrors, busy: state.queryBusy });
+  renderQueries(list, state.queries, state.evidence, state.selected, { loading: state.detailLoading, error: state.historyError, pollErrors: state.pollErrors, busy: state.queryBusy, ready });
   list.scrollTop = atEnd ? list.scrollHeight : position;
 }
 
@@ -259,7 +292,7 @@ async function pollQueries() {
 function schedule() {
   clearTimeout(state.timer);
   if (state.disposed || state.locked || document.hidden) return;
-  const active = state.jobs.some(job => isPending(job.status)) || state.queries.some(query => isPending(query.status));
+  const active = state.healthPromise || state.status?.checking || state.jobs.some(job => isPending(job.status)) || state.queries.some(query => isPending(query.status));
   const delay = state.failures ? Math.min(30000, 4000 * 2 ** Math.min(state.failures - 1, 3)) : active ? 2000 : 8000;
   state.timer = setTimeout(() => refresh(), delay);
 }
@@ -271,14 +304,18 @@ function refresh() {
   state.refreshPromise = (async () => {
     const selection = state.selected;
     const mutationVersion = state.mutationVersion;
+    const healthVersion = state.healthVersion;
     const results = await Promise.allSettled([api.status(), api.videos(), api.jobs()]);
     if (state.disposed) return;
     const [status, videos, jobs] = results;
-    if (status.status === 'fulfilled') state.status = status.value;
-    else state.status = null;
+    if (healthVersion === state.healthVersion && !state.healthPromise) {
+      if (status.status === 'fulfilled') state.status = status.value;
+      else state.status = null;
+    }
     renderHealth();
     state.loading = false;
     if (state.locked) { renderLibrary(); return; }
+    if (!state.healthRequested && status.status === 'fulfilled' && !status.value.authentication_required) checkHealth();
     if (mutationVersion !== state.mutationVersion) return;
     if (videos.status === 'fulfilled') {
       state.videos = items(videos.value).map(normalizeVideo).filter(video => video.id);
@@ -295,6 +332,8 @@ function refresh() {
       if (!state.selected || !state.videos.some(video => video.id === state.selected)) {
         if (state.videos.length) await loadVideo(state.videos[0].id, true);
         else {
+          state.selectionController?.abort();
+          state.viewVersion += 1;
           state.selected = ''; state.video = null; state.evidence = []; state.queries = [];
           state.detailLoading = false; state.evidenceError = ''; state.historyError = '';
           renderVideo(); renderEvidenceView(); renderQuestionView();
@@ -312,7 +351,55 @@ function refresh() {
   return state.refreshPromise;
 }
 
+function openDelete() {
+  if (state.locked || state.deleting || state.queryBusy || !canDeleteVideo(state.video, state.jobs, state.queries)) return;
+  state.deleteTarget = { id: state.video.id, name: state.video.name };
+  $('delete-video-name').textContent = state.deleteTarget.name;
+  showError('delete-error', '');
+  updateControls();
+  showDialog('delete-dialog');
+}
+
+async function deleteVideo(event) {
+  event.preventDefault();
+  const target = state.deleteTarget;
+  if (!target || state.deleting || state.locked) return;
+  state.deleting = true;
+  state.mutationVersion += 1;
+  updateControls();
+  showError('delete-error', '');
+  try {
+    await api.deleteVideo(target.id);
+    state.mutationVersion += 1;
+    state.videos = state.videos.filter(video => video.id !== target.id);
+    state.jobs = state.jobs.filter(job => text(job.video_id) !== target.id);
+    state.drafts.delete(target.id);
+    hideDialog('delete-dialog');
+    if (state.selected === target.id) {
+      state.selectionController?.abort();
+      state.viewVersion += 1;
+      state.selected = ''; state.video = null; state.evidence = []; state.queries = [];
+      state.detailLoading = false; state.evidenceError = ''; state.historyError = '';
+      state.pendingSeek = null; state.pollErrors = {};
+      $('question').value = '';
+      showError('question-error', ''); showError('detail-error', '');
+      renderVideo(); renderEvidenceView(true); renderQuestionView(true);
+      if (state.videos.length) await loadVideo(state.videos[0].id, true);
+    }
+    renderLibrary(); renderJobView();
+    toast('已从工作区删除视频');
+  } catch (error) {
+    if (!ignored(error)) showError('delete-error', error?.code === 'video_busy'
+      ? '视频正在分析或回答问题，请等待任务结束或取消任务后再删除。' : message(error));
+  } finally {
+    state.deleting = false;
+    if (!$('delete-dialog').open) state.deleteTarget = null;
+    updateControls(); schedule();
+  }
+}
+
 async function analyze(id) {
+  if (state.deleting) return;
   if (!id || state.locked || state.busy.has(`analyze:${id}`)) return;
   state.busy.add(`analyze:${id}`);
   renderJobView();
@@ -342,7 +429,8 @@ async function cancel(id) {
 }
 
 async function ask(question, clearDraft = true) {
-  if (!question.trim() || !state.selected || state.locked || state.queryBusy) return;
+  if (state.deleting) return;
+  if (!question.trim() || !state.selected || !canAskQuestion(state.video, state.locked) || state.queryBusy) return;
   const id = state.selected;
   state.queryBusy = true;
   showError('question-error', '');
@@ -501,6 +589,13 @@ $('query-list').addEventListener('click', event => {
   if (query) ask(text(query.question), false);
 });
 $('analyze').addEventListener('click', () => analyze(state.selected));
+$('delete-video').addEventListener('click', openDelete);
+$('delete-form').addEventListener('submit', deleteVideo);
+for (const id of ['delete-close', 'delete-cancel']) $(id).addEventListener('click', () => {
+  if (!state.deleting) hideDialog('delete-dialog');
+});
+$('delete-dialog').addEventListener('cancel', event => { if (state.deleting) event.preventDefault(); });
+$('delete-dialog').addEventListener('close', () => { if (!state.deleting) state.deleteTarget = null; });
 $('question').addEventListener('input', () => { state.drafts.set(state.selected, $('question').value); updateControls(); });
 $('question-form').addEventListener('submit', event => { event.preventDefault(); ask($('question').value); });
 $('refresh').addEventListener('click', async () => {
@@ -508,18 +603,16 @@ $('refresh').addEventListener('click', async () => {
   $('refresh').disabled = true;
   if ($('player').error) state.mediaId = '';
   try {
-    await api.checkStatus();
-  } catch (error) {
-    if (!ignored(error) && ![404, 405].includes(error.status)) toast(message(error));
-  } finally {
+    checkHealth();
     if (!state.locked) {
       if (state.refreshPromise) await state.refreshPromise;
       await refresh();
     }
+  } finally {
     $('refresh').disabled = false;
   }
 });
-$('provider-open').addEventListener('click', () => showDialog('provider-dialog'));
+$('provider-open').addEventListener('click', () => { showDialog('provider-dialog'); checkHealth(); });
 $('provider-close').addEventListener('click', () => hideDialog('provider-dialog'));
 $('session-button').addEventListener('click', sessionAction);
 $('login-form').addEventListener('submit', login);

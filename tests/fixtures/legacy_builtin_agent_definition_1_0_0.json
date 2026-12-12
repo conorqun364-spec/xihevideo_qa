@@ -1,0 +1,82 @@
+{
+  "allowed_phases": [
+    "anchor_confirm",
+    "anchor_localize",
+    "anchor_rank",
+    "boundary_refine",
+    "embedding_decision",
+    "evidence_assemble",
+    "expand_similar_occurrences",
+    "intent_ready",
+    "localization_planning",
+    "media_analyze",
+    "media_context",
+    "query_only_fallback",
+    "selected_anchor",
+    "sufficiency_decision",
+    "sufficiency_decision_once",
+    "temporal_expand",
+    "unresolved"
+  ],
+  "allowed_roles": [
+    "boundary_refinement",
+    "causal_evidence",
+    "localization",
+    "retrieval",
+    "verification"
+  ],
+  "can_spawn_child": true,
+  "definition_hash": "sha256:a844db105dae8875648a6c5d488e16b4de248b1e8b5d22b4f1df025263b00794",
+  "description": "Coordinate scoped causal video evidence collection.",
+  "disallowed_tools": [],
+  "is_child": false,
+  "max_depth": 2,
+  "max_turns": 32,
+  "model_id": "agent-runtime",
+  "model_version": "1.0.0",
+  "name": "video_qa_orchestrator",
+  "output_kind": "evidence_proposal",
+  "permission_policy_id": "causal-read-only-v1",
+  "permissions": {
+    "mode": "read_only",
+    "publish_answer": false,
+    "write_active_index": false,
+    "write_confirmed": false,
+    "write_revision": false
+  },
+  "provenance": [
+    "runtime:builtin-video-qa-orchestrator"
+  ],
+  "resource_budget": {
+    "gpu_seconds": 120.0,
+    "media_bytes": 67108864,
+    "model_turns": 32,
+    "provider_cost": 1.0,
+    "tokens": 4096,
+    "tool_calls": 4,
+    "wall_time_ms": 120000
+  },
+  "scope": {
+    "organization_id": "org-1",
+    "provenance": [
+      "upload:source-a"
+    ],
+    "revision_id": "revision-1",
+    "source_checksum": "sha256:source-a",
+    "tenant_id": "tenant-1",
+    "timeline_version": "timeline-v1",
+    "video_id": "video-1"
+  },
+  "timeout_ms": 120000,
+  "token_budget": 4096,
+  "tools": [
+    "expand_similar_occurrences",
+    "locate_video_candidates",
+    "refine_span_boundary",
+    "retrieve_causal_evidence",
+    "search_temporal_evidence",
+    "search_video_embeddings",
+    "verify_video_candidate"
+  ],
+  "version": "1.0.0"
+}

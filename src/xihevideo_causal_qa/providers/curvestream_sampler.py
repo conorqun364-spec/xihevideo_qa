@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from bisect import bisect_left
 from collections import deque
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -12,7 +13,7 @@ from xihevideo_causal_qa.runtime.errors import ContractError, ErrorCode
 from xihevideo_causal_qa.services.revision_contracts import ProcessingPolicySnapshot
 
 
-CURVESTREAM_PROFILE_VERSION = "curvestream-profile-v1"
+CURVESTREAM_PROFILE_VERSION = "curvestream-profile-v2"
 
 
 class CurveState(str, Enum):
@@ -153,6 +154,28 @@ class CurveDecision:
     discard_reason: str | None
 
 
+def _temporal_budget(indexes: list[int], decisions: list[CurveDecision], limit: int) -> list[int]:
+    """Bound accepted frames across time, keeping endpoints when the budget allows."""
+    if len(indexes) <= limit:
+        return indexes
+    if limit == 1:
+        return indexes[:1]
+    scale = limit - 1
+    timestamps = [decisions[index].frame.timestamp_ms * scale for index in indexes]
+    positions = [0]
+    for ordinal in range(1, limit - 1):
+        # Integer targets avoid rounding long source timestamps. Reserve room
+        # for later choices so nearby targets cannot select the same frame.
+        target = (timestamps[0] * (scale - ordinal) + timestamps[-1] * ordinal) // scale
+        lower = positions[-1] + 1
+        upper = len(indexes) - (limit - ordinal)
+        right = bisect_left(timestamps, target, lower, upper + 1)
+        choices = (max(lower, right - 1), min(upper, right))
+        positions.append(min(choices, key=lambda pos: (abs(timestamps[pos] - target), pos)))
+    positions.append(len(indexes) - 1)
+    return [indexes[pos] for pos in positions]
+
+
 class CurveStreamSampler:
     """Stateful CurveStream selector over already-decoded frame features."""
 
@@ -228,15 +251,12 @@ class CurveStreamSampler:
             decisions.append(decision)
             if retained:
                 if len(memory) >= profile.queue_size:
-                    evicted = memory.popleft()
-                    decisions[evicted] = replace(
-                        decisions[evicted],
-                        retained=False,
-                        discard_reason="queue_evicted",
-                    )
+                    # History eviction must not retract an earlier accepted
+                    # frame from the video's persistent selection result.
+                    memory.popleft()
                 memory.append(len(decisions) - 1)
 
-        retained_indexes = list(memory)
+        retained_indexes = [index for index, decision in enumerate(decisions) if decision.retained]
         if profile.min_interval_ms:
             interval_filtered: list[int] = []
             for decision_index in retained_indexes:
@@ -255,8 +275,10 @@ class CurveStreamSampler:
                 interval_filtered.append(decision_index)
             retained_indexes = interval_filtered
 
-        overflow = max(0, len(retained_indexes) - profile.max_frames)
-        for decision_index in retained_indexes[:overflow]:
+        budgeted = set(_temporal_budget(retained_indexes, decisions, profile.max_frames))
+        for decision_index in retained_indexes:
+            if decision_index in budgeted:
+                continue
             decisions[decision_index] = replace(
                 decisions[decision_index],
                 retained=False,

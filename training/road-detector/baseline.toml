@@ -1,0 +1,11 @@
+[train]
+model = "yolo26s.pt"
+imgsz = 640
+epochs = 80
+batch = -1
+device = "0"
+workers = 4
+patience = 15
+seed = 42
+deterministic = true
+cache = false

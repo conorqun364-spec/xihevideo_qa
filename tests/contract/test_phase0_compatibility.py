@@ -28,8 +28,8 @@ def test_phase2_contract_upgrade_preserves_unmodified_phase0_contracts():
     assert current == {
         **baseline["contracts"],
         "causal": {
-            "version": "2.1.0",
-            "digest": "sha256:9f06c459a688fc23c3c2a5fd455982ac98b0407da1680d63f2b84ff83972a75b",
+            "version": "2.2.0",
+            "digest": "sha256:a2d759852fb84a283396955eb9d22b076c18922c61cee3573a8df89dcd66c09c",
         },
     }
 

@@ -312,19 +312,41 @@ def _disposition(source: Mapping[str, Any], field: str) -> tuple[str, ...]:
     return tuple(sorted(active))
 
 
-def _duration_seconds(value: object) -> float:
+def _duration_seconds(value: object, field: str = "format.duration") -> float:
     if isinstance(value, bool) or not isinstance(value, (str, int, float)):
-        raise _FfprobeSchemaError("format.duration must be numeric")
+        raise _FfprobeSchemaError(f"{field} must be numeric")
     try:
         parsed = Decimal(str(value))
     except InvalidOperation as exc:
-        raise _FfprobeSchemaError("format.duration must be numeric") from exc
+        raise _FfprobeSchemaError(f"{field} must be numeric") from exc
     if not parsed.is_finite():
-        raise _FfprobeSchemaError("format.duration must be finite")
+        raise _FfprobeSchemaError(f"{field} must be finite")
     duration = float(parsed)
     if not math.isfinite(duration):
-        raise _FfprobeSchemaError("format.duration must be finite")
+        raise _FfprobeSchemaError(f"{field} must be finite")
     return duration
+
+
+def stream_duration_seconds(stream: Mapping[str, Any], *, allow_zero: bool = False) -> float | None:
+    """Parse stream length; only auxiliary resource accounting permits zero."""
+    value = stream.get("duration")
+    seconds = None
+    if value not in (None, "N/A"):
+        seconds = _duration_seconds(value, "stream.duration")
+        if seconds < 0 or (seconds == 0 and not allow_zero):
+            raise _FfprobeSchemaError("stream.duration must be nonnegative or positive for video")
+    ticks = _optional_integer(stream, ("duration_ts",), "stream.duration_ts",
+                              positive=not allow_zero, non_negative=allow_zero)
+    if ticks is not None:
+        # duration_ts is a length, not an endpoint; never add start_pts.
+        time_base = _time_base(stream.get("time_base"), "stream.time_base")
+        try:
+            seconds = float(ticks * Fraction(time_base))
+        except OverflowError as exc:
+            raise _FfprobeSchemaError("stream duration must be finite") from exc
+        if not math.isfinite(seconds) or seconds < 0 or (seconds == 0 and not allow_zero):
+            raise _FfprobeSchemaError("stream duration must be finite with valid sign")
+    return seconds
 
 
 def _parse_streams(payload: Mapping[str, Any]) -> tuple[MediaStream, ...]:
@@ -399,6 +421,12 @@ def _parse_probe(stdout: str) -> MediaProbe:
         format_metadata = _mapping(payload.get("format"), "format")
         duration_seconds = _duration_seconds(format_metadata.get("duration"))
         streams = _parse_streams(payload)
+        primary_position = next((index for index, stream in enumerate(streams)
+                                 if stream.is_timeline_video), None)
+        if primary_position is not None:
+            video_duration = stream_duration_seconds(payload["streams"][primary_position])
+            if video_duration is not None:
+                duration_seconds = video_duration
     except _FfprobeSchemaError as exc:
         raise _probe_failure(
             "ffprobe returned metadata with an invalid schema",

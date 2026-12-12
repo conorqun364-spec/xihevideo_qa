@@ -204,6 +204,8 @@ class _Boundary:
                                          (b"referrer-policy", b"same-origin")])
                 if path.startswith("/api/"):
                     response_headers.append((b"cache-control", b"no-store"))
+                elif path == '/' or path.startswith('/static/'):
+                    response_headers.append((b"cache-control", b"no-cache"))
                 message = {**message, "headers": response_headers}
             await send(message)
 
@@ -262,7 +264,7 @@ class QuestionRequest(BaseModel):
 
 
 def create_app(settings, repository=None, jobs=None, objects=None, *, media=None,
-               models=None, status=None, services=None, query_service=None):
+               models=None, status=None, services=None, query_service=None, model_tools=None):
     if not settings.api_token and not _loopback(settings.host):
         raise ValueError("An API token is required when binding to an external host")
     sessions = {}
@@ -293,6 +295,11 @@ def create_app(settings, repository=None, jobs=None, objects=None, *, media=None
             app.state.models = models
             app.state.status = status
         app.state.services = resolved
+        app.state.model_tools = model_tools or getattr(resolved, 'model_tools', None)
+        owns_model_tools = app.state.model_tools is None
+        if owns_model_tools:
+            from xihevideo_causal_qa.model_tools.service import ModelToolService
+            app.state.model_tools = ModelToolService(settings,app.state.repository,app.state.objects,app.state.models)
         app.state.queries = query_service or getattr(resolved, "queries", None)
         if app.state.queries is None:
             app.state.queries = getattr(getattr(app.state.jobs, "answer", None), "__self__", None)
@@ -301,6 +308,8 @@ def create_app(settings, repository=None, jobs=None, objects=None, *, media=None
             yield
         finally:
             sessions.clear()
+            if owns_model_tools:
+                await run_in_threadpool(app.state.model_tools.close)
             closer = getattr(resolved, "close", None) if resolved is not None else None
             await run_in_threadpool(closer or app.state.jobs.close)
 
@@ -336,6 +345,72 @@ def create_app(settings, repository=None, jobs=None, objects=None, *, media=None
         public = {k: video[k] for k in ("id", "name", "duration_ms", "status", "created_at", "updated_at", "revision_id", "size_bytes") if k in video}
         public["media_url"] = f"/api/videos/{quote(video['id'], safe='')}/media"
         public["metadata"] = _public_metadata(video.get("metadata"))
+        return public
+
+    def query_response(query):
+        from xihevideo_causal_qa.app.jobs import safe_error_code
+        from xihevideo_causal_qa.app.query_outcomes import TECHNICAL_FAILURES
+
+        present = getattr(app.state.queries, "present", None)
+        value = present(query) if callable(present) else query
+
+        def error_code(code):
+            if not code:
+                return None
+            if isinstance(code, str) and code in TECHNICAL_FAILURES:
+                return code
+            return safe_error_code(code, "query_failed")
+
+        def scalars(row, keys):
+            return {key: row[key] for key in keys if key in row
+                    and isinstance(row[key], (str, int, float, bool, type(None)))}
+
+        def citations(rows):
+            result = []
+            for row in rows if isinstance(rows, list) else []:
+                if not isinstance(row, dict):
+                    continue
+                item = scalars(row, ("evidence_id", "artifact_id", "video_id", "start_ms", "end_ms",
+                                     "description", "thumbnail_artifact_id", "thumbnail_url",
+                                     "relation", "causal_level", "precision", "claim"))
+                if isinstance(row.get("claims"), list):
+                    item["claims"] = [scalars(claim, ("claim", "relation", "causal_level"))
+                                      for claim in row["claims"] if isinstance(claim, dict)]
+                result.append(item)
+            return result
+
+        def gaps(rows):
+            return [row if isinstance(row, str) else {"code": row["code"]}
+                    for row in rows if isinstance(row, str)
+                    or isinstance(row, dict) and isinstance(row.get("code"), str)] if isinstance(rows, list) else []
+
+        public = scalars(value, ("id", "video_id", "question", "status", "created_at", "updated_at",
+                                 "run_id", "answer_status"))
+        public["error"] = error_code(value.get("error"))
+        if "failure_code" in value:
+            public["failure_code"] = error_code(value["failure_code"])
+        answer = value.get("answer")
+        if isinstance(answer, dict):
+            public["answer"] = scalars(answer, ("answer_text", "text", "answer", "status", "answer_status"))
+            public["answer"].update(citations=citations(answer.get("citations")), gaps=gaps(answer.get("gaps")))
+        else:
+            public["answer"] = answer if isinstance(answer, str) else None
+        public.update(citations=citations(value.get("citations")), gaps=gaps(value.get("gaps")))
+        diagnostics = value.get("diagnostics")
+        if isinstance(diagnostics, dict):
+            def timing(row, keys):
+                return {key: row[key] for key in keys if type(row.get(key)) in {int, float}
+                        and math.isfinite(row[key]) and row[key] >= 0}
+
+            def stage(name):
+                return name if isinstance(name, str) and re.fullmatch(r"[a-z][a-z0-9_.]{0,95}", name) else None
+
+            summary = timing(diagnostics, ("elapsed_ms",))
+            summary.update(stage=stage(diagnostics.get("stage")), complete=diagnostics.get("complete") is True)
+            rows = diagnostics.get("stages")
+            summary["stages"] = [{"name": row["name"], **timing(row, ("total_ms", "count"))}
+                                 for row in rows if isinstance(row, dict) and stage(row.get("name"))] if isinstance(rows, list) else []
+            public["diagnostics"] = summary
         return public
 
     def file_response(storage_key, *, media_type=None):
@@ -376,18 +451,23 @@ def create_app(settings, repository=None, jobs=None, objects=None, *, media=None
         return {"status": health, "version": __version__, "providers": providers, "jobs": jobs_state,
                 "active_jobs": active_jobs,
                 "storage": storage,
-                "authentication_required": False, "live": bool(data.get("live", live))}
+                "authentication_required": False, "live": data.get("live") is True,
+                "checking": data.get("checking") is True,
+                **({"check_error": "health_check_failed"} if data.get("check_error") == "health_check_failed" else {})}
 
+    # 获取应用与依赖服务的当前健康状态；未认证请求只返回最小公开信息。
     @app.get("/api/status")
     def get_status(request: Request):
         if not request.state.authenticated:
             return {"status": "ok", "version": __version__, "authentication_required": True}
         return status_response()
 
+    # 触发一次后台实时依赖检查，并返回检查任务当前状态。
     @app.post("/api/status/check")
     def check_status():
         return status_response(live=True)
 
+    # 使用 API Token 创建浏览器会话，并写入 HttpOnly 会话 Cookie。
     @app.post("/api/session")
     def create_session(payload: SessionRequest, request: Request):
         if not settings.api_token or not secrets.compare_digest(payload.token.encode(), settings.api_token.encode()):
@@ -406,6 +486,7 @@ def create_app(settings, repository=None, jobs=None, objects=None, *, media=None
                             secure=request.url.scheme == "https", max_age=12 * 3600, path="/")
         return response
 
+    # 注销当前浏览器会话并清除会话 Cookie。
     @app.delete("/api/session")
     def delete_session(request: Request):
         sessions.pop(request.cookies.get(_COOKIE, ""), None)
@@ -413,6 +494,7 @@ def create_app(settings, repository=None, jobs=None, objects=None, *, media=None
         response.delete_cookie(_COOKIE, path="/", httponly=True, samesite="strict")
         return response
 
+    # 列出当前工作区中的视频及其公开元数据。
     @app.get("/api/videos")
     def list_videos():
         return {"items": [video_response(video) for video in app.state.repository.list_videos()]}
@@ -465,6 +547,7 @@ def create_app(settings, repository=None, jobs=None, objects=None, *, media=None
             temporary.unlink(missing_ok=True)
             raise
 
+    # 接收一个或多个视频文件，校验媒体后写入对象存储并登记视频记录。
     @app.post("/api/videos", status_code=201)
     async def upload_videos(request: Request):
         if not request.headers.get("content-type", "").lower().startswith("multipart/form-data;"):
@@ -500,16 +583,56 @@ def create_app(settings, repository=None, jobs=None, objects=None, *, media=None
                 if record_id not in registered:
                     await run_in_threadpool(app.state.objects.delete, storage_key)
 
+    # 获取指定视频的基本信息、处理状态和公开元数据。
     @app.get("/api/videos/{video_id}")
     def get_video(video_id: str):
         return video_response(require_video(video_id))
 
+    @app.delete('/api/videos/{video_id}', status_code=204)
+    def delete_video(video_id: str):
+        try:
+            removed = app.state.repository.delete_video(video_id)
+        except ValueError as error:
+            if str(error) != 'video_busy':
+                raise
+            raise ApiError(409, 'video_busy', '视频正在分析或回答问题，请等待任务结束或取消任务后再删除。') from None
+        if not removed:
+            raise ApiError(404, 'video_not_found', 'Video not found.')
+        return Response(status_code=204)
+
+    # 列出迁移后的模型工具、输入范围与配置状态；不会在读取目录时加载模型或执行推理。
+    @app.get('/api/model-tools')
+    def list_model_tools():
+        return {'items':app.state.model_tools.catalog()}
+
+    # 对指定视频的原始时间范围调用模型工具，保存带来源引用的独立观测结果。
+    @app.post('/api/videos/{video_id}/model-tools/{tool_name}')
+    def invoke_model_tool(video_id: str, tool_name: str, payload: dict):
+        from xihevideo_causal_qa.model_tools.service import ModelToolError
+        require_video(video_id)
+        try:
+            return app.state.model_tools.invoke(video_id,tool_name,payload)
+        except ModelToolError as error:
+            raise ApiError(error.status,error.code,'The model tool could not complete this request.') from None
+
+    # 读取指定视频已保存的模型工具观测，校验内容摘要和视频版本，不重复执行模型。
+    @app.get('/api/videos/{video_id}/model-tool-results/{artifact_id}')
+    def get_model_tool_result(video_id: str, artifact_id: str):
+        from xihevideo_causal_qa.model_tools.service import ModelToolError
+        require_video(video_id)
+        try:
+            return app.state.model_tools.read_result(video_id,artifact_id)
+        except ModelToolError as error:
+            raise ApiError(error.status,error.code,'The model tool result is unavailable.') from None
+
+    # 流式返回指定视频文件，支持合法的 HTTP Range 字节区间请求。
     @app.get("/api/videos/{video_id}/media")
     def get_media(video_id: str):
         video = require_video(video_id)
         extension = Path(video["storage_key"]).suffix.lower()
         return file_response(video["storage_key"], media_type=next(iter(_MIME.get(extension, {"application/octet-stream"}))))
 
+    # 返回指定视频的时间证据列表及其缩略图访问地址。
     @app.get("/api/videos/{video_id}/evidence")
     def get_evidence(video_id: str):
         require_video(video_id)
@@ -520,6 +643,7 @@ def create_app(settings, repository=None, jobs=None, objects=None, *, media=None
             items.append(item)
         return {"items": items}
 
+    # 返回受保护的证据帧或历史证据缩略图二进制内容。
     @app.get("/api/artifacts/{artifact_id}")
     def get_artifact(artifact_id: str):
         # Prefer the immutable physical frame registry. Evidence IDs remain a
@@ -566,40 +690,64 @@ def create_app(settings, repository=None, jobs=None, objects=None, *, media=None
         require_video(evidence["video_id"])
         return file_response(evidence["thumbnail_key"])
 
+    # 提交视频分析任务；任务异步执行，返回 202 和任务信息。
     @app.post("/api/videos/{video_id}/analyze", status_code=202)
     def analyze(video_id: str):
         require_video(video_id)
-        return app.state.jobs.submit_analysis(video_id)
+        try:
+            return app.state.jobs.submit_analysis(video_id)
+        except KeyError:
+            require_video(video_id)
+            raise
 
+    # 列出视频分析和问答等后台任务的状态。
     @app.get("/api/jobs")
     def list_jobs():
-        return {"items": app.state.repository.list_jobs()}
+        from xihevideo_causal_qa.app.telemetry import read_telemetry
+        items = app.state.repository.list_jobs()
+        for item in items:
+            if item['kind'] == 'analysis':
+                summary = read_telemetry(app.state.repository.database_path.parent / 'analysis-metrics', item['id'])
+                if summary is not None:
+                    item['diagnostics'] = summary
+        return {"items": items}
 
+    # 请求取消指定的后台任务。
     @app.post("/api/jobs/{job_id}/cancel")
     def cancel_job(job_id: str):
         if app.state.repository.get_job(job_id) is None:
             raise ApiError(404, "job_not_found", "Job not found.")
         return app.state.jobs.cancel(job_id)
 
+    # 列出指定视频的历史问答及其回答、引用和诊断信息。
     @app.get("/api/videos/{video_id}/queries")
     def list_queries(video_id: str):
         require_video(video_id)
-        return {"items": app.state.repository.list_queries(video_id)}
+        return {"items": [query_response(query) for query in app.state.repository.list_queries(video_id)]}
 
+    # 提交一个视频问题并异步启动因果问答任务。
     @app.post("/api/videos/{video_id}/queries", status_code=202)
     def create_query(video_id: str, payload: QuestionRequest):
-        require_video(video_id)
-        query = app.state.repository.create_query(video_id=video_id, question=payload.question)
+        video = require_video(video_id)
+        if video.get("status") != "ready":
+            raise ApiError(409, "index_not_ready", "Video analysis must be ready before asking a question.")
+        try:
+            query = app.state.repository.create_query(video_id=video_id, question=payload.question)
+        except KeyError:
+            require_video(video_id)
+            raise
         app.state.jobs.submit_query(query["id"])
-        return query
+        return query_response(query)
 
+    # 获取单个问答请求的当前状态、回答、引用和失败信息。
     @app.get("/api/queries/{query_id}")
     def get_query(query_id: str):
         query = app.state.repository.get_query(query_id)
         if query is None:
             raise ApiError(404, "query_not_found", "Query not found.")
-        return query
+        return query_response(query)
 
+    # 获取单个问答请求的执行轨迹和工具调用账本，用于诊断与审计。
     @app.get("/api/queries/{query_id}/trace")
     def get_query_trace(query_id: str):
         query = app.state.repository.get_query(query_id)
@@ -626,6 +774,7 @@ def create_app(settings, repository=None, jobs=None, objects=None, *, media=None
     if static.is_dir():
         app.mount("/static", StaticFiles(directory=static), name="static")
 
+    # 返回视频工作区前端页面。
     @app.get("/")
     def index():
         if not (static / "index.html").is_file():

@@ -19,7 +19,7 @@ from xihevideo_causal_qa.runtime.errors import ContractError, ErrorCode
 from xihevideo_causal_qa.services.revision_contracts import ProcessingPolicySnapshot
 
 
-CURVESTREAM_VERSION = "curvestream-v1"
+CURVESTREAM_VERSION = "curvestream-v2"
 
 
 def curvestream_profile_hash(snapshot: ProcessingPolicySnapshot) -> str:

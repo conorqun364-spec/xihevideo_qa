@@ -6,8 +6,8 @@
   <meta name="color-scheme" content="light">
   <title>羲和 · 视频工作区</title>
   <link rel="icon" type="image/svg+xml" href="/static/vendor/film.svg">
-  <link rel="stylesheet" href="/static/styles.css">
-  <script type="module" src="/static/app.js"></script>
+  <link rel="stylesheet" href="/static/styles.css?v=20261108-delete">
+  <script type="module" src="/static/app.js?v=20261108-delete"></script>
 </head>
 <body>
   <a class="skip-link" href="#workspace">跳至工作区</a>
@@ -33,7 +33,7 @@
     </aside>
 
     <main id="workspace" class="workspace pane" tabindex="-1">
-      <div class="workspace-heading"><div class="video-heading"><span class="eyebrow">当前视频</span><h1 id="video-title">尚未选择视频</h1><p id="video-metadata" class="muted">--:--</p></div><button id="analyze" class="button secondary" disabled><i class="icon" data-icon="play"></i><span>开始分析</span></button></div>
+      <div class="workspace-heading"><div class="video-heading"><span class="eyebrow">当前视频</span><h1 id="video-title">尚未选择视频</h1><p id="video-metadata" class="muted">--:--</p></div><div class="workspace-actions"><button id="delete-video" class="button danger-outline" disabled title="删除当前视频"><span>删除视频</span></button><button id="analyze" class="button secondary" disabled><i class="icon" data-icon="play"></i><span>开始分析</span></button></div></div>
       <div id="detail-error" class="inline-error" role="status" hidden></div>
       <section class="player-section" aria-label="视频播放器">
         <div id="player-stage" class="player-stage empty-stage">
@@ -67,6 +67,7 @@
   <dialog id="login-dialog" aria-labelledby="login-title"><form id="login-form"><div class="dialog-heading"><h2 id="login-title">登录工作区</h2><button id="login-close" type="button" class="icon-button" aria-label="关闭登录" title="关闭"><i class="icon" data-icon="x"></i></button></div><div class="dialog-body"><label class="field-label" for="token">访问令牌</label><input id="token" type="password" autocomplete="current-password" required><p id="login-error" class="error-text" role="alert" hidden></p></div><div class="dialog-footer"><button id="login-submit" type="submit" class="button primary"><i class="icon" data-icon="log-in"></i><span>登录</span></button></div></form></dialog>
 
   <dialog id="provider-dialog" aria-labelledby="provider-title"><div class="dialog-heading"><h2 id="provider-title">服务状态</h2><button id="provider-close" type="button" class="icon-button" aria-label="关闭服务状态" title="关闭"><i class="icon" data-icon="x"></i></button></div><div class="dialog-body"><div id="provider-list"></div><dl id="system-status" class="system-status"></dl></div></dialog>
+  <dialog id="delete-dialog" aria-labelledby="delete-title" aria-describedby="delete-description"><form id="delete-form"><div class="dialog-heading"><h2 id="delete-title">删除视频</h2><button id="delete-close" type="button" class="icon-button" aria-label="关闭删除确认"><i class="icon" data-icon="x"></i></button></div><div class="dialog-body"><p>确定从工作区删除 <strong id="delete-video-name"></strong>？</p><p id="delete-description" class="muted">删除后，该视频及其证据、问答和任务记录将不再显示，也不能通过原链接访问。原始文件和审计数据仍保留，本操作不会释放磁盘空间。</p><p id="delete-error" class="error-text" role="alert" hidden></p></div><div class="dialog-footer"><button id="delete-cancel" type="button" class="button secondary" autofocus>取消</button><button id="delete-confirm" type="submit" class="button danger">确认删除</button></div></form></dialog>
   <div id="toast" class="toast" role="status" hidden></div>
   <noscript><p class="noscript">此工作区需要启用 JavaScript。</p></noscript>
 </body>

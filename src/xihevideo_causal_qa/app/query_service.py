@@ -3,12 +3,17 @@ from __future__ import annotations
 
 import hashlib
 import json
-from contextlib import closing
+import re
+from contextlib import closing, nullcontext
+from copy import copy
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
 from xihevideo_causal_qa.contracts import canonical_json, create_phase0_authority_root
 from xihevideo_causal_qa.query.query_snapshot import QueryConfig
+from xihevideo_causal_qa.query.intent_router import QuestionKind, asks_first_occurrence, classify_question_kind
+from xihevideo_causal_qa.query.causal.candidate_ranking import QualifiedCandidateSet, rank_localization
 from xihevideo_causal_qa.query.workflow import QueryPorts
 from xihevideo_causal_qa.retrieval.contracts import AdaptiveCandidatePolicy
 from xihevideo_causal_qa.retrieval.encoders import EncoderContract
@@ -29,7 +34,7 @@ from xihevideo_causal_qa.storage.artifact_contracts import ArtifactRef
 from xihevideo_causal_qa.storage.occurrence_repository import OccurrenceRepository
 from xihevideo_causal_qa.tools.causal.adapters.action_adapter import ActionLocalizationAdapter
 from xihevideo_causal_qa.tools.causal.composition import CausalToolComposition
-from xihevideo_causal_qa.tools.causal.contracts import TrustedQueryContext
+from xihevideo_causal_qa.tools.causal.contracts import LocalizationRequest, TrustedQueryContext
 from xihevideo_causal_qa.tools.causal.embedding_facade import EmbeddingFacade
 from xihevideo_causal_qa.tools.causal.facade_executor import CausalFacadeExecutor
 from xihevideo_causal_qa.tools.causal.localization_facade import LocalizationFacade
@@ -38,10 +43,18 @@ from xihevideo_causal_qa.tools.causal.verification_facade import VerificationFac
 from xihevideo_causal_qa.tools.registry import ToolHealth, ToolUseContext, assemble_causal_tool_pool
 
 from .indexing import build_index_runtime
+from .answer_generation import ModelAnswerGenerator
+from .query_outcomes import project_outcome, failure_code
+from .telemetry import QueryTelemetry, CURRENT_TELEMETRY, read_telemetry
 from .query_providers import (
     ApplicationEvidenceFacade, GuardedModels, ModelProposalAdapter,
-    QueryCancellation, QueryEvidenceProviders, StoredEvidence,
+    QueryCancellation, QueryEvidenceProviders, StoredEvidence, audio_question,
 )
+from .query_refinement import MAX_WINDOW_MS, prepare_refinement
+from .model_request_context import model_request_scope
+from .query_verification_batches import VerificationBatchRunner
+from .query_candidate_planning import plan_candidates
+from .query_localization import ApplicationLocalizationFacade
 
 
 def _json(value):
@@ -49,6 +62,41 @@ def _json(value):
 
 
 _MANIFEST_ID = 'application-evidence-manifest-v1'
+
+
+def _optimization_eligible(settings, question):
+    """Use one gate for fast-path work and its shorter model/runtime budgets."""
+    return (settings.query_optimization_enabled
+            and classify_question_kind(question) in (QuestionKind.GENERAL, QuestionKind.TEMPORAL_LOCALIZATION)
+            and not asks_first_occurrence(question)
+            and not re.search(r'\ball\b|\bevery\b|所有|全部|每次|每一', question, re.I))
+
+
+def _measure(name):
+    telemetry = CURRENT_TELEMETRY.get()
+    return telemetry.measure(name) if telemetry else nullcontext()
+
+
+def _progress(stage):
+    telemetry = CURRENT_TELEMETRY.get()
+    if telemetry:
+        telemetry.stage(stage)
+
+
+class _MeasuredObjects:
+    def __init__(self, objects):
+        self.objects = objects
+
+    def __getattr__(self, name):
+        return getattr(self.objects, name)
+
+    def read(self, *args, **kwargs):
+        with _measure('objects.read'):
+            return self.objects.read(*args, **kwargs)
+
+    def put(self, *args, **kwargs):
+        with _measure('objects.write'):
+            return self.objects.put(*args, **kwargs)
 
 
 def _saved_failure(query):
@@ -69,12 +117,73 @@ class _BoundInvoker:
         return self.executor.invoke(request)
 
 
+class _LazyEmbeddingFacade:
+    """Keep index I/O inside an actual retrieval tool invocation."""
+
+    def __init__(self, factory, policy):
+        self.factory, self.policy = factory, policy
+        self.delegate = None
+        self.pending_seeds = []
+
+    def _get(self):
+        if self.delegate is None:
+            self.delegate = self.factory(self.policy)
+            for seeds, context in self.pending_seeds:
+                self.delegate.register_seeds(seeds, context)
+            self.pending_seeds.clear()
+        return self.delegate
+
+    def register_seeds(self, seeds, context):
+        if self.delegate is None:
+            self.pending_seeds.append((tuple(seeds), context))
+        else:
+            self.delegate.register_seeds(seeds, context)
+
+    def result_for(self, request_id):
+        return self._get().result_for(request_id)
+
+    def search_video_embeddings(self, request, context):
+        return self._get().search_video_embeddings(request, context)
+
+    def expand_similar_occurrences(self, request, context):
+        return self._get().expand_similar_occurrences(request, context)
+
+
 class QueryService:
     def __init__(self, settings, repository, objects, models):
         self.settings = settings
         self.repository = repository
-        self.objects = objects
+        self.objects = _MeasuredObjects(objects)
         self.models = models
+        self.verification_batches = VerificationBatchRunner(
+            max_candidates=getattr(settings, 'query_verification_batch_size', 4),
+            concurrency=getattr(settings, 'query_verification_concurrency', 2))
+
+    def present(self, query):
+        directory = self.repository.database_path.parent / 'query-metrics'
+        if query.get('status') == 'unresolved' and query.get('run_id'):
+            try:
+                with closing(self.repository.connection()) as connection:
+                    run = SQLiteRuntimeRepository(connection).get_run(query['run_id'])
+                    snapshot = connection.execute('SELECT snapshot_json FROM causal_query_snapshots WHERE run_id=?',
+                                                  (run.run_id,)).fetchone()
+                    if run.request_id != query['id'] or snapshot is None:
+                        raise ValueError('query outcome belongs to another request')
+                    scope = ScopeContext(**json.loads(snapshot[0])['scope'])
+                    if scope.video_id != query['video_id']:
+                        raise ValueError('query outcome belongs to another video')
+                    answers = QueryRepository(connection).list_records(run.run_id, 'answer')
+                    if answers:
+                        envelope = answers[-1]
+                        receipt = envelope['sufficiency_receipt']
+                        if envelope['run_id'] != run.run_id or receipt['run_id'] != run.run_id:
+                            raise ValueError('query outcome receipt belongs to another run')
+                        validate_revision_scope(scope, ScopeContext(**envelope['scope']))
+                        validate_revision_scope(scope, ScopeContext(**receipt['scope']))
+                        query = {**query, 'final_reason_code': receipt['reason_code']}
+            except (KeyError, TypeError, ValueError, OSError, ContractError):
+                query = {**query, 'error': 'replay_incomplete'}
+        return project_outcome(query, read_telemetry(directory, query['id']))
 
     def _stores(self, connection):
         media = MediaRepository(connection, storage_checksum_reader=lambda key:
@@ -83,6 +192,23 @@ class QueryService:
 
     def answer(self, query_id, cancel_event):
         """Return a JSON-compatible result for JobManager; preserve core trace."""
+        query = self.repository.get_query(query_id)
+        if query is None:
+            raise KeyError(query_id)
+        if query.get('status') not in {'pending', 'running'}:
+            return self._answer_saved(query_id, cancel_event)
+        active = CURRENT_TELEMETRY.get()
+        if active is not None and active.query_id == query_id:
+            active.stage('preparing')
+            return self._answer_saved(query_id, cancel_event)
+        directory = self.repository.database_path.parent / 'query-metrics'
+        with QueryTelemetry(query_id, directory, admitted_at=query['created_at']) as telemetry:
+            telemetry.stage('preparing')
+            result = self._answer_saved(query_id, cancel_event)
+            telemetry.stage(result.get('status', 'failed'))
+            return result
+
+    def _answer_saved(self, query_id, cancel_event):
         query = self.repository.get_query(query_id)
         if query is None:
             raise KeyError(query_id)
@@ -95,13 +221,26 @@ class QueryService:
                 history = self.history(query_id)
                 if history['complete'] and history['envelope']:
                     envelope = history['envelope']
-                    return dict(status='unresolved' if envelope['answer_status'] == 'unresolved' else 'succeeded',
+                    result = dict(status='unresolved' if envelope['answer_status'] == 'unresolved' else 'succeeded',
                         answer=envelope.get('answer_text', ''), answer_status=envelope['answer_status'],
                         citations=history['citations'], gaps=list(envelope.get('gaps', ())),
                         run_id=query['run_id'], envelope=envelope)
+                    code = failure_code(result)
+                    if code:
+                        result.update(status='failed', error=code, citations=[])
+                    return result
                 return dict(status='failed', answer='', answer_status='unresolved', citations=[],
                             gaps=['replay_incomplete'], run_id=query['run_id'], envelope={}, error='replay_incomplete')
-            return self._answer(query, cancellation)
+            optimized = _optimization_eligible(self.settings, query['question'])
+            deadline = (datetime.now(timezone.utc) + timedelta(seconds=self.settings.query_timeout_seconds)
+                        if optimized else None)
+            if optimized:
+                cancellation.deadline = deadline
+            with _measure('query.total'), model_request_scope(
+                    deadline=deadline,
+                    cancellation=cancel_event,
+                    timeout_seconds=self.settings.query_model_timeout_seconds if optimized else None):
+                return self._answer(query, cancellation)
         except ContractError as exc:
             status = 'unresolved' if exc.code in {ErrorCode.INDEX_NOT_READY, ErrorCode.CANCELLED,
                                                  ErrorCode.CANDIDATE_UNVERIFIED, ErrorCode.CAUSAL_EVIDENCE_INCOMPLETE} else 'failed'
@@ -130,6 +269,7 @@ class QueryService:
         if not generation or not base:
             raise ContractError(ErrorCode.INDEX_NOT_READY, 'video has no frozen index identity')
         models = GuardedModels(self.models, cancellation)
+        optimized = _optimization_eligible(self.settings, query['question'])
         run = None
         runtime = None
         with closing(self.repository.connection()) as connection:
@@ -141,12 +281,16 @@ class QueryService:
             if (revision.storage_key != video['storage_key'] or revision.duration_ms != video['duration_ms']):
                 raise ContractError(ErrorCode.REVISION_MISMATCH, 'video differs from its source revision')
             ready = video.get('status') == 'ready'
-            rows = self.repository.list_evidence(video['id'])
-            evidence = StoredEvidence(connection, artifacts, rows, scope, revision.duration_ms, cancellation)
+            _progress('loading_evidence')
+            with _measure('query.evidence'):
+                rows = self.repository.list_evidence(video['id'])
+                evidence = StoredEvidence(connection, artifacts, rows, scope, revision.duration_ms, cancellation)
             index_ready = self._index_ready(connection, scope, generation, base, contract)
             config = QueryConfig(progressive_causal_qa_enabled=True, embedding_enabled=True,
                 phase3c_ready=ready and bool(evidence.rows), phase3d_ready=ready and index_ready,
-                boundary_refinement_enabled=False, media_enrichment_enabled=False)
+                boundary_refinement_enabled=False, media_enrichment_enabled=False,
+                retrieval_first_enabled=optimized, verification_batches_enabled=optimized,
+                verification_batch_size=self.verification_batches.max_candidates)
             # Explicit application-local QA opt-in, scoped to this video's tenant.
             # Production FeatureFlags/RolloutPolicy defaults remain disabled.
             rollout = RolloutPolicy('application-local-qa-v1', FeatureFlags(
@@ -157,7 +301,8 @@ class QueryService:
                 runtime_enabled=True, query_config=config, rollout_policy_provider=lambda: rollout, max_retries=0)
             tools = tuple(spec.canonical_name for spec in CAUSAL_TOOL_SPECS
                           if spec.canonical_name != 'check_causal_sufficiency')
-            timeout = max(30, min(900, int(self.settings.timeout * 4)))
+            timeout = (int(self.settings.query_timeout_seconds) if optimized else
+                       max(30, min(900, int(self.settings.timeout * 4))))
             try:
                 cancellation.guard_new_work()
                 run = agent.start_run(request_id=query['id'], idempotency_key=f'application-query:{query["id"]}',
@@ -166,12 +311,15 @@ class QueryService:
                     media_fingerprint=revision.revision.media_fingerprint,
                     base_index_revision=base, index_generations=(generation,), allowed_tools=tools,
                     main_model_id=self.settings.agent_model or self.settings.vlm_model,
-                    deadline=datetime.now(timezone.utc) + timedelta(seconds=timeout),
+                    deadline=cancellation.deadline or datetime.now(timezone.utc) + timedelta(seconds=timeout),
                     budget={'wall_time_ms': timeout * 1000})
                 self.repository.update_query(query['id'], run_id=run.run_id)
                 engine = agent.query_engine(run.run_id)
                 cancellation.run_id = run.run_id
                 cancellation.deadline = engine.snapshot.deadline
+                _progress('preparing_evidence')
+                with _measure('query.manifest'):
+                    evidence.manifest(artifacts, scope, run.run_id)
                 root = create_phase0_authority_root(root_id=f'application-query:{run.run_id}',
                                                      provenance=('application:query-root:v1',))
                 obs = root.create_localization_observation_authority(engine.snapshot,
@@ -180,30 +328,99 @@ class QueryService:
                     authority_id=f'application-seed:{run.run_id}', provenance=('application:localization:v1',))
                 embedding = None
                 if config.phase3c_ready and config.phase3d_ready:
-                    cancellation.guard_new_work()
-                    runtime, actual_contract = build_index_runtime(connection, self.objects, models, self.settings,
-                                                                   root=root, contract=contract)
-                    cancellation.guard_new_work()
-                    if actual_contract != contract or runtime.root is not root:
-                        raise ContractError(ErrorCode.RETRIEVAL_CONTRACT_MISMATCH, 'query index binding changed')
-                    retrieval = runtime.for_snapshot(engine.snapshot, seed_authority=seeds)
-                    embedding = EmbeddingFacade(retrieval, AdaptiveCandidatePolicy(
+                    def bind_embedding(policy):
+                        nonlocal runtime
+                        cancellation.guard_new_work()
+                        _progress('connecting_index')
+                        try:
+                            with _measure('query.index'):
+                                runtime, actual_contract = build_index_runtime(connection, self.objects, models, self.settings,
+                                                                               root=root, contract=contract)
+                                cancellation.guard_new_work()
+                                if actual_contract != contract or runtime.root is not root:
+                                    raise ContractError(ErrorCode.RETRIEVAL_CONTRACT_MISMATCH, 'query index binding changed')
+                                retrieval = runtime.for_snapshot(engine.snapshot, seed_authority=seeds)
+                            cancellation.guard_new_work()
+                            return EmbeddingFacade(retrieval, policy)
+                        except BaseException:
+                            failed_runtime, runtime = runtime, None
+                            if failed_runtime is not None:
+                                try:
+                                    close = getattr(failed_runtime.store.client, 'close', None)
+                                    if callable(close):
+                                        close()
+                                except Exception:
+                                    pass
+                            raise
+                    embedding = _LazyEmbeddingFacade(bind_embedding, AdaptiveCandidatePolicy(
                         engine.snapshot.adaptive_candidate_policy_id, .6, .85, 8, 32, 2, 16, 8, .25))
-                providers = QueryEvidenceProviders(evidence, models, contract, cancellation)
+                refinement = prepare_refinement(evidence, self.settings, self.objects, artifacts,
+                    scope, revision, query['id'], models, cancellation)
+                if audio_question(query['question']):
+                    _progress('refining_evidence')
+                    with _measure('query.refinement'):
+                        refinement.prepare(query['question'])
+                elif (classify_question_kind(query['question']) is QuestionKind.TEMPORAL_LOCALIZATION and
+                      callable(getattr(refinement, 'prepare_temporal', None))):
+                    _progress('refining_evidence')
+                    with _measure('query.refinement'):
+                        refinement.prepare_temporal(query['question'])
+                providers = QueryEvidenceProviders(evidence, models, contract, cancellation, refinement=refinement,
+                    verification_batches=self.verification_batches if optimized else None)
                 evidence_facade = ApplicationEvidenceFacade(providers)
+                adapters = (ActionLocalizationAdapter('application:descriptions:v1', providers.locate),)
+                localization = (ApplicationLocalizationFacade(adapters, providers=providers) if optimized else
+                                LocalizationFacade(adapters))
                 composition = CausalToolComposition.create(
-                    localization_facade=LocalizationFacade((ActionLocalizationAdapter('application:descriptions:v1', providers.locate),)),
-                    verification_facade=VerificationFacade(verification_providers=(providers.verify,), boundary_provider=providers.boundary),
+                    localization_facade=localization,
+                    verification_facade=VerificationFacade(verification_providers=(providers.verify,), boundary_provider=providers.boundary,
+                        batch_provider=providers.verify_many if optimized else None),
                     evidence_facade=evidence_facade, embedding_facade=embedding)
                 pool = self._pool(composition, tools, index_ready=embedding is not None, ttl_seconds=timeout + 30)
                 context = TrustedQueryContext(engine.snapshot, root, obs, seeds, frozenset(tools),
                     frozenset({'action'}), dict(pool.provider_versions), datetime.now(timezone.utc))
                 invoker.executor = CausalFacadeExecutor(pool=pool, trusted_context=context)
-                manifest = evidence.manifest(artifacts, scope, run.run_id)
-                envelope = agent.run_query(run.run_id, context, ports=QueryPorts(
-                    embedding_facade=embedding, evidence_facade=evidence_facade,
-                    model=ModelProposalAdapter(models), candidate_sink=providers.candidate_sink,
-                    cancellation_token=cancellation, evidence_gaps=metadata.get('gaps', ())))
+                def refine_candidates(failed, trusted):
+                    before = set(evidence.rows)
+                    span = failed[0].span if failed and revision.duration_ms > MAX_WINDOW_MS else None
+                    with _measure('query.refinement'):
+                        refinement.prepare(query['question'], span=span)
+                        added = copy(evidence)
+                        added.rows = {key: row for key, row in evidence.rows.items() if key not in before}
+                        if not added.rows:
+                            return QualifiedCandidateSet((), (), 0, tuple(refinement.gaps))
+                        locator = QueryEvidenceProviders(added, models, contract, cancellation)
+                        facade = LocalizationFacade((ActionLocalizationAdapter(
+                            'application:query-refinement:v1', locator.locate),))
+                        observation = facade.locate_video_candidates(LocalizationRequest(
+                            f'{run.run_id}:refinement', ('action',)), trusted).to_observation()
+                        QueryRepository(connection).put(run.run_id, 'overlay', 'query-refinement-localization', observation)
+                        cancellation.guard_new_work()
+                        ranked = rank_localization(observation, trusted)
+                        # The localization facade uses provider gap codes, while
+                        # the workflow's terminal decision expects runtime codes.
+                        failures = {'contract_invalid': 'observation_invalid', 'timeout': 'deadline_exceeded'}
+                        gaps = tuple(failures.get(gap, gap) for gap in ranked.gaps)
+                        return replace(ranked, gaps=tuple(dict.fromkeys((*gaps, *refinement.gaps))))
+
+                use_refinement = (not audio_question(query['question']) and
+                    classify_question_kind(engine.snapshot) is not QuestionKind.GENERAL)
+                video_gaps = metadata.get('gaps', ())
+                if getattr(refinement, 'temporal_complete', False):
+                    video_gaps = tuple(gap for gap in video_gaps if gap != 'bounded_frame_sampling')
+                with _measure('query.workflow'):
+                    envelope = agent.run_query(run.run_id, context, ports=QueryPorts(
+                        embedding_facade=embedding, evidence_facade=evidence_facade,
+                        model=ModelProposalAdapter(models), candidate_sink=providers.candidate_sink,
+                        cancellation_token=cancellation, evidence_gaps=(*video_gaps, *refinement.gaps),
+                        deterministic_actions=True, progress=_progress,
+                        answer_generator=ModelAnswerGenerator(models, evidence, QueryRepository(connection), run.run_id),
+                        plan_candidates=(lambda candidates, trusted: plan_candidates(
+                            candidates, trusted, evidence, limit=config.verification_limit)) if optimized else None,
+                        refine_candidates=refine_candidates if use_refinement else None))
+                _progress('preparing_evidence')
+                with _measure('query.manifest'):
+                    manifest = evidence.manifest(artifacts, scope, run.run_id)
                 QueryRepository(connection).put(run.run_id, 'overlay', _MANIFEST_ID, manifest)
                 # Never pair a cancelled application result with a successful
                 # answer envelope when cancellation wins the final return race.
@@ -288,9 +505,13 @@ class QueryService:
                     for name in ('relation', 'causal_level'):
                         if name in claim and name not in merged:
                             merged[name] = claim[name]
-        return dict(status='unresolved' if status == 'unresolved' else 'succeeded',
+        result = dict(status='unresolved' if status == 'unresolved' else 'succeeded',
                     answer=envelope.get('answer_text', ''), answer_status=status, citations=list(citations.values()),
                     gaps=list(envelope.get('gaps', ())), run_id=run_id, envelope=envelope)
+        code = failure_code(result)
+        if code:
+            result.update(status='failed', error=code, answer_status='failed', citations=[])
+        return result
 
     def _persist(self, query_id, result):
         # Managed work has exactly one publisher: JobManager.finish_job().

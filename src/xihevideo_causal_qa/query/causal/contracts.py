@@ -19,7 +19,7 @@ from xihevideo_causal_qa.services.revision_contracts import (
 )
 
 
-CAUSAL_SCHEMA_VERSION = "2.1.0"
+CAUSAL_SCHEMA_VERSION = "2.2.0"
 
 
 def _require_text(name: str, value: str) -> None:
@@ -68,6 +68,7 @@ CANONICAL_TOOL_ALIASES: Mapping[str, str] = MappingProxyType(
         "search_video_embeddings": "search_video_embeddings",
         "expand_similar_occurrences": "expand_similar_occurrences",
         "verify_video_candidate": "verify_video_candidate",
+        "verify_video_candidates": "verify_video_candidates",
         "verify_candidate": "verify_video_candidate",
         "refine_span_boundary": "refine_span_boundary",
         "retrieve_causal_evidence": "retrieve_causal_evidence",
@@ -113,6 +114,9 @@ class CausalPhase(str, Enum):
 _TRANSITIONS: dict[tuple[CausalPhase, str], CausalPhase] = {
     (CausalPhase.INTENT_READY, "localization_planning"): CausalPhase.LOCALIZATION_PLANNING,
     (CausalPhase.LOCALIZATION_PLANNING, "anchor_localize"): CausalPhase.ANCHOR_LOCALIZE,
+    (CausalPhase.LOCALIZATION_PLANNING, "retrieval_first"): CausalPhase.EMBEDDING_DECISION,
+    (CausalPhase.EMBEDDING_DECISION, "localization_fallback"): CausalPhase.ANCHOR_LOCALIZE,
+    (CausalPhase.ANCHOR_CONFIRM, "localization_fallback"): CausalPhase.ANCHOR_LOCALIZE,
     (CausalPhase.ANCHOR_LOCALIZE, "anchor_rank"): CausalPhase.ANCHOR_RANK,
     (CausalPhase.ANCHOR_RANK, "embedding_decision"): CausalPhase.EMBEDDING_DECISION,
     (CausalPhase.ANCHOR_RANK, "query_only_fallback"): CausalPhase.QUERY_ONLY_FALLBACK,

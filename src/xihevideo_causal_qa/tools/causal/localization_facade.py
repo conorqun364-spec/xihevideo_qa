@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from typing import Iterable
 
 from xihevideo_causal_qa.contracts import sha256_digest
@@ -76,7 +77,7 @@ class LocalizationFacade:
         if selected:
             with ThreadPoolExecutor(max_workers=len(selected)) as executor:
                 futures = {
-                    executor.submit(adapter.locate, request, context): adapter
+                    executor.submit(copy_context().run, adapter.locate, request, context): adapter
                     for adapter in selected
                 }
                 for future in as_completed(futures):

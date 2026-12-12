@@ -1,0 +1,78 @@
+{
+  "id": "ac1f1982760045f5833d12590de89db8",
+  "video_id": "acf345dfc3c84f99b00168260327e926",
+  "status": "completed",
+  "stage": "completed",
+  "diagnostics": {
+    "stage": "completed",
+    "elapsed_ms": 36835.901,
+    "stages": [
+      {
+        "name": "db.execute",
+        "total_ms": 1435.0,
+        "count": 13648
+      },
+      {
+        "name": "db.commit",
+        "total_ms": 671.0,
+        "count": 1282
+      },
+      {
+        "name": "ingestion.total",
+        "total_ms": 36719.0,
+        "count": 1
+      },
+      {
+        "name": "ingestion.preparation",
+        "total_ms": 1141.0,
+        "count": 1
+      },
+      {
+        "name": "media.process",
+        "total_ms": 3234.0,
+        "count": 4
+      },
+      {
+        "name": "ingestion.waiting_resources",
+        "total_ms": 1094.0,
+        "count": 5
+      },
+      {
+        "name": "ingestion.preprocessing",
+        "total_ms": 2297.0,
+        "count": 1
+      },
+      {
+        "name": "ingestion.captions",
+        "total_ms": 27250.0,
+        "count": 1
+      },
+      {
+        "name": "model.vlm",
+        "total_ms": 49641.0,
+        "count": 5
+      },
+      {
+        "name": "ingestion.transcription",
+        "total_ms": 3000.0,
+        "count": 1
+      },
+      {
+        "name": "model.asr",
+        "total_ms": 1515.0,
+        "count": 1
+      },
+      {
+        "name": "ingestion.indexing",
+        "total_ms": 1735.0,
+        "count": 1
+      },
+      {
+        "name": "model.embedding",
+        "total_ms": 656.0,
+        "count": 2
+      }
+    ],
+    "complete": true
+  }
+}

@@ -1,0 +1,642 @@
+{
+  "video_id": "3f8c54e8ff574a5c8beb5e3a75838a6d",
+  "results": [
+    {
+      "name": "detect_objects",
+      "status": "succeeded",
+      "elapsed_ms": 2562.0,
+      "artifact_id": "artifact-82d5cd033aa2d5e7546704ec",
+      "inference_models": [
+        "Qwen3.8-27B-FP8"
+      ],
+      "replay_verified": true,
+      "data": {
+        "detection_id": "detection_81b2e4d90248",
+        "objects": [],
+        "detections_count": 0,
+        "tracks": [],
+        "frames_scanned": 1,
+        "batches": 1,
+        "batch_size": 4,
+        "class_timeline": {},
+        "provider_status": "remote_model",
+        "warnings": [],
+        "confidence": 0.0
+      }
+    },
+    {
+      "name": "extract_vehicle_features",
+      "status": "succeeded",
+      "elapsed_ms": 5453.0,
+      "artifact_id": "artifact-2f8967ff34aac25a5e8e331f",
+      "inference_models": [
+        "Qwen3.8-27B-FP8"
+      ],
+      "replay_verified": true,
+      "data": {
+        "frames": [
+          {
+            "vehicle_feature_id": "vehicle_feature_be42c1fe7057",
+            "embedding": [],
+            "embedding_dim": 0,
+            "confidence": 0.0,
+            "provider_status": "remote_model",
+            "frame_id": "evidence-5652548aa13613c84430c1f4",
+            "timestamp_ms": 4000
+          }
+        ],
+        "provider_status": "remote_model"
+      }
+    },
+    {
+      "name": "recognize_plate",
+      "status": "failed",
+      "error_code": "model_tool_provider_failed",
+      "http_status": 502,
+      "elapsed_ms": 156.0
+    },
+    {
+      "name": "classify_sensitive_content",
+      "status": "succeeded",
+      "elapsed_ms": 2235.0,
+      "artifact_id": "artifact-034d63c2462ae85320fdb025",
+      "inference_models": [
+        "Qwen3.8-27B-FP8"
+      ],
+      "replay_verified": true,
+      "data": {
+        "frames": [
+          {
+            "sensitive_result_id": "sensitive_08786afba7eb",
+            "label": "normal",
+            "is_sensitive": false,
+            "categories": [
+              {
+                "label": "normal",
+                "confidence": 0.99
+              }
+            ],
+            "confidence": 0.99,
+            "provider_status": "remote_model",
+            "frame_id": "evidence-5652548aa13613c84430c1f4",
+            "timestamp_ms": 4000
+          }
+        ],
+        "provider_status": "remote_model"
+      }
+    },
+    {
+      "name": "detect_faces",
+      "status": "succeeded",
+      "elapsed_ms": 2672.0,
+      "artifact_id": "artifact-6db270f317431fb69eaf02b8",
+      "inference_models": [
+        "Qwen3.8-27B-FP8"
+      ],
+      "replay_verified": true,
+      "data": {
+        "frames": [
+          {
+            "face_detection_id": "face_9df8cdd8d585",
+            "faces": [],
+            "faces_count": 0,
+            "confidence": 0.0,
+            "provider_status": "remote_model",
+            "frame_id": "evidence-5652548aa13613c84430c1f4",
+            "timestamp_ms": 4000
+          }
+        ],
+        "provider_status": "remote_model"
+      }
+    },
+    {
+      "name": "detect_traffic_accident",
+      "status": "succeeded",
+      "elapsed_ms": 2281.0,
+      "artifact_id": "artifact-9880ee99a35b1008287baf5e",
+      "inference_models": [
+        "Qwen3.8-27B-FP8"
+      ],
+      "replay_verified": true,
+      "data": {
+        "frames": [
+          {
+            "traffic_accident_result_id": "traffic_accident_46bdf6e3dc6c",
+            "accidents": [],
+            "accidents_count": 0,
+            "confidence": 0.0,
+            "provider_status": "remote_model",
+            "frame_id": "evidence-5652548aa13613c84430c1f4",
+            "timestamp_ms": 4000
+          }
+        ],
+        "provider_status": "remote_model"
+      }
+    },
+    {
+      "name": "recognize_ocr",
+      "status": "failed",
+      "error_code": "model_tool_provider_failed",
+      "http_status": 502,
+      "elapsed_ms": 234.0
+    },
+    {
+      "name": "track_objects",
+      "status": "succeeded",
+      "elapsed_ms": 2625.0,
+      "artifact_id": "artifact-a28ace7805b6c2de396bc61a",
+      "inference_models": [
+        "Qwen3.8-27B-FP8"
+      ],
+      "replay_verified": true,
+      "data": {
+        "track_result_id": "track_1c88e3823436",
+        "tracks": [],
+        "provider_status": "remote_model",
+        "confidence": 0.0
+      }
+    },
+    {
+      "name": "recognize_video_actions",
+      "status": "succeeded",
+      "elapsed_ms": 17375.0,
+      "artifact_id": "artifact-4e26def578af1c445607cc4e",
+      "inference_models": [
+        "slow-r50-ava-v2.2"
+      ],
+      "replay_verified": true,
+      "data": {
+        "backend": "slow_r50_ava",
+        "model_id": "slow-r50-ava-v2.2",
+        "model_version": "30520afe4526",
+        "result_scope": "person_action_temporal_segments",
+        "localization_supported": true,
+        "actions": [],
+        "candidate_segments": [],
+        "detections": [],
+        "top_predictions": [],
+        "evidence_frames": [],
+        "processed_frames": 12,
+        "image_count": 3,
+        "window_count": 3,
+        "frame_source": "source_video",
+        "saved_frame_window_count": 0,
+        "video_fallback_window_count": 3,
+        "confidence": 0.0,
+        "warnings": [
+          "no person detections were available for AVA action inference"
+        ],
+        "status": "succeeded",
+        "provider_status": "local_slow_r50_ava",
+        "target_supported": true,
+        "target_labels": [
+          "walk"
+        ],
+        "supported_actions": [
+          {
+            "action_id": 1,
+            "label": "bend/bow (at the waist)"
+          },
+          {
+            "action_id": 3,
+            "label": "crouch/kneel"
+          },
+          {
+            "action_id": 4,
+            "label": "dance"
+          },
+          {
+            "action_id": 5,
+            "label": "fall down"
+          },
+          {
+            "action_id": 6,
+            "label": "get up"
+          },
+          {
+            "action_id": 7,
+            "label": "jump/leap"
+          },
+          {
+            "action_id": 8,
+            "label": "lie/sleep"
+          },
+          {
+            "action_id": 9,
+            "label": "martial art"
+          },
+          {
+            "action_id": 10,
+            "label": "run/jog"
+          },
+          {
+            "action_id": 11,
+            "label": "sit"
+          },
+          {
+            "action_id": 12,
+            "label": "stand"
+          },
+          {
+            "action_id": 13,
+            "label": "swim"
+          },
+          {
+            "action_id": 14,
+            "label": "walk"
+          },
+          {
+            "action_id": 15,
+            "label": "answer phone"
+          },
+          {
+            "action_id": 17,
+            "label": "carry/hold (an object)"
+          },
+          {
+            "action_id": 20,
+            "label": "climb (e.g., a mountain)"
+          },
+          {
+            "action_id": 22,
+            "label": "close (e.g., a door, a box)"
+          },
+          {
+            "action_id": 24,
+            "label": "cut"
+          },
+          {
+            "action_id": 26,
+            "label": "dress/put on clothing"
+          },
+          {
+            "action_id": 27,
+            "label": "drink"
+          },
+          {
+            "action_id": 28,
+            "label": "drive (e.g., a car, a truck)"
+          },
+          {
+            "action_id": 29,
+            "label": "eat"
+          },
+          {
+            "action_id": 30,
+            "label": "enter"
+          },
+          {
+            "action_id": 34,
+            "label": "hit (an object)"
+          },
+          {
+            "action_id": 36,
+            "label": "lift/pick up"
+          },
+          {
+            "action_id": 37,
+            "label": "listen (e.g., to music)"
+          },
+          {
+            "action_id": 38,
+            "label": "open (e.g., a window, a car door)"
+          },
+          {
+            "action_id": 41,
+            "label": "play musical instrument"
+          },
+          {
+            "action_id": 43,
+            "label": "point to (an object)"
+          },
+          {
+            "action_id": 45,
+            "label": "pull (an object)"
+          },
+          {
+            "action_id": 46,
+            "label": "push (an object)"
+          },
+          {
+            "action_id": 47,
+            "label": "put down"
+          },
+          {
+            "action_id": 48,
+            "label": "read"
+          },
+          {
+            "action_id": 49,
+            "label": "ride (e.g., a bike, a car, a horse)"
+          },
+          {
+            "action_id": 51,
+            "label": "sail boat"
+          },
+          {
+            "action_id": 52,
+            "label": "shoot"
+          },
+          {
+            "action_id": 54,
+            "label": "smoke"
+          },
+          {
+            "action_id": 56,
+            "label": "take a photo"
+          },
+          {
+            "action_id": 57,
+            "label": "text on/look at a cellphone"
+          },
+          {
+            "action_id": 58,
+            "label": "throw"
+          },
+          {
+            "action_id": 59,
+            "label": "touch (an object)"
+          },
+          {
+            "action_id": 60,
+            "label": "turn (e.g., a screwdriver)"
+          },
+          {
+            "action_id": 61,
+            "label": "watch (e.g., TV)"
+          },
+          {
+            "action_id": 62,
+            "label": "work on a computer"
+          },
+          {
+            "action_id": 63,
+            "label": "write"
+          },
+          {
+            "action_id": 64,
+            "label": "fight/hit (a person)"
+          },
+          {
+            "action_id": 65,
+            "label": "give/serve (an object) to (a person)"
+          },
+          {
+            "action_id": 66,
+            "label": "grab (a person)"
+          },
+          {
+            "action_id": 67,
+            "label": "hand clap"
+          },
+          {
+            "action_id": 68,
+            "label": "hand shake"
+          },
+          {
+            "action_id": 69,
+            "label": "hand wave"
+          },
+          {
+            "action_id": 70,
+            "label": "hug (a person)"
+          },
+          {
+            "action_id": 72,
+            "label": "kiss (a person)"
+          },
+          {
+            "action_id": 73,
+            "label": "lift (a person)"
+          },
+          {
+            "action_id": 74,
+            "label": "listen to (a person)"
+          },
+          {
+            "action_id": 76,
+            "label": "push (another person)"
+          },
+          {
+            "action_id": 77,
+            "label": "sing to (e.g., self, a person, a group)"
+          },
+          {
+            "action_id": 78,
+            "label": "take (an object) from (a person)"
+          },
+          {
+            "action_id": 79,
+            "label": "talk to (e.g., self, a person, a group)"
+          },
+          {
+            "action_id": 80,
+            "label": "watch (a person)"
+          }
+        ],
+        "score_threshold": 0.5,
+        "threshold_policy": "high_precision_dynamic_v1",
+        "dynamic_thresholds": [
+          {
+            "action_id": 14,
+            "action": "walk",
+            "eligible": false,
+            "finite_score_count": 0,
+            "non_finite_score_count": 0,
+            "max_score": 0.0,
+            "median_score": 0.0,
+            "median_absolute_deviation": 0.0,
+            "requested_threshold": 0.5,
+            "absolute_floor": 0.65,
+            "relative_coefficient": 0.85,
+            "background_mad_multiplier": 3.0,
+            "requested_floor": 0.65,
+            "relative_threshold": 0.0,
+            "background_threshold": 0.0,
+            "effective_threshold": 0.65,
+            "isolated_peak_margin": 0.1,
+            "isolated_peak_threshold": 0.75,
+            "rejected_weak_peak_count": 0
+          }
+        ],
+        "scan_stride_ms": 2000,
+        "start_ms": 0,
+        "end_ms": 6000,
+        "raw_score_cache_key": "567a87e3e72b68a7f306776e4e8e9c248b940347ae2bef5d8d4e72e90bf3844a",
+        "raw_score_cache_hit": false,
+        "force_refresh": false,
+        "model_load_ms": 12330.15,
+        "decode_ms": 570.49,
+        "saved_frame_decode_ms": 0.0,
+        "video_decode_ms": 570.49,
+        "person_detection_ms": 446.6,
+        "action_inference_ms": 0.0,
+        "cache_load_ms": 0.0,
+        "total_ms": 17208.91,
+        "runtime": {
+          "using_project_virtual_env": true,
+          "dependencies_ok": true,
+          "dependency_versions": {
+            "torch": "2.5.1+cpu",
+            "torchvision": "0.20.1+cpu",
+            "pytorchvideo": "0.1.5",
+            "cv2": "4.11.0"
+          }
+        }
+      }
+    },
+    {
+      "name": "vlm_analyze_clip",
+      "status": "succeeded",
+      "elapsed_ms": 14859.0,
+      "artifact_id": "artifact-5a58ddbb7ee87fe0319fcbc5",
+      "inference_models": [
+        "Qwen3.8-27B-FP8"
+      ],
+      "replay_verified": true,
+      "data": {
+        "event_detected": true,
+        "event_type": "uncertain",
+        "description": "The frames show a plain white background with a single solid-colored square. In the first two frames (0 ms and 2000 ms) the square is green and positioned on the left side of the frame. In the third frame (4000 ms) the square is red and positioned on the right side of the frame. No people, vehicles, or other objects are visible.",
+        "candidate_start_ms": 0,
+        "candidate_end_ms": 6000,
+        "vlm_input_start_ms": 0,
+        "vlm_input_end_ms": 6000,
+        "start_ms": 0,
+        "end_ms": 6000,
+        "confidence": 0.9,
+        "evidence_timestamps": [
+          0,
+          2000,
+          4000
+        ],
+        "subjects": [],
+        "objects": [
+          {
+            "label": "colored_square",
+            "color_at_0ms": "green",
+            "color_at_2000ms": "green",
+            "color_at_4000ms": "red",
+            "position": "left in frames 0-2000 ms, right in frame 4000 ms"
+          }
+        ],
+        "facts": [
+          "Frame at 0 ms: green square on left half of a white background.",
+          "Frame at 2000 ms: green square on left half of a white background, same position as 0 ms.",
+          "Frame at 4000 ms: red square on right half of a white background."
+        ],
+        "inferences": [
+          "The square changes color from green to red and shifts horizontally from left to right between 2000 ms and 4000 ms."
+        ],
+        "uncertainty": "The clip appears to be a synthetic/simple graphic rather than real surveillance footage; no real-world scene, subjects, or security-relevant activity can be identified.",
+        "clip_summary": "The frames show a plain white background with a single solid-colored square. In the first two frames (0 ms and 2000 ms) the square is green and positioned on the left side of the frame. In the third frame (4000 ms) the square is red and positioned on the right side of the frame. No people, vehicles, or other objects are visible.",
+        "reasoning_summary": "",
+        "status": "valid",
+        "provider_status": "remote_model",
+        "keyframe_count": 3
+      }
+    },
+    {
+      "name": "transcribe_audio",
+      "status": "succeeded",
+      "elapsed_ms": 1312.0,
+      "artifact_id": "artifact-4e4b667159932e1744683e39",
+      "inference_models": [
+        "asr-wss"
+      ],
+      "replay_verified": true,
+      "data": {
+        "provider_status": "configured_asr",
+        "text": "The red door is open, a person walks into the room.",
+        "segments": []
+      }
+    },
+    {
+      "name": "transcribe_audio_local",
+      "status": "succeeded",
+      "elapsed_ms": 5453.0,
+      "artifact_id": "artifact-195eb2e262024f0a07d23602",
+      "inference_models": [
+        "vosk-model-small-cn-0.22"
+      ],
+      "replay_verified": true,
+      "data": {
+        "transcript_id": "asr_565f69734515",
+        "audio_id": null,
+        "segments": [
+          {
+            "start_ms": 90,
+            "end_ms": 1294,
+            "text": "\u8d70 [unk]",
+            "confidence": 0.587,
+            "language": "zh"
+          },
+          {
+            "start_ms": 2100,
+            "end_ms": 3810,
+            "text": "\u54ce \u4ed6 \u6df1\u5316 \u5148\u8fdb \u7684 \u4eba",
+            "confidence": 0.574,
+            "language": "zh"
+          }
+        ],
+        "text": "\u8d70 [unk] \u54ce \u4ed6 \u6df1\u5316 \u5148\u8fdb \u7684 \u4eba",
+        "status": "succeeded",
+        "provider_status": "local_vosk",
+        "model_id": "asr-wss",
+        "model_version": "migrated-v1"
+      }
+    },
+    {
+      "name": "detect_keywords",
+      "status": "succeeded",
+      "elapsed_ms": 15.0,
+      "artifact_id": "artifact-c291d916a7230afad8a217b3",
+      "inference_models": [],
+      "replay_verified": true,
+      "data": {
+        "keywords": [],
+        "provider_status": "local_rules"
+      }
+    },
+    {
+      "name": "detect_sound_events",
+      "status": "succeeded",
+      "elapsed_ms": 109.0,
+      "artifact_id": "artifact-e7a5710bf4a9d2cd28b77716",
+      "inference_models": [],
+      "replay_verified": true,
+      "data": {
+        "events": [],
+        "sound_events": [],
+        "status": "fallback",
+        "provider_status": "local_signal_fallback",
+        "fallback": true,
+        "warnings": [
+          "semantic sound model unavailable; returned audio energy events only"
+        ]
+      }
+    },
+    {
+      "name": "audio_visual_fusion",
+      "status": "succeeded",
+      "elapsed_ms": 32.0,
+      "artifact_id": "artifact-be2db54d7fbd2de9a94c4748",
+      "inference_models": [],
+      "replay_verified": true,
+      "data": {
+        "provider_status": "local_rules",
+        "source_artifact_ids": [
+          "artifact-5a58ddbb7ee87fe0319fcbc5",
+          "artifact-4e4b667159932e1744683e39"
+        ],
+        "overlaps": [
+          {
+            "start_ms": 0,
+            "end_ms": 6000
+          }
+        ],
+        "causal_inference": false
+      }
+    }
+  ]
+}

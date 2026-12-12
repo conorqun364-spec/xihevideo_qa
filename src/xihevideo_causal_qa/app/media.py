@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import shutil
 import subprocess
 import tempfile
@@ -13,10 +14,13 @@ from pathlib import Path
 from threading import BoundedSemaphore
 from typing import Any
 
+from xihevideo_causal_qa.media.ffprobe_timestamps import stream_duration_seconds
+
 from .settings import Settings
 
 
 _CONTAINERS = "mov,matroska,webm,avi,mpeg,mpegts,flv,asf,ogg,wav,mp3"
+DEFAULT_FRAME_FPS = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,7 +88,8 @@ class MediaProcessor:
                     returncode = process.poll()
                     if time.monotonic() >= deadline:
                         raise MediaError("process_timeout")
-                    if stdout.tell() > 32 * 1024 * 1024 or stderr.tell() > 1024 * 1024:
+                    # Do not disturb file offsets shared with the writing child.
+                    if os.fstat(stdout.fileno()).st_size > 32 * 1024 * 1024 or os.fstat(stderr.fileno()).st_size > 1024 * 1024:
                         raise MediaError("process_output_limit")
                     if output_directory is not None and sum(item.stat().st_size for item in output_directory.iterdir() if item.is_file()) > output_limit:
                         raise MediaError("output_size_limit")
@@ -123,18 +128,25 @@ class MediaProcessor:
                 value = stream.get("duration")
                 if value not in (None, "N/A"):
                     durations.append(float(value))
+                if stream.get("duration_ts") not in (None, "N/A"):
+                    durations.append(stream_duration_seconds(stream, allow_zero=stream is not video))
             format_duration = data["format"].get("duration")
             if format_duration not in (None, "N/A"):
                 durations.append(float(format_duration))
-            seconds = max(durations)
+            resource_seconds = max(durations)
+            seconds = stream_duration_seconds(video)
+            if seconds is None:
+                seconds = resource_seconds
             width, height = int(video["width"]), int(video["height"])
             rate = video.get("avg_frame_rate", "0/0")
             if rate in {"0/0", "0/1"}:
                 rate = video.get("r_frame_rate", "0/0")
             fps = float(Fraction(rate))
-            if not math.isfinite(seconds) or seconds <= 0 or width <= 0 or height <= 0 or fps <= 0:
+            if (not math.isfinite(resource_seconds) or not math.isfinite(seconds)
+                    or seconds <= 0 or width <= 0 or height <= 0 or fps <= 0):
                 raise ValueError
-            if seconds > self.settings.max_duration_seconds:
+            # Timeline duration is video-only; resource limits still cover audio/container tails.
+            if max(resource_seconds, seconds) > self.settings.max_duration_seconds:
                 raise MediaError("duration_limit")
             if width * height > 4096 * 4096:
                 raise MediaError("resolution_limit")
@@ -152,7 +164,7 @@ class MediaProcessor:
                 "-format_whitelist", _CONTAINERS,
                 "-i", str(source)]
 
-    def frames(self, path: str | Path, directory: str | Path, *, interval_seconds: float = 2,
+    def frames(self, path: str | Path, directory: str | Path, *, interval_seconds: float = 1 / DEFAULT_FRAME_FPS,
                max_frames: int = 120) -> tuple[Frame, ...]:
         if not math.isfinite(interval_seconds) or interval_seconds <= 0:
             raise ValueError("interval_seconds must be finite and positive")

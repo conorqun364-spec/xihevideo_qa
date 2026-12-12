@@ -1,0 +1,20 @@
+{
+  "version": "reviewed-traffic-v1",
+  "sequences": [
+    {
+      "camera_id": "camera-dev",
+      "source_video_id": "video-01",
+      "source_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "group_id": "camera-dev-session-A",
+      "split": "val",
+      "time_base": "1/90000",
+      "coverage_pts": [[90000, 10890000]],
+      "events": "labels/video-01.events.jsonl",
+      "inputs": {
+        "human": {"tracks": "labels/video-01.vehicles.jsonl", "same_ids": true},
+        "v1-10fps": {"tracks": "exports/video-01/v1/tracks.jsonl", "run": "exports/video-01/v1/run.json", "object_map": "labels/video-01.v1.ids.jsonl"},
+        "v3-10fps": {"tracks": "exports/video-01/v3/tracks.jsonl", "run": "exports/video-01/v3/run.json", "object_map": "labels/video-01.v3.ids.jsonl"}
+      }
+    }
+  ]
+}

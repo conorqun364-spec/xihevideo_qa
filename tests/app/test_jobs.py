@@ -471,3 +471,215 @@ def test_shutdown_database_failure_still_drains_and_releases_worker_threads(repo
         replacement.start()
     finally:
         replacement.close()
+
+
+def test_query_metrics_finish_only_after_terminal_commit_and_include_commit_delay(repo, monkeypatch):
+    from xihevideo_causal_qa.app import telemetry
+
+    query = repo.create_query(video_id="v", question="Why?")
+    job = repo.create_job(video_id="v", kind="query", query_id=query["id"])
+    directory = repo.database_path.parent / "query-metrics"
+    clock = [100.0]
+    monkeypatch.setattr(telemetry, "monotonic", lambda: clock[0])
+    before_commit, seen = [], []
+    original_connect = repo.connection
+
+    def connect():
+        connection = original_connect()
+
+        def trace(sql):
+            if sql == "COMMIT":
+                before_commit.append(telemetry.read_telemetry(directory, query["id"]))
+                clock[0] += 1
+
+        connection.set_trace_callback(trace)
+        return connection
+
+    monkeypatch.setattr(repo, "connection", connect)
+
+    def answer(query_id, event):
+        active = telemetry.CURRENT_TELEMETRY.get()
+        seen.append(active)
+        if active:
+            active.stage("workflow")
+            with active.measure("query.workflow"):
+                clock[0] += 2
+        return {"status": "succeeded", "answer": "done"}
+
+    manager = JobManager(repo, lambda *args: None, answer)
+    try:
+        manager._execute(job["id"])
+        summary = telemetry.read_telemetry(directory, query["id"])
+        assert seen[0] is not None
+        assert all(value is not None and value["complete"] is False for value in before_commit)
+        assert before_commit[-1]["stage"] == "publishing"
+        assert summary["complete"] is True
+        assert summary["stage"] == "completed"
+        records = {row["name"]: row for row in summary["stages"]}
+        assert records["db.commit"]["count"] == len(before_commit) == 3
+        assert records["db.commit"]["total_ms"] == 3000
+        assert summary["elapsed_ms"] >= 5000
+        assert telemetry.CURRENT_TELEMETRY.get() is None
+        original = (directory / f'{query["id"]}.json').read_bytes()
+        manager._execute(job["id"])
+        assert (directory / f'{query["id"]}.json').read_bytes() == original
+        assert len(seen) == 1
+    finally:
+        manager.close()
+
+
+@pytest.mark.parametrize("failure", ["event_cancel", "durable_cancel", "callback", "publication"])
+def test_query_metrics_report_published_cancellation_or_failure(repo, monkeypatch, failure):
+    from xihevideo_causal_qa.app.telemetry import CURRENT_TELEMETRY, read_telemetry
+
+    query = repo.create_query(video_id="v", question="Why?")
+    job = repo.create_job(video_id="v", kind="query", query_id=query["id"])
+    directory = repo.database_path.parent / "query-metrics"
+    original_finish = repo.finish_job
+    attempts = []
+
+    def finish(*args, **kwargs):
+        attempts.append(1)
+        if failure == "publication" and len(attempts) == 1:
+            raise sqlite3.OperationalError("synthetic failed commit")
+        return original_finish(*args, **kwargs)
+
+    monkeypatch.setattr(repo, "finish_job", finish)
+
+    def answer(query_id, event):
+        if failure == "callback":
+            raise RuntimeError("synthetic provider failure")
+        if failure == "event_cancel":
+            event.set()
+        if failure == "durable_cancel":
+            repo.update_job(job["id"], cancel_requested=True)
+        return {"status": "succeeded", "answer": "late answer"}
+
+    manager = JobManager(repo, lambda *args: None, answer)
+    try:
+        manager._execute(job["id"])
+        status = "cancelled" if failure.endswith("cancel") else "failed"
+        assert repo.get_job(job["id"])["status"] == repo.get_query(query["id"])["status"] == status
+        summary = read_telemetry(directory, query["id"])
+        assert summary is not None
+        assert summary["stage"] == status and summary["complete"] is True
+        assert CURRENT_TELEMETRY.get() is None
+    finally:
+        manager.close()
+
+
+def test_query_metrics_remain_live_until_recovery_publishes_terminal_state(repo, monkeypatch):
+    from xihevideo_causal_qa.app import telemetry
+
+    directory = repo.database_path.parent / "query-metrics"
+    query = repo.create_query(video_id="v", question="Why?")
+    blocked, release, callback_done = Event(), Event(), Event()
+    original_finish = repo.finish_job
+    contexts, calls = [], []
+
+    def finish(*args, **kwargs):
+        if not release.is_set():
+            blocked.set()
+            raise sqlite3.OperationalError("synthetic publication outage")
+        contexts.append(telemetry.CURRENT_TELEMETRY.get())
+        return original_finish(*args, **kwargs)
+
+    monkeypatch.setattr(repo, "finish_job", finish)
+
+    def answer(query_id, event):
+        calls.append(query_id)
+        callback_done.set()
+        return {"status": "succeeded", "answer": "unpublished"}
+
+    manager = JobManager(repo, lambda *args: None, answer, max_workers=1)
+    try:
+        job = manager.submit_query(query["id"])
+        assert callback_done.wait(3) and blocked.wait(3)
+        wait_for(lambda: manager.health()["status"] == "degraded")
+        summary = telemetry.read_telemetry(directory, query["id"])
+        assert summary is not None
+        assert summary["complete"] is False and summary["stage"] == "publishing"
+        assert not (directory / f'{query["id"]}.json').exists()
+        assert repo.get_query(query["id"])["status"] == "running"
+        release.set()
+        result = wait_for(lambda: (value if (value := telemetry.read_telemetry(directory, query["id"]))
+                                  and value["complete"] else None))
+        assert result["stage"] == "failed"
+        assert repo.get_job(job["id"])["status"] == "failed"
+        assert contexts and all(value is not None for value in contexts)
+        assert calls == [query["id"]]
+    finally:
+        release.set()
+        manager.close()
+
+
+def test_query_service_reuses_managed_metrics_and_replay_preserves_them(tmp_path, monkeypatch):
+    from tests.app.test_query_service import fixture
+    from xihevideo_causal_qa.app.telemetry import CURRENT_TELEMETRY, read_telemetry
+
+    fixture = fixture.__wrapped__(tmp_path, monkeypatch)
+    repo = fixture.repository
+    query_id = fixture.query["id"]
+    directory = repo.database_path.parent / "query-metrics"
+    job = repo.create_job(video_id=fixture.video["id"], kind="query", query_id=query_id)
+    before_publication = []
+
+    def answer(query_id, event):
+        active = CURRENT_TELEMETRY.get()
+        result = fixture.service.answer(query_id, event)
+        before_publication.append((active, read_telemetry(directory, query_id)))
+        return result
+
+    manager = JobManager(repo, lambda *args: None, answer)
+    try:
+        manager._execute(job["id"])
+        active, snapshot = before_publication[0]
+        assert active is not None
+        assert snapshot is not None and snapshot["complete"] is False
+        assert "query.workflow" in {row["name"] for row in snapshot["stages"]}
+        final = read_telemetry(directory, query_id)
+        assert final["stage"] == "completed" and final["complete"] is True
+        assert active.snapshot() == final
+        calls = list(fixture.models.calls)
+        fixture.service.answer(query_id, Event())
+        assert fixture.models.calls == calls
+        assert read_telemetry(directory, query_id) == final
+    finally:
+        manager.close()
+
+
+def test_query_metrics_reconcile_commit_that_succeeded_before_connection_error(repo, monkeypatch):
+    from xihevideo_causal_qa.app.telemetry import read_telemetry
+
+    query = repo.create_query(video_id="v", question="Why?")
+    job = repo.create_job(video_id="v", kind="query", query_id=query["id"])
+    directory = repo.database_path.parent / "query-metrics"
+    finished = Event()
+    original_finish, original_get = repo.finish_job, repo.get_job
+
+    def finish(*args, **kwargs):
+        original_finish(*args, **kwargs)
+        finished.set()
+        raise sqlite3.OperationalError("synthetic connection loss after publication")
+
+    def get(job_id):
+        if finished.is_set():
+            raise sqlite3.OperationalError("synthetic read outage")
+        return original_get(job_id)
+
+    monkeypatch.setattr(repo, "finish_job", finish)
+    monkeypatch.setattr(repo, "get_job", get)
+    manager = JobManager(repo, lambda *args: None, lambda *args: {"status": "succeeded", "answer": "done"})
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            manager._execute(job["id"])
+        assert read_telemetry(directory, query["id"])["complete"] is False
+        monkeypatch.setattr(repo, "get_job", original_get)
+        manager._recovering[job["id"]] = ("database_unavailable", True, False)
+        manager._retry_failures()
+        assert original_get(job["id"])["status"] == "completed"
+        summary = read_telemetry(directory, query["id"])
+        assert summary["complete"] is True and summary["stage"] == "completed"
+        assert not manager._query_metrics
+    finally:
+        manager.close()

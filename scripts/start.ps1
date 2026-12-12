@@ -2,6 +2,8 @@ param(
     [int]$Port = 8765,
     [string[]]$ConfigFile = @(),
     [switch]$ReuseReferenceConfig,
+    [ValidateSet('sqlite', 'milvus')]
+    [string]$VectorBackend = 'sqlite',
     [switch]$SkipMilvus,
     [string]$MilvusProject = 'xihevideo-causal-qa-final',
     [string]$EtcdDataDirectory = ''
@@ -27,11 +29,12 @@ New-Item -ItemType Directory -Path $runtimeTemp -Force | Out-Null
 $env:TEMP = $runtimeTemp
 $env:TMP = $runtimeTemp
 $env:XIHE_PORT = [string]$Port
+$env:XIHE_VECTOR_BACKEND = $VectorBackend
 foreach ($name in @('no_proxy', 'no_grpc_proxy')) {
     $current = [Environment]::GetEnvironmentVariable($name, 'Process')
     [Environment]::SetEnvironmentVariable($name, (($current, '127.0.0.1', 'localhost') | Where-Object { $_ }) -join ',', 'Process')
 }
-if (-not $SkipMilvus) {
+if ($VectorBackend -eq 'milvus' -and -not $SkipMilvus) {
     docker info --format '{{.ServerVersion}}' 2>$null | Out-Null
     if ($LASTEXITCODE -ne 0) {
         docker desktop start --timeout 60
@@ -46,7 +49,9 @@ if (-not $SkipMilvus) {
     docker compose -p $MilvusProject @composeFiles up -d --wait --wait-timeout 180
     if ($LASTEXITCODE -ne 0) { throw 'Milvus did not pass its startup health check.' }
 }
-uv sync --locked --inexact --extra milvus --extra postgres --extra s3
+$syncArguments = @('sync', '--locked', '--inexact', '--extra', 'postgres', '--extra', 's3')
+if ($VectorBackend -eq 'milvus') { $syncArguments += @('--extra', 'milvus') }
+uv @syncArguments
 if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed.' }
 Write-Host "XiheVideo: http://127.0.0.1:$Port"
 uv run --no-sync xihevideo serve --port $Port

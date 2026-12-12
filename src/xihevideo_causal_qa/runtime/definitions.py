@@ -20,7 +20,9 @@ from xihevideo_causal_qa.services.revision_contracts import (
 
 
 AGENT_DEFINITION_SCHEMA_VERSION = "1.0.0"
-BUILTIN_AGENT_DEFINITION_VERSION = "1.0.0"
+# Batch verification extends the immutable default grant. A new version allows
+# it to coexist with recorded 1.0.0 definitions without rewriting run history.
+BUILTIN_AGENT_DEFINITION_VERSION = "1.1.0"
 LEGACY_AGENT_DEFINITION_VERSION = "legacy-v1"
 
 
@@ -43,6 +45,7 @@ TOOL_ROLE_BY_NAME: Mapping[str, CausalRole] = MappingProxyType(
         "search_video_embeddings": CausalRole.RETRIEVAL,
         "expand_similar_occurrences": CausalRole.RETRIEVAL,
         "verify_video_candidate": CausalRole.VERIFICATION,
+        "verify_video_candidates": CausalRole.VERIFICATION,
         "refine_span_boundary": CausalRole.BOUNDARY_REFINEMENT,
         "retrieve_causal_evidence": CausalRole.CAUSAL_EVIDENCE,
         "search_temporal_evidence": CausalRole.CAUSAL_EVIDENCE,

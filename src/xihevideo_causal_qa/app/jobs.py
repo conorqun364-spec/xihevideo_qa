@@ -5,11 +5,13 @@ from __future__ import annotations
 import os
 import logging
 import sqlite3
+from contextlib import nullcontext, suppress
 from queue import Empty, Full, Queue
 from threading import Event, RLock, Thread
 from time import monotonic
 
 from xihevideo_causal_qa.runtime.errors import ErrorCode
+from xihevideo_causal_qa.app.telemetry import QueryTelemetry, CURRENT_TELEMETRY
 
 
 _SAFE_CODES = {code.value for code in ErrorCode} | {
@@ -62,6 +64,7 @@ class JobManager:
         self._database_lease = None
         self._lease_lost = False
         self._recovering = {}
+        self._query_metrics = {}
         self._database_degraded = False
 
     def _acquire_lease(self):
@@ -115,7 +118,24 @@ class JobManager:
             self._lease = None
 
     def _terminal(self, job, status, *, error=None, retryable=False):
-        self.repository.finish_job(job["id"], status=status, error=error, retryable=retryable)
+        self._finish_job(job["id"], status=status, error=error, retryable=retryable)
+
+    def _finish_job(self, job_id, **values):
+        metrics = self._query_metrics.get(job_id)
+        with metrics.activate() if metrics is not None else nullcontext():
+            if metrics is not None:
+                metrics.stage("publishing")
+            saved = self.repository.finish_job(job_id, **values)
+            self._complete_metrics(saved)
+            return saved
+
+    def _complete_metrics(self, job):
+        if job["status"] not in {"pending", "running"}:
+            metrics = self._query_metrics.pop(job["id"], None)
+            if metrics is not None:
+                with suppress(Exception):
+                    metrics.stage(job["status"])
+                    metrics.finish()
 
     def _check_lease(self):
         if self._lease_lost:
@@ -154,6 +174,9 @@ class JobManager:
                 return self
             self._acquire_lease()
             try:
+                from xihevideo_causal_qa.app.ingestion_recovery import recover_abandoned_ingestion
+                recover_abandoned_ingestion(self.repository,
+                    owns_application=lambda: self._lease is not None and self._check_lease())
                 for job in self.repository.list_jobs(status="running"):
                     self._terminal(job, "cancelled" if job["cancel_requested"] else "interrupted",
                                    error="interrupted", retryable=not job["cancel_requested"])
@@ -192,6 +215,11 @@ class JobManager:
             if self.repository.get_video(video_id) is None:
                 raise KeyError(video_id)
             job = self.repository.create_job(video_id=video_id, kind="analysis")
+            if job['id'] not in self._query_metrics:
+                with suppress(Exception):
+                    self._query_metrics[job['id']] = QueryTelemetry(job['id'],
+                        self.repository.database_path.parent / 'analysis-metrics', admitted_at=job['created_at'])
+                    self._query_metrics[job['id']].stage('queued')
             self._wake.set()
             return job
 
@@ -269,6 +297,8 @@ class JobManager:
                     cancelled = requested or self._closed or job["cancel_requested"]
                     self._terminal(job, "cancelled" if cancelled else "failed",
                                    error=None if cancelled else code, retryable=retryable and not cancelled)
+                elif job is not None:
+                    self._complete_metrics(job)
                 self._recovering.pop(job_id, None)
             except Exception:
                 self._database_degraded = True
@@ -305,6 +335,29 @@ class JobManager:
             job = self.repository.get_job(job_id)
             if self._stop.is_set() or job["status"] != "pending":
                 return
+            metrics = self._query_metrics.get(job_id)
+            if job['kind'] == 'analysis' and metrics is None:
+                with suppress(Exception):
+                    metrics = QueryTelemetry(job['id'], self.repository.database_path.parent / 'analysis-metrics',
+                                             admitted_at=job['created_at'])
+                    self._query_metrics[job_id] = metrics
+            if job["kind"] == "query" and metrics is None:
+                query = self.repository.get_query(job["query_id"])
+                if query is not None and query["status"] in {"pending", "running"}:
+                    with suppress(Exception):
+                        metrics = QueryTelemetry(query["id"], self.repository.database_path.parent / "query-metrics",
+                                                 admitted_at=query["created_at"])
+                        self._query_metrics[job_id] = metrics
+        with metrics.activate() if metrics is not None else nullcontext():
+            self._execute_job(job_id)
+
+    def _execute_job(self, job_id):
+        with self._lock:
+            if not self._check_lease():
+                return
+            job = self.repository.get_job(job_id)
+            if self._stop.is_set() or job["status"] != "pending":
+                return
             if job["cancel_requested"]:
                 self._terminal(job, "cancelled")
                 return
@@ -316,7 +369,11 @@ class JobManager:
                 self.repository.update_video(job["video_id"], status="processing")
         try:
             if job["kind"] == "analysis":
-                result = self.analyze(job["video_id"], job_id, event)
+                metrics = CURRENT_TELEMETRY.get()
+                if metrics is not None:
+                    metrics.stage('starting')
+                with metrics.measure('ingestion.total') if metrics is not None else nullcontext():
+                    result = self.analyze(job["video_id"], job_id, event)
             else:
                 result = self.answer(job["query_id"], event)
                 if not isinstance(result, dict):
@@ -337,8 +394,8 @@ class JobManager:
                     if not isinstance(result, dict) or result.get("status") != "ready":
                         raise ValueError("Analysis must explicitly publish a ready result")
                     values = {k: v for k, v in result.items() if k in {"duration_ms", "status", "revision_id", "metadata"}}
-                    self.repository.finish_job(job_id, status="completed", video_values=values,
-                                               evidence=result.get("evidence"), expected_status="running")
+                    self._finish_job(job_id, status="completed", video_values=values,
+                                     evidence=result.get("evidence"), expected_status="running")
                 else:
                     values = {k: v for k, v in result.items() if k in {"status", "answer", "citations", "gaps", "run_id"}}
                     if values.get("status") not in {"completed", "succeeded", "answered", "unresolved", "failed", "cancelled"}:
@@ -346,8 +403,8 @@ class JobManager:
                     # Unresolved is a valid audited outcome, not an execution failure.
                     state = values["status"] if values["status"] in {"failed", "cancelled"} else "completed"
                     error = safe_error_code(result.get("error"), "query_failed") if state == "failed" else None
-                    self.repository.finish_job(job_id, status=state, query_values=values,
-                                               error=error, retryable=state == "failed", expected_status="running")
+                    self._finish_job(job_id, status=state, query_values=values,
+                                     error=error, retryable=state == "failed", expected_status="running")
         except Exception as exc:
             with self._lock:
                 if not self._check_lease():
@@ -375,6 +432,12 @@ class JobManager:
                         event.set()
                     try:
                         self.repository.request_shutdown()
+                        # Queued jobs terminate in the bulk shutdown transaction;
+                        # running callbacks retain metrics until their drain ends.
+                        for job_id in tuple(self._query_metrics):
+                            job = self.repository.get_job(job_id)
+                            if job is not None:
+                                self._complete_metrics(job)
                     except Exception:
                         self._database_degraded = True
                         _LOG.warning("Shutdown state could not be persisted; recovery required")

@@ -32,6 +32,63 @@ def test_defaults_do_not_load_dotenv_from_cwd(tmp_path, monkeypatch):
     assert settings.database_url is None
     assert settings.object_store == "filesystem"
     assert settings.s3_region == "us-east-1"
+    assert settings.frame_sampling_method == "fps_change"
+    assert settings.vector_backend == "sqlite"
+    assert settings.vector_database_path is None
+    assert settings.vector_path == Path("data/vectors.sqlite3")
+
+
+def test_vector_path_follows_data_directory_independently_of_metadata():
+    settings = Settings(data_dir="media", database_path="metadata/app.sqlite3")
+    assert settings.vector_path == Path("media/vectors.sqlite3")
+
+
+def test_vector_path_override_is_typed_expanded_and_private():
+    settings = Settings.from_env(environ={
+        "XIHE_DATA_DIR": "media", "XIHE_VECTOR_DATABASE_PATH": "~/private-vectors/index.sqlite3",
+    })
+    expected = Path("~/private-vectors/index.sqlite3").expanduser()
+    assert settings.vector_database_path == expected
+    assert settings.vector_path == expected
+    assert "private-vectors" not in repr(settings)
+    assert Settings(vector_database_path="~/private-vectors/index.sqlite3").vector_path == expected
+
+
+def test_vector_settings_follow_explicit_file_and_environment_precedence(tmp_path):
+    config = tmp_path / "vectors.env"
+    config.write_text("XIHE_VECTOR_BACKEND=milvus\nXIHE_VECTOR_DATABASE_PATH=file-vectors.sqlite3\n")
+    configured = Settings.from_env(config_files=[config], environ={})
+    assert configured.vector_backend == "milvus"
+    assert configured.vector_path == Path("file-vectors.sqlite3")
+    overridden = Settings.from_env(config_files=[config], environ={
+        "XIHE_VECTOR_BACKEND": "sqlite", "XIHE_VECTOR_DATABASE_PATH": "env-vectors.sqlite3",
+    })
+    assert overridden.vector_backend == "sqlite"
+    assert overridden.vector_path == Path("env-vectors.sqlite3")
+    for blank in ("", "   "):
+        cleared = Settings.from_env(config_files=[config], environ={"XIHE_VECTOR_DATABASE_PATH": blank})
+        assert cleared.vector_database_path is None
+        assert cleared.vector_path == Path("data/vectors.sqlite3")
+
+
+@pytest.mark.parametrize("value", ["auto", "SQLite", "https://private.invalid/token"])
+def test_vector_backend_rejects_unsupported_values_without_echoing_them(value):
+    with pytest.raises(ValueError, match="XIHE_VECTOR_BACKEND") as error:
+        Settings.from_env(environ={"XIHE_VECTOR_BACKEND": value})
+    assert value not in str(error.value)
+
+
+def test_legacy_milvus_uri_does_not_select_legacy_backend():
+    settings = Settings.from_env(environ={"MILVUS_URI": "https://legacy.invalid"})
+    assert settings.milvus_uri == "https://legacy.invalid"
+    assert settings.vector_backend == "sqlite"
+
+
+def test_curvestream_is_a_selectable_frame_sampling_method(monkeypatch):
+    settings = Settings.from_env(environ={"XIHE_FRAME_SAMPLING_METHOD": "curvestream"})
+    assert settings.frame_sampling_method == "curvestream"
+    with pytest.raises(ValueError, match="frame sampling"):
+        Settings(frame_sampling_method="unknown")
 
 
 def test_explicit_files_and_environment_precedence(tmp_path, monkeypatch):
@@ -190,3 +247,72 @@ def test_agent_thinking_alias_and_application_override():
     assert Settings.from_env(environ={"XIHEVIDEO_AGENT_ENABLE_THINKING": "true", "XIHE_AGENT_ENABLE_THINKING": "0"}).agent_enable_thinking is False
     with pytest.raises(ValueError):
         Settings.from_env(environ={"XIHE_AGENT_ENABLE_THINKING": "unknown"})
+
+
+def test_storage_path_defaults_remain_optional():
+    settings = Settings.from_env(environ={"XIHE_DATA_DIR": "media"})
+    assert settings.database_path is None
+    assert settings.objects_dir is None
+    assert settings.data_dir == Path("media")
+
+
+def test_storage_paths_are_typed_expanded_and_independent():
+    settings = Settings.from_env(environ={
+        "XIHE_DATA_DIR": "media",
+        "XIHE_DATABASE_PATH": "~/metadata/app.sqlite3",
+        "XIHE_OBJECTS_DIR": "~/audit/objects",
+    })
+    assert settings.database_path == Path("~/metadata/app.sqlite3").expanduser()
+    assert settings.objects_dir == Path("~/audit/objects").expanduser()
+    assert settings.data_dir == Path("media")
+    direct = Settings(database_path="~/metadata/app.sqlite3", objects_dir="~/audit/objects")
+    assert direct.database_path == settings.database_path
+    assert direct.objects_dir == settings.objects_dir
+
+
+def test_optional_storage_paths_follow_file_and_environment_precedence(tmp_path):
+    config = tmp_path / "storage.env"
+    config.write_text("XIHE_DATABASE_PATH=file.sqlite3\nXIHE_OBJECTS_DIR=file-objects\n")
+    settings = Settings.from_env(config_files=[config], environ={
+        "XIHE_DATABASE_PATH": "env.sqlite3", "XIHE_OBJECTS_DIR": "env-objects",
+    })
+    assert settings.database_path == Path("env.sqlite3")
+    assert settings.objects_dir == Path("env-objects")
+    cleared = Settings.from_env(config_files=[config], environ={
+        "XIHE_DATABASE_PATH": "", "XIHE_OBJECTS_DIR": "   ",
+    })
+    assert cleared.database_path is None
+    assert cleared.objects_dir is None
+
+
+def test_ingestion_batch_defaults_and_typed_environment(tmp_path):
+    defaults = Settings.from_env(environ={})
+    assert defaults.caption_concurrency == 2
+    assert defaults.embedding_batch_size == 32
+    config = tmp_path / "batches.env"
+    config.write_text("XIHE_CAPTION_CONCURRENCY=3\nXIHE_EMBEDDING_BATCH_SIZE=16\n")
+    settings = Settings.from_env(config_files=[config], environ={
+        "XIHE_CAPTION_CONCURRENCY": "8", "XIHE_EMBEDDING_BATCH_SIZE": "128",
+    })
+    assert type(settings.caption_concurrency) is int and settings.caption_concurrency == 8
+    assert type(settings.embedding_batch_size) is int and settings.embedding_batch_size == 128
+    settings = Settings.from_env(config_files=[config], environ={})
+    assert (settings.caption_concurrency, settings.embedding_batch_size) == (3, 16)
+    assert Settings(caption_concurrency=1, embedding_batch_size=1).caption_concurrency == 1
+
+
+@pytest.mark.parametrize("name,upper", [("caption_concurrency", 8), ("embedding_batch_size", 128)])
+@pytest.mark.parametrize("value", [0, -1, True, False, 1.5, "2", None, "over"])
+def test_ingestion_batch_settings_require_bounded_integers(name, upper, value):
+    if value == "over":
+        value = upper + 1
+    with pytest.raises(ValueError, match=f"XIHE_{name.upper()}"):
+        Settings(**{name: value})
+
+
+@pytest.mark.parametrize("name", ["CAPTION_CONCURRENCY", "EMBEDDING_BATCH_SIZE"])
+@pytest.mark.parametrize("value", ["0", "129", "1.5", "true", "private-invalid-value"])
+def test_ingestion_batch_environment_rejects_invalid_values_without_echo(name, value):
+    with pytest.raises(ValueError) as failure:
+        Settings.from_env(environ={f"XIHE_{name}": value})
+    assert str(failure.value) == f"Invalid XIHE_{name}"

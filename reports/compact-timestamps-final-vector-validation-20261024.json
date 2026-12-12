@@ -1,0 +1,34 @@
+{
+  "original_vectors_preserved": 33,
+  "vector_count": 96,
+  "integrity": "ok",
+  "ready_videos": [
+    {
+      "video_id": "c4e99a55ad4c447f9529fef3f3f2ec08",
+      "vectors": 4,
+      "scoped_search_hits": 4
+    },
+    {
+      "video_id": "3f8c54e8ff574a5c8beb5e3a75838a6d",
+      "vectors": 4,
+      "scoped_search_hits": 4
+    },
+    {
+      "video_id": "a06dc07ecfd74a5b9e3f548cdea99114",
+      "vectors": 4,
+      "scoped_search_hits": 4
+    },
+    {
+      "video_id": "acf345dfc3c84f99b00168260327e926",
+      "vectors": 21,
+      "scoped_search_hits": 10
+    },
+    {
+      "video_id": "59acca52a17444d3bb5a3d71417f9aa5",
+      "vectors": 21,
+      "scoped_search_hits": 10
+    }
+  ],
+  "active_jobs": 0,
+  "open_leases": 0
+}

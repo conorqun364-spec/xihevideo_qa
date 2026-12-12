@@ -1,0 +1,59 @@
+{
+  "video_id": "3f8c54e8ff574a5c8beb5e3a75838a6d",
+  "results": [
+    {
+      "name": "recognize_ocr",
+      "status": "succeeded",
+      "elapsed_ms": 390.0,
+      "artifact_id": "artifact-be707ab1de2bc8059c1f13d5",
+      "inference_models": [],
+      "replay_verified": true,
+      "data": {
+        "frames": [
+          {
+            "ocr_result_id": "ocr_6dd5fd5bf874",
+            "text_blocks": [
+              {
+                "text": "\u2588",
+                "bbox": [
+                  [
+                    314.0,
+                    97.0
+                  ],
+                  [
+                    487.0,
+                    83.0
+                  ],
+                  [
+                    500.0,
+                    246.0
+                  ],
+                  [
+                    327.0,
+                    259.0
+                  ]
+                ],
+                "confidence": 0.5524699687957764
+              }
+            ],
+            "full_text": "\u2588",
+            "status": "succeeded",
+            "provider_status": "remote_ocr_model",
+            "model_id": "ch-pt-ocr-v4",
+            "model_version": "migrated-v1",
+            "frame_id": "evidence-5652548aa13613c84430c1f4",
+            "timestamp_ms": 4000
+          }
+        ],
+        "provider_status": "remote_model"
+      }
+    },
+    {
+      "name": "recognize_plate",
+      "status": "failed",
+      "error_code": "model_tool_provider_failed",
+      "http_status": 502,
+      "elapsed_ms": 94.0
+    }
+  ]
+}

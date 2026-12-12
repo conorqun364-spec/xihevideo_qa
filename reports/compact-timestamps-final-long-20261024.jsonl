@@ -1,0 +1,14 @@
+{"event": "admitted", "file": "video.mp4", "video_id": "59acca52a17444d3bb5a3d71417f9aa5", "job_id": "78ab74f1468a4c7f990651a574d3cad4"}
+{"event": "progress", "file": "video.mp4", "status": "pending", "stage": "queued", "progress": 0.0}
+{"event": "progress", "file": "video.mp4", "status": "running", "stage": "starting", "progress": 0.0}
+{"event": "progress", "file": "video.mp4", "status": "running", "stage": "preprocessing", "progress": 0.1}
+{"event": "progress", "file": "video.mp4", "status": "running", "stage": "captions", "progress": 0.2}
+{"event": "progress", "file": "video.mp4", "status": "running", "stage": "captions", "progress": 0.29000000000000004}
+{"event": "progress", "file": "video.mp4", "status": "running", "stage": "captions", "progress": 0.38}
+{"event": "progress", "file": "video.mp4", "status": "running", "stage": "captions", "progress": 0.47000000000000003}
+{"event": "progress", "file": "video.mp4", "status": "running", "stage": "captions", "progress": 0.56}
+{"event": "progress", "file": "video.mp4", "status": "running", "stage": "transcription", "progress": 0.7}
+{"event": "progress", "file": "video.mp4", "status": "running", "stage": "indexing", "progress": 0.85}
+{"event": "progress", "file": "video.mp4", "status": "running", "stage": "waiting_resources", "progress": 0.85}
+{"event": "progress", "file": "video.mp4", "status": "completed", "stage": "completed", "progress": 1.0}
+{"event": "result", "file": "video.mp4", "source_bytes": 15300559, "video_id": "59acca52a17444d3bb5a3d71417f9aa5", "job_id": "78ab74f1468a4c7f990651a574d3cad4", "started_at_utc": "2026-10-24T12:53:59.193856+00:00", "upload_seconds": 0.297, "analysis_admission_seconds": 0.047, "client_total_observed_seconds": 56.657, "polling_interval_seconds": 1, "status": "completed", "error": null, "diagnostics": {"stage": "completed", "elapsed_ms": 55809.554, "stages": [{"name": "db.execute", "total_ms": 2577.0, "count": 19006}, {"name": "db.commit", "total_ms": 860.0, "count": 1666}, {"name": "ingestion.total", "total_ms": 55687.0, "count": 1}, {"name": "ingestion.preparation", "total_ms": 5187.0, "count": 1}, {"name": "media.process", "total_ms": 15031.0, "count": 4}, {"name": "ingestion.waiting_resources", "total_ms": 2798.0, "count": 5}, {"name": "ingestion.preprocessing", "total_ms": 8453.0, "count": 1}, {"name": "ingestion.captions", "total_ms": 27453.0, "count": 1}, {"name": "model.vlm", "total_ms": 46953.0, "count": 5}, {"name": "ingestion.transcription", "total_ms": 9625.0, "count": 1}, {"name": "model.asr", "total_ms": 5109.0, "count": 1}, {"name": "ingestion.indexing", "total_ms": 1891.0, "count": 1}, {"name": "model.embedding", "total_ms": 579.0, "count": 2}], "complete": true}, "evidence_count": 21, "video_status": "ready", "media_range_status": 206, "media_range_bytes": 128}

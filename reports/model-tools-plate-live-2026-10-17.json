@@ -1,0 +1,29 @@
+{
+  "video_id": "3f8c54e8ff574a5c8beb5e3a75838a6d",
+  "results": [
+    {
+      "name": "recognize_plate",
+      "status": "succeeded",
+      "elapsed_ms": 2109.0,
+      "artifact_id": "artifact-b5bfbeeeba534a72bd52b66c",
+      "inference_models": [
+        "Qwen3.8-27B-FP8"
+      ],
+      "replay_verified": true,
+      "data": {
+        "frames": [
+          {
+            "plate_result_id": "plate_f9985cb39861",
+            "plates": [],
+            "plate_text": "",
+            "confidence": 0.0,
+            "provider_status": "remote_model",
+            "frame_id": "evidence-5652548aa13613c84430c1f4",
+            "timestamp_ms": 4000
+          }
+        ],
+        "provider_status": "remote_model"
+      }
+    }
+  ]
+}

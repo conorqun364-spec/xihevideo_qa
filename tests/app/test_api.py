@@ -149,6 +149,7 @@ def test_queries_are_queued_and_persist_actual_async_callback(context, clip):
         with client_for(context) as client:
             login(client)
             item = upload(client, clip).json()["items"][0]
+            context.repository.update_video(item["id"], status="ready")
             response = client.post(f"/api/videos/{item['id']}/queries", json={"question": "Why?"})
             assert response.status_code == 202
             query = response.json()
@@ -168,6 +169,83 @@ def test_queries_are_queued_and_persist_actual_async_callback(context, clip):
     finally:
         release.set()
         context.jobs.close()
+
+
+@pytest.mark.parametrize("status", ["uploaded", "pending", "running", "processing", "failed", "cancelled", "interrupted"])
+def test_queries_reject_non_ready_video_without_creating_work(context, status):
+    video = context.repository.create_video(name="clip.mp4", storage_key="clip.mp4", size_bytes=1,
+                                            checksum="sha256:test", metadata={})
+    context.repository.update_video(video["id"], status=status)
+    with client_for(context) as client:
+        login(client)
+        response = client.post(f"/api/videos/{video['id']}/queries", json={"question": "Why?"})
+        assert response.status_code == 409
+        assert response.json()["code"] == "index_not_ready"
+        assert context.repository.list_queries(video["id"]) == []
+        assert context.repository.list_jobs() == []
+
+
+def test_query_endpoints_use_public_presentation_and_strip_private_details(context):
+    video = context.repository.create_video(name="clip.mp4", storage_key="clip.mp4", size_bytes=1,
+                                            checksum="sha256:test", metadata={})
+    context.repository.update_video(video["id"], status="ready")
+    presented, submitted = [], []
+
+    def present(query):
+        presented.append(query["id"])
+        return {**query, "answer_status": "answered_with_limitations", "failure_code": None,
+                "answer": "Approximately 4-5s", "gaps": ["coarse_boundary"],
+                "citations": [{"evidence_id": "ev", "start_ms": 4000, "end_ms": 4100,
+                               "provider_response": "private-secret"}],
+                "error": "private-secret /private/path", "envelope": {"prompt": "private-secret"},
+                "diagnostics": {"stage": "verification", "elapsed_ms": 12500, "complete": False,
+                                "details": "private-secret", "stages": [
+                                    {"name": "retrieval", "total_ms": 250, "count": 1,
+                                     "prompt": "private-secret"}]}}
+
+    jobs = SimpleNamespace(start=lambda: None, close=lambda: None, submit_query=submitted.append)
+    with client_for(context, jobs=jobs, query_service=SimpleNamespace(present=present)) as client:
+        login(client)
+        created = client.post(f"/api/videos/{video['id']}/queries", json={"question": "When?"})
+        assert created.status_code == 202
+        query_id = created.json()["id"]
+        responses = [created, client.get(f"/api/queries/{query_id}"),
+                     client.get(f"/api/videos/{video['id']}/queries")]
+        for response in responses:
+            assert "private-secret" not in response.text
+            body = response.json()
+            public = body["items"][0] if "items" in body else body
+            assert public["answer_status"] == "answered_with_limitations"
+            assert public["failure_code"] is None
+            assert public["answer"] == "Approximately 4-5s"
+            assert public["gaps"] == ["coarse_boundary"]
+            assert public["citations"] == [{"evidence_id": "ev", "start_ms": 4000, "end_ms": 4100}]
+            assert public["diagnostics"] == {
+                "stage": "verification", "elapsed_ms": 12500, "complete": False,
+                "stages": [{"name": "retrieval", "total_ms": 250, "count": 1}]}
+        assert presented == [query_id] * 3
+        assert submitted == [query_id]
+
+
+@pytest.mark.parametrize("code", ["provider_unavailable", "deadline_exceeded", "budget_exhausted", "database_unavailable"])
+def test_query_api_projects_historical_failures_without_rewriting_history(context, code):
+    from xihevideo_causal_qa.app.query_outcomes import project_outcome
+
+    video = context.repository.create_video(name="clip.mp4", storage_key="clip.mp4", size_bytes=1,
+                                            checksum="sha256:test", metadata={})
+    query = context.repository.create_query(video_id=video["id"], question="Why?")
+    context.repository.update_query(query["id"], status="unresolved", gaps=[code])
+    stored = context.repository.get_query(query["id"])
+    with client_for(context, query_service=SimpleNamespace(present=project_outcome)) as client:
+        login(client)
+        single = client.get(f"/api/queries/{query['id']}").json()
+        listing = client.get(f"/api/videos/{video['id']}/queries").json()["items"][0]
+        for public in (single, listing):
+            assert public["status"] == "failed"
+            assert public["failure_code"] == public["error"] == code
+            assert public["diagnostics"]["complete"] is True
+            assert public["diagnostics"]["elapsed_ms"] >= 0
+        assert context.repository.get_query(query["id"]) == stored
 
 
 def test_status_poll_never_checks_remote_and_secrets_are_removed(context):

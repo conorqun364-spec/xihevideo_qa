@@ -23,6 +23,9 @@ class QueryConfig:
     max_media_span_ms: int = 5000
     rollout_context_digest: str = "local-disabled"
     selected_anchor_candidate_id: str | None = None
+    retrieval_first_enabled: bool = False
+    verification_batches_enabled: bool = False
+    verification_batch_size: int = 4
 
     def __post_init__(self):
         for name in self.__dataclass_fields__:
@@ -38,6 +41,8 @@ class QueryConfig:
                     raise ContractError(ErrorCode.CONTRACT_INVALID, f'{name} must be positive')
         if not self.rollout_context_digest:
             raise ContractError(ErrorCode.CONTRACT_INVALID, 'rollout context digest is required')
+        if self.verification_batch_size > 4:
+            raise ContractError(ErrorCode.CONTRACT_INVALID, 'verification batch size must not exceed four candidates')
 
     def digest(self):
         return sha256_digest(self)

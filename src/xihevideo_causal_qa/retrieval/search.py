@@ -109,7 +109,8 @@ class ScopedEmbeddingPort:
                         index_generation=generation.generation_id, base_index_revision=generation.base_index_revision,
                         raw_score=hit.raw_score, calibrated_score=score, rank=rank,
                         provenance=(f'evidence:{evidence.evidence_id}', f'root_family:{evidence.root_evidence_family_id}',
-                            f'calibration:{sha256_digest(calibration)}', f'query_digest:{self.snapshot.original_user_query_digest}', 'milvus:scoped_ann'),
+                            f'calibration:{sha256_digest(calibration)}', f'query_digest:{self.snapshot.original_user_query_digest}',
+                            getattr(self.runtime.store, 'search_provenance', 'milvus:scoped_ann')),
                     ).assign_branch(branch_id))
                 decision = expand_probe_if_needed(hits, policy, current_limit=limit)
                 if not decision.expand:

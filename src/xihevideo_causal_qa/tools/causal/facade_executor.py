@@ -19,6 +19,7 @@ from xihevideo_causal_qa.runtime.errors import (
 from xihevideo_causal_qa.services.revision_contracts import validate_revision_scope
 from xihevideo_causal_qa.tools.causal.contracts import (
     BoundaryRequest,
+    CandidateVerificationBatchRequest,
     CandidateVerificationRequest,
     CausalEvidencePacket,
     CausalEvidenceRequest,
@@ -44,6 +45,10 @@ _INPUT_FIELDS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     ),
     "verify_video_candidate": (
         frozenset({"request_id", "candidate_id"}),
+        frozenset(),
+    ),
+    "verify_video_candidates": (
+        frozenset({"request_id", "candidate_ids"}),
         frozenset(),
     ),
     "refine_span_boundary": (
@@ -90,6 +95,11 @@ def _build_input(canonical_name: str, payload: Mapping[str, Any]) -> object:
             return CandidateVerificationRequest(
                 request_id=payload["request_id"],
                 candidate_id=payload["candidate_id"],
+            )
+        if canonical_name == "verify_video_candidates":
+            return CandidateVerificationBatchRequest(
+                request_id=payload["request_id"],
+                candidate_ids=payload["candidate_ids"],
             )
         if canonical_name == "refine_span_boundary":
             return BoundaryRequest(
@@ -153,6 +163,13 @@ class CausalFacadeExecutor:
             registration, handler_input = self._prepare(request, now=started_at)
             result = registration.handler(handler_input, self._trusted_context)
             observation = coerce_causal_observation(result)
+            if isinstance(handler_input, CandidateVerificationBatchRequest) and (
+                not isinstance(observation.get("candidate_ids"), (tuple, list))
+                or tuple(observation["candidate_ids"]) != handler_input.candidate_ids
+            ):
+                raise ContractError(
+                    ErrorCode.OBSERVATION_INVALID, "batch result identities do not match the invocation",
+                )
             validation = validate_causal_observation(
                 registration.spec,
                 observation,
@@ -182,6 +199,10 @@ class CausalFacadeExecutor:
                 canonical_name=registration.spec.canonical_name,
             )
         except CausalQAError as exc:
+            if request.canonical_tool_name == "verify_video_candidates" and exc.code in {
+                ErrorCode.CANCELLED, ErrorCode.DEADLINE_EXCEEDED, ErrorCode.BUDGET_EXHAUSTED,
+            }:
+                raise
             status = _failure_status(exc.code)
             return self._outcome(
                 request=request,

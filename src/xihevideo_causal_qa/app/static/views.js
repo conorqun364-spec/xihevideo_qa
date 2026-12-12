@@ -1,4 +1,4 @@
-import { text, formatTime, formatSpan, isPending, isFailure, isCancelled, hasPendingAnalysis, stageLabel, gapLabel, statusLabel, progressValue, readableError, answerContent, milliseconds, providerRows } from './model.js';
+import { text, formatTime, formatSpan, formatElapsed, isPending, isFailure, isCancelled, hasPendingAnalysis, canAskQuestion, stageLabel, gapLabel, statusLabel, progressValue, readableError, queryPresentation, queryFailureMessage, milliseconds, providerRows } from './model.js';
 
 export function node(tag, className = '', content) {
   const element = document.createElement(tag);
@@ -19,8 +19,9 @@ export function initIcons() {
 }
 
 export function tone(status) {
-  if (isFailure(status) || ['unavailable', 'degraded', 'not_configured'].includes(status)) return 'bad';
-  if (isPending(status)) return 'pending';
+  if (isFailure(status) || ['service_failed', 'unavailable', 'degraded', 'not_configured'].includes(status)) return 'bad';
+  if (['unresolved', 'insufficient_evidence', 'abstained', 'index_not_ready'].includes(status)) return 'warning';
+  if (isPending(status) || status === 'checking') return 'pending';
   if (['ready', 'healthy', 'ok', 'available', 'success', 'succeeded', 'completed', 'complete', 'answered', 'answered_with_limitations'].includes(status)) return 'good';
   return '';
 }
@@ -138,6 +139,16 @@ export function renderJobs(container, jobs, videos, busy, error) {
       main.append(progress, detail);
     }
     if (job.error) main.append(node('p', 'error-text', readableError(job.error)));
+    if (job.kind === 'analysis' && milliseconds(job.diagnostics?.elapsed_ms) !== null) {
+      main.append(node('p', 'muted', `耗时 ${formatElapsed(job.diagnostics.elapsed_ms)}`));
+      const labels = { 'ingestion.preparation': '准备视频', 'ingestion.waiting_resources': '等待资源',
+        'ingestion.preprocessing': '预处理', 'ingestion.captions': '画面描述',
+        'ingestion.transcription': '音频转写', 'ingestion.indexing': '向量索引' };
+      const stages = Array.isArray(job.diagnostics.stages) ? job.diagnostics.stages : [];
+      const parts = stages.filter(stage => Object.hasOwn(labels, stage.name) && milliseconds(stage.total_ms) !== null)
+        .map(stage => `${labels[stage.name]} ${formatElapsed(stage.total_ms)}`);
+      if (parts.length) main.append(node('p', 'muted', parts.join(' · ')));
+    }
     const actions = node('div', 'job-actions');
     if (isPending(job.status)) {
       const cancel = iconButton('x', '取消任务', 'cancel', text(job.id));
@@ -153,7 +164,16 @@ export function renderJobs(container, jobs, videos, busy, error) {
   }));
 }
 
-export function renderQueries(container, queries, evidence, selected, { loading, error, pollErrors, busy }) {
+export function renderQuestionControls(input, submit, hint, video, { locked, busy }) {
+  const available = canAskQuestion(video, locked);
+  input.disabled = !available;
+  submit.disabled = !available || busy || !input.value.trim();
+  hint.textContent = locked ? '需要登录' : !video ? '尚未选择视频'
+    : !available ? (isFailure(video.status) || isCancelled(video.status) ? '视频分析未完成' : '等待视频分析就绪')
+    : busy ? '正在提交…' : '当前视频';
+}
+
+export function renderQueries(container, queries, evidence, selected, { loading, error, pollErrors, busy, ready = true }) {
   container.setAttribute('aria-busy', String(loading));
   if (loading && !queries.length) return empty(container, '正在加载问答…', 'loader-circle');
   if (error) return empty(container, error, 'circle-alert');
@@ -163,16 +183,22 @@ export function renderQueries(container, queries, evidence, selected, { loading,
     article.dataset.query = text(query.id);
     const heading = node('div', 'query-heading');
     const date = new Date(query.created_at);
-    heading.append(node('span', '', Number.isNaN(date.valueOf()) ? '问题' : date.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })), badge(query.status));
+    const presentation = queryPresentation(query);
+    const { answer, status } = presentation;
+    const failed = status === 'service_failed';
+    const notReady = status === 'index_not_ready';
+    heading.append(node('span', '', Number.isNaN(date.valueOf()) ? '问题' : date.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })), badge(status));
     article.append(heading, node('h3', 'query-question', query.question));
-    const answer = answerContent(query);
-    if (answer.text) article.append(node('p', 'query-answer', answer.text));
+    if (failed) article.append(node('p', 'error-text', queryFailureMessage(presentation.failureCode)));
+    else if (notReady) article.append(node('p', 'query-answer muted', readableError('index_not_ready')));
     else if (isPending(query.status)) {
       const pending = node('div', 'query-pending');
-      pending.append(icon('clock'), node('span', '', '正在处理问题…'));
+      pending.append(icon('clock'), node('span', '', stageLabel(query.diagnostics?.stage ?? query.stage, query.status)));
       article.append(pending);
-    } else if (!isFailure(query.status) && !isCancelled(query.status)) article.append(node('p', 'query-answer muted', '暂无可用答案'));
-    if (query.error) article.append(node('p', 'error-text', readableError(query.error)));
+    } else if (answer.text && !isCancelled(status)) article.append(node('p', 'query-answer', answer.text));
+    else if (!isCancelled(status)) article.append(node('p', 'query-answer muted', '暂无可用答案'));
+    const elapsed = formatElapsed(query.diagnostics?.elapsed_ms);
+    if (elapsed) article.append(node('p', 'query-elapsed mono', `${isPending(query.status) ? '已用时' : '耗时'} ${elapsed}`));
     if (pollErrors[text(query.id)]) article.append(node('p', 'error-text', pollErrors[text(query.id)]));
     if (answer.citations.length) {
       const citations = node('div', 'citations');
@@ -194,17 +220,18 @@ export function renderQueries(container, queries, evidence, selected, { loading,
       }
       article.append(citations);
     }
-    if (answer.gaps.length) {
-      const gaps = node('div', 'gaps');
+    if (answer.gaps.length && !failed && !notReady && !isCancelled(status) && !isPending(status)) {
+      const limited = ['answered', 'answered_with_limitations'].includes(status);
+      const gaps = node('div', `gaps ${limited ? 'limitations' : 'evidence-gaps'}`);
       const list = node('ul');
       for (const label of new Set(answer.gaps.map(gapLabel))) list.append(node('li', '', label));
-      gaps.append(node('strong', '', '证据缺口'), list);
+      gaps.append(node('strong', '', limited ? '适用范围与精度' : '待补充的证据'), list);
       article.append(gaps);
     }
-    if (isFailure(query.status) || isCancelled(query.status)) {
+    if (presentation.retry) {
       const retry = iconButton('refresh-cw', '重试问题', 'retry-query', text(query.id));
       retry.classList.add('query-retry');
-      retry.disabled = busy;
+      retry.disabled = busy || !ready;
       article.append(retry);
     }
     return article;
@@ -223,7 +250,10 @@ export function renderProviders(container, details, status) {
     return row;
   }));
   details.replaceChildren();
+  const checkState = status?.checking ? '检测中' : status?.check_error ? '检测失败，请稍后刷新重试' : status?.live ? '已检测' : '未检测';
+  details.append(node('dt', '', '可用性检测'), node('dd', '', checkState));
   for (const [label, value] of [['服务', statusLabel(status?.status)], ['版本', text(status?.version) || '未知'], ['活动任务', status?.active_jobs ?? '未知'], ['存储', statusLabel(typeof status?.storage === 'string' ? status.storage : status?.storage?.status)], ['访问认证', status?.authentication_required === true ? '需要认证' : status?.authentication_required === false ? '无需认证' : '未知']]) {
     details.append(node('dt', '', label), node('dd', '', value));
   }
+  details.append(node('dt', '', '检测范围'), node('dd', '', '服务可用性，不代表事件定位或回答准确性。推理调用反映最近一次实际调用结果。'));
 }

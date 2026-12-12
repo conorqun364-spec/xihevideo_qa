@@ -124,7 +124,7 @@ def real_ingestion(tmp_path, monkeypatch):
     def close_client():
         client.close_count += 1
     client.close = close_client
-    monkeypatch.setattr(indexing, "MilvusStore", lambda **_: MilvusStore(client=client))
+    monkeypatch.setattr(indexing, "create_vector_store", lambda settings: MilvusStore(client=client))
     service = ingestion_module().IngestionService(settings, repository, objects, models)
     yield service, repository, objects, models, video, job, client, calls
     models.close()
@@ -136,18 +136,18 @@ def test_real_media_core_persistence_index_publication_and_replay(real_ingestion
     assert result["status"] == "ready"
     assert result["metadata"]["coverage_status"] == "partial"
     assert result["metadata"]["frame_strategy"] == "fps_change"
-    assert result["metadata"]["frame_count"] == 3
-    assert len(result["evidence"]) == 4
+    assert result["metadata"]["frame_count"] == 13
+    assert len(result["evidence"]) == 14
     repo.finish_job(job["id"], status="completed", video_values={key: result[key] for key in
         ("status", "duration_ms", "revision_id", "metadata")}, evidence=result["evidence"])
     with closing(repo.connection()) as conn:
-        assert conn.execute("SELECT count(*) FROM evidence_spans").fetchone()[0] == 4
-        assert conn.execute("SELECT count(*) FROM action_observations WHERE status='unresolved'").fetchone()[0] == 3
+        assert conn.execute("SELECT count(*) FROM evidence_spans").fetchone()[0] == 14
+        assert conn.execute("SELECT count(*) FROM action_observations WHERE status='unresolved'").fetchone()[0] == 13
         assert conn.execute("SELECT count(*) FROM event_occurrences").fetchone()[0] == 0
         work = conn.execute("SELECT status FROM scheduler_work").fetchall()
         assert len(work) == 4 and all(row[0] == "succeeded" for row in work)
         assert conn.execute("SELECT count(*) FROM scheduler_leases WHERE release_reason IS NULL").fetchone()[0] == 0
-    assert len(client.rows) == 4
+    assert len(client.rows) == 14
     assert client.close_count >= 2
     assert result["metadata"]["media_revision_publishable"] is True
     assert all(row["id"] == row["evidence_id"] for row in
@@ -159,6 +159,57 @@ def test_real_media_core_persistence_index_publication_and_replay(real_ingestion
     assert [row["id"] for row in replay["evidence"]] == [row["id"] for row in result["evidence"]]
     assert replay["metadata"]["base_index_revision"] != result["metadata"]["base_index_revision"]
     assert calls.count("/chat/completions") == before
+
+
+def test_curvestream_can_be_selected_for_production_ingestion(real_ingestion):
+    from dataclasses import replace
+
+    service, _, _, _, video, job, _, _ = real_ingestion
+    service.settings = replace(service.settings, frame_sampling_method="curvestream")
+
+    result = service.analyze(video["id"], job["id"], Event())
+
+    assert result["status"] == "ready"
+    assert result["metadata"]["frame_strategy"] == "curvestream"
+    assert result["metadata"]["frame_count"] > 0
+
+
+def test_reanalysis_replaces_adaptive_index_with_full_span_base_samples(real_ingestion):
+    from dataclasses import replace
+    from xihevideo_causal_qa.services.revision_contracts import ScopeContext
+    from xihevideo_causal_qa.storage.index_repository import IndexRepository
+
+    service, repo, _, _, video, job, _, _ = real_ingestion
+    service.settings = replace(service.settings, frame_sampling_method="curvestream")
+    adaptive = service.analyze(video["id"], job["id"], Event())
+    repo.finish_job(job["id"], status="completed", video_values={key: adaptive[key] for key in
+        ("status", "duration_ms", "revision_id", "metadata")}, evidence=adaptive["evidence"])
+    historical_query = repo.create_query(video_id=video["id"], question="An earlier question")
+    repo.update_query(historical_query["id"], status="completed", answer="An earlier answer")
+
+    service.settings = replace(service.settings, frame_sampling_method="fps_change")
+    new_job = repo.create_job(video_id=video["id"], kind="analysis")
+    result = service.analyze(video["id"], new_job["id"], Event())
+    repo.finish_job(new_job["id"], status="completed", video_values={key: result[key] for key in
+        ("status", "duration_ms", "revision_id", "metadata")}, evidence=result["evidence"])
+
+    assert result["revision_id"] == adaptive["revision_id"]
+    assert result["metadata"]["frame_strategy"] == "fps_change"
+    assert result["metadata"]["frame_count"] == 13
+    visual = sorted((row for row in repo.list_evidence(video["id"]) if row["modality"] == "vlm"),
+                    key=lambda row: row["start_ms"])
+    assert len(visual) == 13
+    assert visual[0]["start_ms"] == 0
+    assert result["duration_ms"] - visual[-1]["start_ms"] <= 334
+    # The fixture is 10 FPS: actual source frames quantize 3 FPS buckets to
+    # 300/400 ms spacing instead of inventing intermediate source timestamps.
+    assert max(b["start_ms"] - a["start_ms"] for a, b in zip(visual, visual[1:])) <= 400
+    assert repo.get_query(historical_query["id"])["answer"] == "An earlier answer"
+    scope = ScopeContext(**result["metadata"]["scope"])
+    with closing(repo.connection()) as connection:
+        active = IndexRepository(connection).get_active(scope)
+        assert active.base_index_revision == result["metadata"]["base_index_revision"]
+        assert active.base_index_revision != adaptive["metadata"]["base_index_revision"]
 
 
 def test_provider_retry_runs_under_scheduler_reservation(real_ingestion, monkeypatch):
@@ -177,7 +228,7 @@ def test_provider_retry_runs_under_scheduler_reservation(real_ingestion, monkeyp
 
     monkeypatch.setattr(models, "chat", chat)
     result = service.analyze(video["id"], job["id"], Event())
-    assert result["status"] == "ready" and len(attempts) == 2
+    assert result["status"] == "ready" and len(attempts) == 5
     with closing(repo.connection()) as conn:
         assert conn.execute("SELECT max(attempt) FROM scheduler_work").fetchone()[0] == 2
 
@@ -259,7 +310,7 @@ def test_unavailable_optional_asr_keeps_visual_evidence_with_explicit_gap(real_i
     assert "asr_unavailable" in result["metadata"]["gaps"]
     assert result["metadata"]["modalities"]["asr"]["status"] == "unavailable"
     assert all(row["modality"] == "vlm" for row in result["evidence"])
-    assert len(client.rows) == 3
+    assert len(client.rows) == 13
 
 
 @pytest.mark.parametrize("failure_count", [1, 3])
@@ -286,7 +337,7 @@ def test_optional_asr_retries_then_degrades_only_when_exhausted(real_ingestion, 
         assert "asr_unavailable" in result["metadata"]["gaps"]
         assert result["metadata"]["modalities"]["asr"]["error_code"] == "timeout"
         assert all(row["modality"] == "vlm" for row in result["evidence"])
-        assert len(client.rows) == 3
+        assert len(client.rows) == 13
     else:
         assert "asr_unavailable" not in result["metadata"]["gaps"]
         assert result["metadata"]["modalities"]["asr"]["status"] == "available"
@@ -480,3 +531,41 @@ def test_real_nonzero_start_pts_remain_observed_and_normalized(tmp_path):
     frames = decoder.extract()
     assert frames[0].timestamp_ms == 0
     assert frames[0].pts == min(packet.pts for packet in packets) > 0
+
+
+@pytest.mark.parametrize('rate,duration,origin', [(30, 2, 0), (10, 6, 0), (10, 2, 2),
+                                                (10, 41, 0), (2, 2, 0)])
+def test_preprocessing_default_extracts_three_frames_per_second(tmp_path, rate, duration, origin):
+    import math
+    from fractions import Fraction
+    from xihevideo_causal_qa.app.settings import Settings
+    from xihevideo_causal_qa.media.ffprobe_timestamps import iter_packet_timestamps
+    from xihevideo_causal_qa.media.pts_mapping import build_pts_mapping
+    from xihevideo_causal_qa.services.revision_contracts import OriginalVideoRevision, ProcessingPolicySnapshot
+
+    adapter = importlib.import_module("xihevideo_causal_qa.app.preprocessing_adapter")
+    source = tmp_path / "three-fps.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                    f"testsrc2=size=64x48:rate={rate}:duration={duration}",
+                    "-vf", f"setpts=PTS+{origin}/TB", "-c:v", "mpeg4",
+                    "-y", str(source)], check=True, capture_output=True, timeout=30)
+    settings = Settings(data_dir=tmp_path)
+    runner = adapter.ProbeRunner(settings, Event())
+    packets = tuple(iter_packet_timestamps(str(source), "v:0", runner))
+    revision = OriginalVideoRevision("revision", "video",
+        "sha256:" + hashlib.sha256(source.read_bytes()).hexdigest(), "fingerprint", "timeline", ("test",))
+    policy = ProcessingPolicySnapshot.freeze(
+        {"frame_sampling_method": "fps_change", "mapping_max_error_ms": 2})
+    origin = min(item.pts * Fraction(item.time_base) * 1000 for item in packets)
+    mapping = build_pts_mapping(packets, revision, policy=policy, source_origin_ms=origin,
+                                timestamp_order="decode")
+    decoder = adapter.PreprocessingAdapter(settings, source, tmp_path / "frames", duration * 1000,
+                                           mapping, packets, Event())
+
+    frames = decoder.extract()
+
+    expected = ([math.ceil(Fraction(math.ceil(Fraction(index * rate, 3)) * 1000, rate))
+                 for index in range(duration * 3)] if rate >= 3 else
+                [index * 1000 // rate for index in range(duration * rate)])
+    assert [frame.timestamp_ms for frame in frames] == expected
+    assert len({frame.pts for frame in frames}) == len(frames)

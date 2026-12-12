@@ -1,7 +1,191 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { Element, document, descendants } from './dom-fixture.mjs';
 
 const base = '../../src/xihevideo_causal_qa/app/static/';
+
+async function queryView(query, options = {}) {
+  const { renderQueries } = await import(`${base}views.js`);
+  globalThis.document = document;
+  const container = new Element('div');
+  renderQueries(container, [query], [], 'v1', { loading: false, error: '', pollErrors: {}, busy: false, ...options });
+  return container;
+}
+
+test('successful limited answers retain prose and citations with an informational limitation label', async () => {
+  const view = await queryView({ id: 'q1', status: 'succeeded', answer_status: 'answered_with_limitations',
+    answer: 'Approximately 4-5s', gaps: ['bounded_frame_sampling', 'coarse_boundary'],
+    citations: [{ start_ms: 4000, end_ms: 4100 }] });
+  assert.match(view.textContent, /已回答.*适用范围与精度/);
+  assert.match(view.textContent, /Approximately 4-5s/);
+  assert.doesNotMatch(view.textContent, /证据缺口|服务异常/);
+  const elements = descendants(view);
+  assert.ok(elements.some(node => node.className.includes('limitations')));
+  assert.ok(elements.some(node => node.className === 'citation' && node.dataset.seek === 4000));
+  assert.ok(!elements.some(node => node.dataset.action === 'retry-query'));
+});
+
+for (const code of ['provider_unavailable', 'deadline_exceeded', 'budget_exhausted', 'verification_budget_exhausted',
+  'causal_capability_unavailable', 'agent_model_unavailable', 'query_provider_failed', 'invalid_response',
+  'timeout', 'replay_incomplete', 'query_source_invalid', 'timeline_mismatch', 'manifest_invalid',
+  'retrieval_contract_mismatch', 'invalid_phase_transition', 'definition_invalid']) {
+  test(`historical unresolved ${code} is a retryable service failure without false evidence absence`, async () => {
+    const view = await queryView({ id: 'q1', status: 'unresolved', answer: '现有证据不足以得出结论',
+      gaps: ['bounded_frame_sampling', code], error: { message: 'private-secret' } });
+    assert.match(view.textContent, /服务异常/);
+    assert.doesNotMatch(view.textContent, /现有证据不足|证据缺口|private-secret/);
+    assert.ok(descendants(view).some(node => node.className === 'status-badge bad'));
+    assert.ok(descendants(view).some(node => node.dataset.action === 'retry-query' && !node.disabled));
+  });
+}
+
+test('evidence insufficiency stays distinct from service failure and does not offer blind retry', async () => {
+  const view = await queryView({ id: 'q1', status: 'unresolved', answer_status: 'unresolved',
+    answer: '无法确认变色原因', gaps: ['causal_evidence_incomplete'] });
+  assert.match(view.textContent, /证据不足.*无法确认变色原因.*待补充的证据/);
+  assert.doesNotMatch(view.textContent, /服务异常|causal_evidence_incomplete/);
+  assert.ok(descendants(view).some(node => node.className === 'status-badge warning'));
+  assert.ok(!descendants(view).some(node => node.dataset.action === 'retry-query'));
+});
+
+test('explicit API failure classification wins over transient historical gaps', async () => {
+  const query = { status: 'unresolved', answer_status: 'unresolved', failure_code: null,
+    answer: '无法唯一确认所问事件。', gaps: ['observation_invalid', 'anchor_ambiguous'] };
+  const view = await queryView(query);
+  assert.match(view.textContent, /证据不足.*无法唯一确认所问事件.*待补充的证据/);
+  assert.doesNotMatch(view.textContent, /服务异常/);
+  assert.ok(descendants(view).some(node => node.className === 'status-badge warning'));
+  assert.ok(!descendants(view).some(node => node.dataset.action === 'retry-query'));
+  const { failure_code, ...legacy } = query;
+  const historical = await queryView(legacy);
+  assert.match(historical.textContent, /服务异常/);
+  assert.ok(descendants(historical).some(node => node.dataset.action === 'retry-query'));
+});
+
+test('retained Chinese causal history with no localization match stays evidence insufficient', async () => {
+  const view = await queryView({ status: 'unresolved', question: '为什么画面由蓝色变成黄色？',
+    answer: '已有证据尚不能建立所问事件与原因的联系，无法确定其原因。',
+    gaps: ['no_observations', 'localization_unavailable', 'candidate_unverified'] });
+  assert.match(view.textContent, /证据不足.*无法确定其原因.*待补充的证据/);
+  assert.doesNotMatch(view.textContent, /服务异常|服务暂不可用|no_observations|localization_unavailable|candidate_unverified/);
+  assert.ok(descendants(view).some(node => node.className === 'status-badge warning'));
+  assert.ok(!descendants(view).some(node => node.className === 'status-badge bad' || node.dataset.action === 'retry-query'));
+});
+
+test('refinement and audio limitations have specific Chinese labels without failure styling', async () => {
+  const labels = {
+    bounded_query_frame_sampling: '补充画面采样有限，部分细节可能未被覆盖',
+    query_refinement_window_limited: '补充分析仅覆盖所选时间范围',
+    query_refinement_mapping_missing: '补充画面缺少可靠的时间对应信息',
+    source_audio_verification_missing: '原始音频尚未完成独立核验',
+    source_audio_speech_missing: '原始音频中未获得可核验的语音',
+    query_transcript_segments_truncated: '本次仅核验了部分转写片段',
+  };
+  const view = await queryView({ status: 'succeeded', answer_status: 'answered_with_limitations',
+    answer: '约 4 秒出现红色方块', gaps: Object.keys(labels) });
+  assert.match(view.textContent, /已回答.*约 4 秒出现红色方块.*适用范围与精度/);
+  for (const [code, label] of Object.entries(labels)) {
+    assert.ok(view.textContent.includes(label));
+    assert.ok(!view.textContent.includes(code));
+  }
+  assert.doesNotMatch(view.textContent, /证据缺口|服务异常/);
+  assert.ok(descendants(view).some(node => node.className === 'gaps limitations'));
+  assert.ok(!descendants(view).some(node => /(?:^|\s)(?:bad|warning|error-text|evidence-gaps)(?:\s|$)/.test(node.className) || node.dataset.action === 'retry-query'));
+});
+
+test('refinement and sufficiency stages render translated progress', async () => {
+  for (const [stage, label] of Object.entries({ refining_evidence: '补充核验证据', sufficiency_decision: '评估证据充分性' })) {
+    const view = await queryView({ status: 'running', diagnostics: { stage, elapsed_ms: 12000, complete: false } });
+    assert.ok(view.textContent.includes(label));
+    assert.ok(!view.textContent.includes(stage));
+    assert.match(view.textContent, /已用时 12 秒/);
+  }
+});
+
+test('legacy completed jobs respect unresolved answer envelopes', async () => {
+  for (const status of ['unresolved', 'insufficient_evidence']) {
+    const view = await queryView({ status: 'completed', answer: { status,
+      answer_text: '无法确认原因', gaps: ['causal_evidence_incomplete'] } });
+    assert.match(view.textContent, /证据不足.*无法确认原因.*待补充的证据/);
+    assert.doesNotMatch(view.textContent, /已回答|适用范围与精度/);
+  }
+});
+
+test('legacy failed answer envelopes use safe failure text and retry', async () => {
+  const view = await queryView({ status: 'completed', answer: { status: 'failed', answer_text: 'private-secret' } });
+  assert.match(view.textContent, /服务异常/);
+  assert.doesNotMatch(view.textContent, /private-secret|已回答/);
+  assert.ok(descendants(view).some(node => node.dataset.action === 'retry-query'));
+});
+
+test('pending diagnostics show a translated stage and elapsed time, completed results keep final elapsed', async () => {
+  const query = { id: 'q1', status: 'running', diagnostics: { stage: 'evidence_loading', elapsed_ms: 12500,
+    complete: false, stages: [{ name: 'private-secret', total_ms: 500, count: 1 }], details: 'private-secret' } };
+  let view = await queryView(query);
+  assert.match(view.textContent, /加载视频证据/);
+  assert.match(view.textContent, /已用时 12.5 秒/);
+  assert.doesNotMatch(view.textContent, /private-secret|evidence_loading/);
+  view = await queryView({ ...query, status: 'succeeded', answer: '结果',
+    diagnostics: { ...query.diagnostics, stage: 'completed', complete: true, elapsed_ms: 33594 } });
+  assert.match(view.textContent, /耗时 33.6 秒/);
+  assert.doesNotMatch(view.textContent, /加载视频证据|已用时/);
+});
+
+test('live query stages preserve preparation, verification and cause analysis semantics', async () => {
+  const { stageLabel } = await import(`${base}model.js`);
+  const labels = { preparing: '准备问答', loading_evidence: '加载视频证据', connecting_index: '连接检索服务',
+    preparing_evidence: '准备视频证据', localization_planning: '规划事件定位', anchor_confirm: '核验目标事件',
+    anchor_rank: '筛选候选事件', embedding_decision: '选择检索方式', expand_similar_occurrences: '检索相关事件',
+    selected_anchor: '确认目标事件', boundary_refine: '细化事件时间', temporal_expand: '检索前后证据',
+    evidence_assemble: '核验因果证据', media_context: '补充视频证据', media_analyze: '核验补充证据' };
+  for (const [stage, label] of Object.entries(labels)) assert.equal(stageLabel(stage, 'running'), label);
+});
+
+test('retry respects readiness and cancelled/index-not-ready history does not masquerade as evidence absence', async () => {
+  const failed = await queryView({ status: 'failed', failure_code: 'provider_unavailable', answer_status: 'failed' }, { ready: false });
+  assert.ok(descendants(failed).find(node => node.dataset.action === 'retry-query').disabled);
+  for (const code of ['index_not_ready', 'cancelled']) {
+    const view = await queryView({ status: 'unresolved', answer: '现有证据不足', gaps: [code] });
+    assert.doesNotMatch(view.textContent, /证据不足|服务异常|证据缺口/);
+    assert.match(view.textContent, code === 'cancelled' ? /已取消/ : /等待分析/);
+  }
+});
+
+test('usable success remains readable when a recoverable service warning was retained', async () => {
+  const view = await queryView({ status: 'succeeded', answer_status: 'answered_with_limitations',
+    answer: '可确认事件发生在约 4 秒', gaps: ['coarse_boundary', 'provider_unavailable'] });
+  assert.match(view.textContent, /已回答.*可确认事件.*适用范围与精度/);
+  assert.doesNotMatch(view.textContent, /服务异常|证据缺口/);
+  assert.ok(!descendants(view).some(node => node.dataset.action === 'retry-query'));
+});
+
+test('question controls require ready analysis and use translated admission errors', async () => {
+  const { renderQuestionControls } = await import(`${base}views.js`);
+  const { canAskQuestion, readableError } = await import(`${base}model.js`);
+  assert.equal(typeof renderQuestionControls, 'function');
+  assert.equal(typeof canAskQuestion, 'function');
+  for (const status of ['uploaded', 'pending', 'running', 'failed', 'interrupted', 'cancelled', 'ready']) {
+    const input = new Element('textarea'), submit = new Element('button'), hint = new Element('span');
+    input.value = 'Why?';
+    renderQuestionControls(input, submit, hint, { status }, { locked: false, busy: false });
+    assert.equal(input.disabled, status !== 'ready');
+    assert.equal(submit.disabled, status !== 'ready');
+    assert.equal(canAskQuestion({ status }), status === 'ready');
+    if (status !== 'ready') assert.match(hint.textContent, /分析/);
+  }
+  assert.match(readableError({ code: 'index_not_ready', message: '/private/path' }), /分析/);
+  assert.doesNotMatch(readableError({ code: 'index_not_ready', message: '/private/path' }), /private/);
+  for (const [video, locked, busy, draft, enabled] of [
+    [null, false, false, 'Why?', false], [{ status: 'ready' }, true, false, 'Why?', false],
+    [{ status: 'ready' }, false, true, 'Why?', false], [{ status: 'ready' }, false, false, ' ', false],
+    [{ status: 'ready' }, false, false, 'Why?', true],
+  ]) {
+    const input = new Element('textarea'), submit = new Element('button'), hint = new Element('span');
+    input.value = draft;
+    renderQuestionControls(input, submit, hint, video, { locked, busy });
+    assert.equal(!submit.disabled, enabled);
+  }
+});
 
 test('short evidence spans retain millisecond boundaries without zero-length labels', async () => {
   const { formatSpan } = await import(`${base}model.js`);

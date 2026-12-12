@@ -50,6 +50,12 @@ def test_frames_have_actual_source_timestamps_and_image_content(media_sample, tm
             assert image.convert("L").getextrema()[0] < image.convert("L").getextrema()[1]
 
 
+def test_default_frames_sample_three_times_per_second(media_sample, tmp_path):
+    frames = MediaProcessor(Settings()).frames(media_sample, tmp_path / "default-frames")
+
+    assert [frame.timestamp_ms for frame in frames] == [0, 375, 750, 1000, 1375, 1750]
+
+
 def test_vfr_and_nonzero_source_pts_are_not_replaced_by_uniform_times(media_sample, tmp_path):
     source = tmp_path / "vfr.mkv"
     subprocess.run([

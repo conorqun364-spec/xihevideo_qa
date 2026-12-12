@@ -59,6 +59,10 @@ class ModelProtocolFixture:
             action = payload['allowed_actions'][0]
             return json.dumps({'action': action, **({'requested_policy': self.embedding_policy}
                                                     if action == 'embedding_decision' else {})})
+        if task == 'compose_answer':
+            text = (' '.join(row['description'] for row in payload['claims']) if payload['answerable'] else
+                    'The available observations do not establish the cause of the event.')
+            return json.dumps(dict(answer_text=text, evidence_refs=payload['verified_evidence_refs']))
         if task == 'localize':
             if self.unrelated:
                 return json.dumps({'matches': []})
@@ -67,7 +71,7 @@ class ModelProtocolFixture:
             assert any(item.get('type') == 'image_url' for item in content)
             return json.dumps(dict(event_status=self.verify_status, matches_question=True,
                 action_type='vehicle_stop', subject_refs=['vehicle-1'], object_refs=[],
-                description='The vehicle stops.', evidence_refs=['event'], conflicts=[]))
+                description='The vehicle stops.', evidence_refs=([] if self.unrelated else ['event']), conflicts=[]))
         if task == 'directional':
             assert any(item.get('type') == 'image_url' for item in content)
             if self.missing:
@@ -112,7 +116,7 @@ def fixture(tmp_path, monkeypatch):
     contract = EncoderContract('semantic_text', settings.embedding_model, '1', 3, 'l2', 'cosine',
                                'fixture-text-v1', ('vlm', 'asr', 'ocr'))
     client = FakeMilvusClient()
-    monkeypatch.setattr('xihevideo_causal_qa.app.indexing.MilvusStore', lambda **kwargs: MilvusStore(client))
+    monkeypatch.setattr('xihevideo_causal_qa.app.indexing.create_vector_store', lambda settings: MilvusStore(client))
     rows = []
     with closing(repository.connection()) as conn:
         artifacts = FileSystemArtifactStore(objects, MediaRepository(conn,
@@ -221,7 +225,8 @@ def test_source_mismatch_fails_before_model_calls(fixture):
 def test_invalid_model_relation_cannot_become_a_claim(fixture, bad_relation):
     fixture.models.bad_relation = bad_relation
     result = fixture.service.answer(fixture.query['id'], Event())
-    assert result['status'] == 'unresolved', result
+    assert result['status'] == 'failed', result
+    assert result['error'] == 'observation_invalid'
     assert not result['citations']
 
 
@@ -233,12 +238,12 @@ def test_unrelated_video_does_not_fall_back_to_first_event(fixture):
     assert not result['citations']
 
 
-def test_cancellation_after_proposal_stops_provider_work(fixture):
+def test_cancellation_after_first_provider_stops_further_work(fixture):
     cancel = Event()
     fixture.models.cancel = cancel
     result = fixture.service.answer(fixture.query['id'], cancel)
     assert result['status'] != 'succeeded'
-    assert [task for task, _ in fixture.models.calls] == ['proposal']
+    assert [task for task, _ in fixture.models.calls] == ['localize']
     assert 'cancelled' in result['gaps']
 
 
@@ -249,7 +254,8 @@ def test_common_general_question_uses_verified_core_flow(fixture):
     assert result['status'] == 'succeeded', result
     assert result['envelope']['question_kind'] == 'general'
     assert 'vehicle' in result['answer']
-    assert '\u7ea6' in result['answer'] and 'Approximately' not in result['answer']
+    assert any(task == 'compose_answer' and payload['question'] == query['question']
+               for task, payload in f.models.calls)
     assert any(task == 'verify' for task, _ in f.models.calls)
     assert not any(task == 'directional' for task, _ in f.models.calls)
     with closing(f.repository.connection()) as conn:
@@ -260,7 +266,7 @@ def test_common_general_question_uses_verified_core_flow(fixture):
 def test_video_not_ready_never_calls_providers(fixture):
     fixture.repository.update_video(fixture.video['id'], status='processing')
     result = fixture.service.answer(fixture.query['id'], Event())
-    assert result['status'] == 'unresolved', result
+    assert result['status'] == 'failed', result
     assert 'index_not_ready' in result['gaps']
     assert fixture.models.calls == []
 

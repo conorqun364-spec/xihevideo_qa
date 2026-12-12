@@ -280,15 +280,25 @@ class PtsMappingRow:
 
 @dataclass(frozen=True, slots=True)
 class OriginalPtsMapping:
+    # 这份时间映射所属的具体视频 revision。
     revision: OriginalVideoRevision
+    # 生成映射时使用的、被冻结的媒体处理策略。
     policy: ProcessingPolicySnapshot | None
+    # 原始观测到的局部 PTS 与原始视频 PTS 的配对数据。
     timestamps: tuple[TimestampPair, ...]
+    # 经过规范化和计算后，准备持久化到数据库的映射行。
     rows: tuple[PtsMappingRow, ...]
+    # 原始视频时间轴的起点，单位为毫秒。
     source_origin_ms: Fraction
+    # 本次处理请求的起始时间，单位为毫秒。
     requested_start_ms: int
+    # 时间戳数据采用的排序方式。
     timestamp_order: str
+    # 这套时间映射的版本号，用于区分不同映射结果。
     timestamp_mapping_version: str
+    # 当前映射的状态，例如 valid、invalid 或 pending。
     mapping_status: str
+    # 映射失败或覆盖不完整时记录的原因。
     failure_reasons: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:

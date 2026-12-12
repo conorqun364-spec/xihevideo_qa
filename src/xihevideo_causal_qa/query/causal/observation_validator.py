@@ -18,7 +18,9 @@ from xihevideo_causal_qa.services.revision_contracts import (
     validate_revision_scope,
 )
 from xihevideo_causal_qa.tools.base import CanonicalToolSpec
-from xihevideo_causal_qa.tools.causal.contracts import FACADE_HANDLER_STATUSES, TrustedQueryContext
+from xihevideo_causal_qa.tools.causal.contracts import (
+    CandidateVerificationBatchRequest, FACADE_HANDLER_STATUSES, TrustedQueryContext,
+)
 
 
 _NESTED_FORBIDDEN_FIELDS: dict[CausalRole, frozenset[str]] = {
@@ -407,6 +409,8 @@ def validate_causal_observation(
             valid=False,
             error_code=ErrorCode.OBSERVATION_INVALID,
         )
+    if spec.canonical_name == "verify_video_candidates":
+        return _validate_verification_batch(spec, payload, context)
     baseline = validate_tool_observation(spec.role, payload)
     missing = list(baseline.missing_fields)
     forbidden = set(baseline.forbidden_fields)
@@ -450,6 +454,90 @@ def validate_causal_observation(
         valid=valid,
         missing_fields=resolved_missing,
         forbidden_fields=resolved_forbidden,
+        error_code=None if valid else ErrorCode.OBSERVATION_INVALID,
+    )
+
+
+def _validate_verification_batch(
+    spec: CanonicalToolSpec, payload: Mapping[str, Any], context: TrustedQueryContext,
+) -> ObservationValidation:
+    """Batch success records execution; only its individual observations claim events."""
+    from xihevideo_causal_qa.tools.causal.tool_specs import resolve_canonical_tool
+
+    required = {"status", "query_snapshot_id", "scope", "candidate_ids", "results",
+                "coverage", "source_refs", "provenance"}
+    missing = list(required - set(payload))
+    forbidden = set(payload) - required - {"health_snapshot_id"}
+    missing.extend(f"identity.{name}" for name in _identity_issues(payload, payload, context))
+    if payload.get("status") != ExecutionStatus.SUCCEEDED.value:
+        missing.append("status.batch_executed")
+    if spec.role is not CausalRole.VERIFICATION:
+        missing.append("role")
+    try:
+        ids = CandidateVerificationBatchRequest("batch-observation", payload.get("candidate_ids")).candidate_ids
+    except ContractError:
+        ids = ()
+        missing.append("candidate_ids")
+    rows = payload.get("results")
+    if not isinstance(rows, (tuple, list)) or not rows or len(rows) != len(ids):
+        rows = ()
+        missing.append("results")
+    single_spec = resolve_canonical_tool("verify_video_candidate").spec
+    all_complete = bool(rows)
+    source_refs: list[str] = []
+    expected_gaps: list[str] = []
+    for index, row in enumerate(rows):
+        prefix = f"results.{index}"
+        if not isinstance(row, Mapping):
+            missing.append(prefix)
+            all_complete = False
+            continue
+        validation = validate_causal_observation(single_spec, row, context)
+        if not validation.valid:
+            missing.extend(f"{prefix}.{field}" for field in validation.missing_fields)
+            forbidden.update(f"{prefix}.{field}" for field in validation.forbidden_fields)
+            missing.append(f"{prefix}.observation")
+        aggregate = row.get("verification_aggregate")
+        if not isinstance(aggregate, Mapping) or aggregate.get("candidate_id") != ids[index]:
+            missing.append(f"{prefix}.candidate_id")
+        coverage = row.get("coverage")
+        complete = isinstance(coverage, Mapping) and coverage.get("complete") is True
+        all_complete = all_complete and complete and row.get("status") == "succeeded"
+        child_gaps = coverage.get("gaps") if isinstance(coverage, Mapping) else None
+        if not isinstance(child_gaps, (tuple, list)) or any(not isinstance(gap, str) or not gap.strip() for gap in child_gaps):
+            missing.append(f"{prefix}.coverage.gaps")
+        else:
+            expected_gaps.extend(f"candidate:{ids[index]}:{gap}" for gap in child_gaps)
+        refs = row.get("source_refs")
+        if not isinstance(refs, (tuple, list)) or not refs or any(not isinstance(ref, str) or not ref.strip() for ref in refs):
+            missing.append(f"{prefix}.source_refs")
+        else:
+            source_refs.extend(refs)
+            diagnostic_refs = tuple(ref for ref in refs if ref.startswith("query-snapshot:"))
+            if diagnostic_refs:
+                if (row.get("status") == "succeeded" or complete
+                        or tuple(refs) != (f"query-snapshot:{context.snapshot.query_snapshot_id}",)
+                        or not isinstance(aggregate, Mapping)
+                        or aggregate.get("event_status") != "unresolved"
+                        or aggregate.get("event_fields")):
+                    missing.append(f"{prefix}.diagnostic_only")
+    coverage = payload.get("coverage")
+    if (not isinstance(coverage, Mapping) or set(coverage) != {"complete", "gaps"}
+            or type(coverage.get("complete")) is not bool or coverage["complete"] != all_complete):
+        missing.append("coverage.complete")
+    gaps = coverage.get("gaps") if isinstance(coverage, Mapping) else None
+    if not isinstance(gaps, (tuple, list)) or tuple(gaps) != tuple(expected_gaps):
+        missing.append("coverage.gaps")
+    refs = payload.get("source_refs")
+    if not isinstance(refs, (tuple, list)) or tuple(refs) != tuple(dict.fromkeys(source_refs)):
+        missing.append("source_refs.union")
+    provenance = payload.get("provenance")
+    if not isinstance(provenance, (tuple, list)) or not provenance or any(not isinstance(ref, str) or not ref.strip() for ref in provenance):
+        missing.append("provenance")
+    valid = not missing and not forbidden
+    return ObservationValidation(
+        role=spec.role, valid=valid, missing_fields=tuple(sorted(set(missing))),
+        forbidden_fields=tuple(sorted(forbidden)),
         error_code=None if valid else ErrorCode.OBSERVATION_INVALID,
     )
 

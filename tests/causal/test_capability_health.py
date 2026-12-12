@@ -96,12 +96,27 @@ def test_single_verifier_failure_reports_missing_verification_role() -> None:
         provider_version="verifier-v2",
         reason_code="provider_probe_failed",
     )
-    report = preflight_causal_capabilities(make_preflight(make_snapshot(tool_health=health)))
+    context = make_preflight(make_snapshot(tool_health=health))
+    # A legacy caller has only granted the single tool, so the new batch tool cannot rescue it.
+    context = replace(context, allowed_tool_names=context.allowed_tool_names - {"verify_video_candidates"})
+    report = preflight_causal_capabilities(context)
 
     assert report.available is False
     assert report.missing_roles == (CausalRole.VERIFICATION,)
     assert report.failed_tools["verify_video_candidate"] == "provider_probe_failed"
     assert report.error_code is ErrorCode.CAUSAL_CAPABILITY_UNAVAILABLE
+
+
+def test_explicitly_granted_healthy_batch_preserves_verification_role() -> None:
+    health = healthy_tool_health()
+    health["verify_video_candidate"] = ToolHealth.failed(
+        provider_version="verifier-v2", reason_code="provider_probe_failed",
+    )
+    report = preflight_causal_capabilities(make_preflight(make_snapshot(tool_health=health)))
+    assert report.available is True
+    assert CausalRole.VERIFICATION in report.available_roles
+    assert report.failed_tools["verify_video_candidate"] == "provider_probe_failed"
+    assert "verify_video_candidates" in report.provider_versions
 
 
 def test_index_not_ready_degrades_embedding_without_disabling_locator_path() -> None:

@@ -31,6 +31,14 @@ _ALIASES = {
     "milvus_uri": ("XIHERA_MILVUS_URI", "MILVUS_URI"),
     "ffmpeg": ("FFMPEG_BINARY",),
     "ffprobe": ("FFPROBE_BINARY",),
+    "model_store_dir": ("XIHEVIDEO_MODEL_STORE_ROOT",),
+    "ocr_model": ("XIHEVIDEO_OCR_MODEL",),
+    "ocr_base_url": ("XIHEVIDEO_OCR_BASE_URL",),
+    "ocr_api_key": ("XIHEVIDEO_OCR_API_KEY",),
+    "ocr_endpoint_path": ("XIHEVIDEO_OCR_ENDPOINT_PATH",),
+    "vision_chat_model": ("XIHEVIDEO_SMALL_VISION_CHAT_MODEL",),
+    "model_tool_endpoints": ("XIHEVIDEO_SMALL_VISION_MODEL_ENDPOINTS",),
+    "action_device": ("XIHEVIDEO_SLOW_R50_AVA_DEVICE",),
 }
 
 
@@ -59,12 +67,22 @@ class Settings:
     asr_model: str = "speech-to-text"
     tls_verify: bool = True
     timeout: float = 120.0
+    vector_backend: str = "sqlite"
+    vector_database_path: Path | None = field(default=None, repr=False)
     milvus_uri: str = field(default="http://127.0.0.1:19530", repr=False)
     ffmpeg: str = "ffmpeg"
     ffprobe: str = "ffprobe"
     max_upload_bytes: int = 512 * 1024 * 1024
     max_duration_seconds: float = 1800.0
     max_workers: int = 2
+    caption_concurrency: int = 2
+    embedding_batch_size: int = 32
+    query_optimization_enabled: bool = False
+    query_verification_concurrency: int = 2
+    query_verification_batch_size: int = 4
+    query_model_timeout_seconds: float = 45.0
+    query_timeout_seconds: float = 180.0
+    frame_sampling_method: str = "fps_change"
     database_url: str | None = field(default=None, repr=False)
     object_store: str = "filesystem"
     s3_endpoint: str = field(default="", repr=False)
@@ -73,22 +91,59 @@ class Settings:
     s3_secret_access_key: str = field(default="", repr=False)
     s3_session_token: str = field(default="", repr=False)
     s3_region: str = "us-east-1"
+    database_path: Path | None = field(default=None, repr=False)
+    objects_dir: Path | None = field(default=None, repr=False)
+    model_store_dir: Path = Path('modelstore')
+    ocr_model: str = 'ch-pt-ocr-v4'
+    ocr_base_url: str = field(default='', repr=False)
+    ocr_api_key: str = field(default='', repr=False)
+    ocr_endpoint_path: str = '/api/v1/ocr/images'
+    vision_chat_model: str = ''
+    model_tool_endpoints: str = '{}'
+    action_device: str = 'auto'
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "data_dir", Path(self.data_dir).expanduser())
+        object.__setattr__(self, 'model_store_dir', Path(self.model_store_dir).expanduser())
+        import json
+        try:
+            endpoints = json.loads(self.model_tool_endpoints)
+            if not isinstance(endpoints, dict) or any(not isinstance(key,str) or not isinstance(value,list)
+                    or any(not isinstance(path,str) or not path.startswith('/') or path.startswith('//')
+                           or '?' in path or '#' in path for path in value) for key,value in endpoints.items()):
+                raise ValueError
+        except (ValueError,TypeError):
+            raise ValueError('Invalid model tool endpoints') from None
+        if (not self.ocr_endpoint_path.startswith('/') or self.ocr_endpoint_path.startswith('//')
+                or any(char in self.ocr_endpoint_path for char in ('?', '#','\n','\r'))):
+            raise ValueError('Invalid OCR endpoint path')
+        if self.action_device not in {'auto','cpu','cuda'}:
+            raise ValueError('Invalid action model device')
+        for name in ("database_path", "objects_dir", "vector_database_path"):
+            value = getattr(self, name)
+            object.__setattr__(self, name, Path(value).expanduser() if value is not None and str(value).strip() else None)
         for name in ("port", "max_workers", "max_upload_bytes"):
             value = getattr(self, name)
             if type(value) is not int or value <= 0 or (name == "port" and value > 65535):
                 raise ValueError(f"Invalid XIHE_{name.upper()}")
-        for name in ("timeout", "max_duration_seconds"):
+        for name, maximum in (("caption_concurrency", 8), ("embedding_batch_size", 128),
+                              ("query_verification_concurrency", 4), ("query_verification_batch_size", 4)):
+            value = getattr(self, name)
+            if type(value) is not int or not 1 <= value <= maximum:
+                raise ValueError(f"Invalid XIHE_{name.upper()}")
+        for name in ("timeout", "max_duration_seconds", "query_model_timeout_seconds", "query_timeout_seconds"):
             value = getattr(self, name)
             if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
                 raise ValueError(f"Invalid XIHE_{name.upper()}")
-        for name in ("tls_verify", "agent_enable_thinking"):
+        for name in ("tls_verify", "agent_enable_thinking", "query_optimization_enabled"):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"Invalid XIHE_{name.upper()}")
         if self.object_store not in {"filesystem", "s3"}:
             raise ValueError("Invalid object_store: expected filesystem or s3")
+        if self.vector_backend not in {"sqlite", "milvus"}:
+            raise ValueError("Invalid XIHE_VECTOR_BACKEND: expected sqlite or milvus")
+        if self.frame_sampling_method not in {"fps_change", "curvestream"}:
+            raise ValueError("Invalid frame sampling method")
         if self.asr_protocol not in {"openai", "websocket"}:
             raise ValueError("Invalid XIHE_ASR_PROTOCOL")
         if self.asr_endpoint_path and (not self.asr_endpoint_path.startswith("/")
@@ -97,6 +152,10 @@ class Settings:
             raise ValueError("Invalid XIHE_ASR_ENDPOINT_PATH")
         if not self.asr_protocol_model.strip():
             raise ValueError("Invalid ASR protocol configuration")
+
+    @property
+    def vector_path(self) -> Path:
+        return self.vector_database_path or self.data_dir / "vectors.sqlite3"
 
     @classmethod
     def from_env(cls, *, config_files: Iterable[str | Path] | str | Path | None = None,
@@ -129,11 +188,13 @@ class Settings:
             if value is None:
                 continue
             try:
-                if item.name in {"port", "max_workers", "max_upload_bytes"}:
+                if item.name in {"port", "max_workers", "max_upload_bytes",
+                                 "caption_concurrency", "embedding_batch_size", "query_verification_concurrency",
+                                 "query_verification_batch_size"}:
                     value = int(value)
-                elif item.name in {"timeout", "max_duration_seconds"}:
+                elif item.name in {"timeout", "max_duration_seconds", "query_model_timeout_seconds", "query_timeout_seconds"}:
                     value = float(value)
-                elif item.name in {"tls_verify", "agent_enable_thinking"}:
+                elif item.name in {"tls_verify", "agent_enable_thinking", "query_optimization_enabled"}:
                     normalized = value.strip().lower()
                     if normalized not in {"true", "false", "yes", "no", "1", "0", "on", "off"}:
                         raise ValueError

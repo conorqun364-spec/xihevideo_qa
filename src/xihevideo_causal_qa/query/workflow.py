@@ -13,16 +13,18 @@ from xihevideo_causal_qa.query.causal.contracts import (
     BoundaryPrecision, CausalPhase, EventOccurrence, QueryRequest,
 )
 from xihevideo_causal_qa.query.causal.phase_controller import CausalPhaseController
-from xihevideo_causal_qa.query.causal.candidate_ranking import rank_localization, merge_candidates, cached_candidates
+from xihevideo_causal_qa.query.causal.candidate_ranking import QualifiedCandidateSet, rank_localization, merge_candidates, cached_candidates
 from xihevideo_causal_qa.query.causal.candidate_verifier import VerificationBudget
 from xihevideo_causal_qa.query.causal.localization import plan_locator_roles
 from xihevideo_causal_qa.query.causal.embedding_decision import decide_embedding
 from xihevideo_causal_qa.query.causal.temporal_plan import build_temporal_plan
-from xihevideo_causal_qa.query.causal.answer_renderer import check_sufficiency, before_final_answer, render_answer
+from xihevideo_causal_qa.query.causal.answer_renderer import (
+    check_sufficiency, before_final_answer, render_answer, answer_gaps, verified_packet_claims,
+)
 from xihevideo_causal_qa.query.causal.boundary_refiner import refine_boundary
 from xihevideo_causal_qa.query.causal.evidence_packet import packet_audit
 from xihevideo_causal_qa.query.causal.observation_validator import validate_causal_observation
-from xihevideo_causal_qa.query.intent_router import QuestionKind, classify_question_kind
+from xihevideo_causal_qa.query.intent_router import QuestionKind, classify_question_kind, asks_first_occurrence
 from xihevideo_causal_qa.query.query_snapshot import QueryConfig
 from xihevideo_causal_qa.runtime.errors import ContractError, ErrorCode, ExecutionStatus
 from xihevideo_causal_qa.runtime.definitions import AgentDefinition
@@ -43,12 +45,21 @@ class QueryPorts:
     candidate_sink: object = None
     cancellation_token: object = None
     evidence_gaps: tuple[str, ...] = ()
+    deterministic_actions: bool = False
+    progress: object = None
+    refine_candidates: object = None
+    answer_generator: object = None
+    plan_candidates: object = None
 
     def __post_init__(self):
         if (not isinstance(self.evidence_gaps, (tuple, list)) or len(self.evidence_gaps) > 128 or
                 any(not isinstance(gap, str) or not gap.strip() or len(gap) > 256 for gap in self.evidence_gaps)):
             raise ContractError(ErrorCode.CONTRACT_INVALID, 'evidence gaps must be bounded nonempty strings')
         object.__setattr__(self, 'evidence_gaps', tuple(dict.fromkeys(self.evidence_gaps)))
+        if (not isinstance(self.deterministic_actions, bool) or
+                any(value is not None and not callable(value)
+                    for value in (self.progress, self.refine_candidates, self.answer_generator, self.plan_candidates))):
+            raise ContractError(ErrorCode.CONTRACT_INVALID, 'invalid query execution ports')
 
 
 def frozen_config(config, rollout_context, snapshot, run):
@@ -151,7 +162,9 @@ def _run(engine, context, config, ports, kind, records, run):
     transcript = TranscriptStore(engine.repository, run_id=run.run_id, trace_id=run.trace_id)
     gaps, occurrences = list(ports.evidence_gaps), []
     verified_descriptions = {}
+    attempted_candidates = {}
     descriptive = kind in (QuestionKind.GENERAL, QuestionKind.TEMPORAL_LOCALIZATION)
+    first_occurrence = asks_first_occurrence(snapshot)
     budget = VerificationBudget(config.verification_limit)
     if ports.embedding_facade is not None:
         budget.limit = min(budget.limit, ports.embedding_facade.policy.verification_candidate_cap)
@@ -159,6 +172,8 @@ def _run(engine, context, config, ports, kind, records, run):
     call_no = 0
     last_observation = {}
     terminal_status = ExecutionStatus.SUCCEEDED
+    audit = None
+    packet = None
 
     def trace(action, payload, entry_kind='decision'):
         transcript.append_decision(run.trace_id, dict(entry_kind=entry_kind, phase=state.current_phase,
@@ -171,9 +186,10 @@ def _run(engine, context, config, ports, kind, records, run):
         state = controller.advance(state, action)
         engine._last_state = state
         trace(action, {})
+        if ports.progress is not None:
+            ports.progress(action)
 
-    def propose(action, choices=()):
-        nonlocal model_turns
+    def guard_model_work():
         current = engine.repository.get_run(run.run_id)
         now = engine.clock()
         if current.cancel_requested_at is not None or current.status is ExecutionStatus.CANCELLED:
@@ -186,8 +202,18 @@ def _run(engine, context, config, ports, kind, records, run):
             if ports.cancellation_token.run_id != run.run_id:
                 raise ContractError(ErrorCode.CONTRACT_INVALID, 'cancellation token belongs to another run')
             ports.cancellation_token.guard_new_work(now=now)
+
+    def propose(action, choices=()):
+        nonlocal model_turns
+        guard_model_work()
         if ports.model is None:
             return {}
+        if ports.deterministic_actions and action != 'embedding_decision' and len(choices) <= 1:
+            proposal = {'action': action}
+            if choices:
+                proposal['candidate_id'] = choices[0]
+            trace('deterministic_action', proposal)
+            return proposal
         if model_turns >= min(config.max_model_turns, engine.definition.max_turns):
             raise ContractError(ErrorCode.BUDGET_EXHAUSTED, 'model turn budget exhausted')
         model_turns += 1
@@ -206,6 +232,54 @@ def _run(engine, context, config, ports, kind, records, run):
         records.put(run.run_id, 'model', str(model_turns), dict(proposal))
         trace('model_choice', dict(proposal))
         return proposal
+
+    def generate_answer(*, reason=None):
+        nonlocal model_turns
+        if ports.answer_generator is None:
+            return None
+        guard_model_work()
+        if model_turns >= min(config.max_model_turns, engine.definition.max_turns):
+            raise ContractError(ErrorCode.BUDGET_EXHAUSTED, 'answer model turn budget exhausted')
+        model_turns += 1
+        answerable = reason is None and audit is not None and audit.passed
+        context_claims = verified_packet_claims(packet, occurrences, authority)
+        refs = tuple(dict.fromkeys((*(row['evidence_ref'] for row in context_claims),
+            *(row['evidence_ref'] for row in (audit.claims if audit is not None else ())),
+            *(ref for occurrence in occurrences for ref in occurrence.supporting_evidence_ids))))
+        payload = dict(question=snapshot.original_user_query_text, question_kind=kind.value,
+            search_span=snapshot.search_span, answerable=answerable,
+            reason=reason or audit.reason, causal_level=audit.causal_level if answerable else None,
+            claims=audit.claims if audit is not None else (),
+            context_claims=context_claims,
+            verified_evidence_refs=refs,
+            observations=[dict(start_ms=item.span.start_ms, end_ms=item.span.end_ms,
+                boundary_precision=item.boundary_precision.value, action_type=item.action_type,
+                subject_refs=item.subject_refs, evidence_refs=item.supporting_evidence_ids,
+                **verified_descriptions.get(item.verification_aggregate_id, {})) for item in occurrences],
+            gaps=tuple(dict.fromkeys((*gaps, *(answer_gaps(audit, occurrences) if audit is not None else ())))))
+        # Give adapters a detached JSON value, never the live authority objects.
+        payload = json.loads(canonical_json(payload))
+        records.put(run.run_id, 'model', 'answer-request', payload)
+        if ports.progress is not None:
+            ports.progress('answering')
+        try:
+            generated = ports.answer_generator(payload)
+        except ContractError:
+            raise
+        except Exception as exc:
+            guard_model_work()
+            raise ContractError(ErrorCode.PROVIDER_UNAVAILABLE, 'answer generation provider unavailable') from exc
+        guard_model_work()
+        if (not isinstance(generated, Mapping) or set(generated) != {'answer_text', 'evidence_refs'} or
+                not isinstance(generated['answer_text'], str) or not generated['answer_text'].strip() or
+                len(generated['answer_text']) > 32000 or
+                not isinstance(generated['evidence_refs'], (list, tuple)) or
+                any(not isinstance(ref, str) or ref not in refs for ref in generated['evidence_refs']) or
+                (answerable and not generated['evidence_refs'])):
+            raise ContractError(ErrorCode.OBSERVATION_INVALID, 'generated answer text or references are invalid')
+        records.put(run.run_id, 'model', 'answer-generation', dict(generated))
+        trace('model_answer', {'answer_digest': sha256_digest(generated), 'answerable': answerable})
+        return generated
 
     def external(name, payload, *, physical_phase=None):
         nonlocal call_no, last_observation
@@ -233,6 +307,9 @@ def _run(engine, context, config, ports, kind, records, run):
         for candidate in value.get('candidates', ()):
             if isinstance(candidate.get('scope'), dict):
                 candidate['scope'] = ScopeContext(**candidate['scope'])
+        for child in value.get('results', ()):
+            if isinstance(child.get('scope'), dict):
+                child['scope'] = ScopeContext(**child['scope'])
         usable_partial = value.get('status') == 'partial' and result.attempt.error_code is ErrorCode.CAUSAL_EVIDENCE_INCOMPLETE
         if result.attempt.status is not ExecutionStatus.SUCCEEDED and not usable_partial:
             gaps.extend(value.get('coverage', {}).get('gaps', ()))
@@ -250,8 +327,17 @@ def _run(engine, context, config, ports, kind, records, run):
             provenance=('query:external:v1',), coverage_gaps=tuple(value.get('coverage', {}).get('gaps', ())), created_at=engine.clock()))
         return value
 
-    def verify(candidates):
+    def verify(candidates, *, reserve_refinement=False):
+        if config.verification_batches_enabled and not first_occurrence:
+            return verify_batches(candidates, reserve_refinement=reserve_refinement)
+        if first_occurrence:
+            candidates = sorted(candidates, key=lambda candidate: (candidate.span.start_ms, -candidate.retrieval_score))
         for candidate in candidates:
+            if first_occurrence and occurrences:
+                break
+            attempted_candidates[candidate.candidate_id] = candidate
+            if reserve_refinement and not occurrences and budget.used >= budget.limit - min(2, budget.limit // 2):
+                continue
             scheduled = budget.schedule(candidate.candidate_id)
             if candidate.candidate_id not in seen_candidates:
                 records.put(run.run_id, 'overlay', candidate.candidate_id, {'candidate': candidate, 'scheduled': scheduled})
@@ -268,36 +354,109 @@ def _run(engine, context, config, ports, kind, records, run):
             try:
                 value = external('verify_video_candidate', {'candidate_id': candidate.candidate_id})
             except ContractError as exc:
-                if exc.code in (ErrorCode.PROVIDER_UNAVAILABLE, ErrorCode.DEADLINE_EXCEEDED):
+                if exc.code in (ErrorCode.PROVIDER_UNAVAILABLE, ErrorCode.OBSERVATION_INVALID,
+                                ErrorCode.CAUSAL_EVIDENCE_INCOMPLETE):
                     gaps.append(exc.code.value)
                     continue
                 raise
-            aggregate = value['verification_aggregate']
-            if aggregate.get('candidate_id') != candidate.candidate_id:
-                raise ContractError(ErrorCode.OBSERVATION_INVALID, 'orphan verification result')
-            fields = aggregate.get('event_fields', {})
-            if (aggregate.get('event_status') != 'confirmed' or aggregate.get('conflicts') or
-                not value['coverage']['complete'] or value['coverage'].get('gaps')):
+            record_verified(candidate, value)
+
+    def record_verified(candidate, value):
+        aggregate = value['verification_aggregate']
+        if aggregate.get('candidate_id') != candidate.candidate_id:
+            raise ContractError(ErrorCode.OBSERVATION_INVALID, 'orphan verification result')
+        fields = aggregate.get('event_fields', {})
+        if (aggregate.get('event_status') != 'confirmed' or aggregate.get('conflicts') or
+            not value['coverage']['complete'] or value['coverage'].get('gaps')):
+            return
+        if not isinstance(fields.get('action_type'), str) or not fields['action_type']:
+            gaps.append('verification_fields_incomplete')
+            return
+        occurrence = authority.issue_confirmed_occurrence(occurrence_revision=1, canonical_event_id=None,
+            span=candidate.span, action_type=fields['action_type'], subject_refs=tuple(fields.get('subject_refs', ())),
+            object_refs=tuple(fields.get('object_refs', ())), member_observation_ids=(candidate.candidate_id,),
+            supporting_evidence_ids=tuple(value['source_refs']), contradicting_evidence_ids=(),
+            verification_aggregate_id=sha256_digest(aggregate), boundary_refinement_result_id=None,
+            boundary_precision=BoundaryPrecision.COARSE, created_at=engine.clock())
+        occurrences.append(occurrence)
+        # Only independently verified event fields may enter a descriptive
+        # answer. Retrieval captions and model proposals never write claims.
+        description = fields.get('description', fields['action_type'])
+        if isinstance(description, str) and description.strip():
+            verified_descriptions[occurrence.verification_aggregate_id] = {
+                'description': description, 'verification_aggregate_id': occurrence.verification_aggregate_id,
+            }
+        if kind is QuestionKind.TEMPORAL_LOCALIZATION:
+            timestamp = fields.get('observation_time_ms')
+            if type(timestamp) is int and candidate.span.start_ms == timestamp:
+                verified_descriptions[occurrence.verification_aggregate_id] = {
+                    'observation_time_ms': timestamp,
+                    'description': fields.get('description', fields['action_type']),
+                    'verification_aggregate_id': occurrence.verification_aggregate_id,
+                    **({
+                        'first_visible_ms': fields['first_visible_ms'],
+                        'prior_frame_ms': fields['prior_frame_ms'],
+                    } if type(fields.get('first_visible_ms')) is int and
+                        type(fields.get('prior_frame_ms')) is int and
+                        fields['prior_frame_ms'] < timestamp and
+                        fields['first_visible_ms'] == timestamp else {}),
+                }
+        records.put(run.run_id, 'anchor', occurrence.occurrence_revision_id, occurrence)
+    def verify_batches(candidates, *, reserve_refinement=False):
+        candidates = tuple(candidates)
+        # Keep deferred candidates available when refinement releases its reserve.
+        for candidate in candidates:
+            attempted_candidates[candidate.candidate_id] = candidate
+        offset = 0
+        while offset < len(candidates):
+            scheduled = []
+            wave_limit = min(8, budget.limit - budget.used)
+            if reserve_refinement and not occurrences:
+                wave_limit = max(0, wave_limit - min(2, budget.limit // 2))
+            if not wave_limit:
+                if budget.used >= budget.limit and any(
+                        candidate.candidate_id not in budget.candidate_ids for candidate in candidates[offset:]):
+                    gaps.append('verification_budget_exhausted')
+                break
+            while offset < len(candidates) and len(scheduled) < wave_limit:
+                candidate = candidates[offset]
+                offset += 1
+                attempted_candidates[candidate.candidate_id] = candidate
+                if (candidate.scope != snapshot.scope or candidate.base_index_revision != snapshot.base_index_revision
+                        or candidate.index_generations != snapshot.index_generations):
+                    raise ContractError(ErrorCode.REVISION_MISMATCH, 'candidate scope mismatch')
+                accepted = budget.schedule(candidate.candidate_id)
+                if candidate.candidate_id not in seen_candidates:
+                    records.put(run.run_id, 'overlay', candidate.candidate_id,
+                                {'candidate': candidate, 'scheduled': accepted})
+                    seen_candidates.add(candidate.candidate_id)
+                if accepted:
+                    if ports.candidate_sink:
+                        ports.candidate_sink(candidate, context)
+                    scheduled.append(candidate)
+            if not scheduled:
                 continue
-            if not isinstance(fields.get('action_type'), str) or not fields['action_type']:
-                gaps.append('verification_fields_incomplete')
+            guard_model_work()
+            try:
+                value = external('verify_video_candidates',
+                                 {'candidate_ids': tuple(c.candidate_id for c in scheduled)})
+            except ContractError as exc:
+                if exc.code not in (ErrorCode.PROVIDER_UNAVAILABLE, ErrorCode.OBSERVATION_INVALID,
+                                    ErrorCode.CAUSAL_EVIDENCE_INCOMPLETE):
+                    raise
+                gaps.append(exc.code.value)
                 continue
-            occurrence = authority.issue_confirmed_occurrence(occurrence_revision=1, canonical_event_id=None,
-                span=candidate.span, action_type=fields['action_type'], subject_refs=tuple(fields.get('subject_refs', ())),
-                object_refs=tuple(fields.get('object_refs', ())), member_observation_ids=(candidate.candidate_id,),
-                supporting_evidence_ids=tuple(value['source_refs']), contradicting_evidence_ids=(),
-                verification_aggregate_id=sha256_digest(aggregate), boundary_refinement_result_id=None,
-                boundary_precision=BoundaryPrecision.COARSE, created_at=engine.clock())
-            occurrences.append(occurrence)
-            # Only independently verified event fields may enter a descriptive
-            # answer. Retrieval captions and model proposals never write claims.
-            if kind is QuestionKind.GENERAL:
-                description = fields.get('description', fields['action_type'])
-                if isinstance(description, str) and description.strip():
-                    verified_descriptions[occurrence.verification_aggregate_id] = {
-                        'description': description, 'verification_aggregate_id': occurrence.verification_aggregate_id,
-                    }
-            records.put(run.run_id, 'anchor', occurrence.occurrence_revision_id, occurrence)
+            children = value.get('results', ())
+            by_id = {row['verification_aggregate']['candidate_id']: row for row in children}
+            if set(by_id) != {c.candidate_id for c in scheduled} or len(by_id) != len(children):
+                raise ContractError(ErrorCode.OBSERVATION_INVALID, 'batch result identities changed')
+            for candidate in scheduled:
+                row = by_id[candidate.candidate_id]
+                gaps.extend(row.get('coverage', {}).get('gaps', ()))
+                if row.get('status') == 'succeeded':
+                    record_verified(candidate, row)
+                elif row.get('technical_error'):
+                    gaps.append(row['technical_error']['error_code'])
 
     def fallback():
         nonlocal state
@@ -313,7 +472,15 @@ def _run(engine, context, config, ports, kind, records, run):
             gaps.append('query_only_fallback_unavailable')
             return ()
         request_id = f'{run.run_id}:fallback'
-        external('search_video_embeddings', {'request_id': request_id}, physical_phase=CausalPhase.EMBEDDING_DECISION)
+        try:
+            external('search_video_embeddings', {'request_id': request_id}, physical_phase=CausalPhase.EMBEDDING_DECISION)
+        except ContractError as exc:
+            if ports.refine_candidates is None or exc.code not in (
+                    ErrorCode.PROVIDER_UNAVAILABLE, ErrorCode.OBSERVATION_INVALID,
+                    ErrorCode.CAUSAL_EVIDENCE_INCOMPLETE):
+                raise
+            gaps.append(exc.code.value)
+            return ()
         result = ports.embedding_facade.result_for(request_id)
         records.put(run.run_id, 'embedding', request_id, result)
         return result.candidates
@@ -326,52 +493,125 @@ def _run(engine, context, config, ports, kind, records, run):
         if not config.phase3c_ready or (config.embedding_enabled and not config.phase3d_ready):
             raise ContractError(ErrorCode.INDEX_NOT_READY, 'required evidence/index generation is not ready')
         advance('localization_planning')
-        advance('anchor_localize')
-        candidates = cached_candidates(ports.cached_anchors, context, run.trace_id)
-        if not candidates.candidates:
-            propose('locate_video_candidates')
+        retrieval_first_used = config.retrieval_first_enabled and config.embedding_enabled and ports.embedding_facade is not None
+        initial_candidates = ()
+        if retrieval_first_used:
+            advance('retrieval_first')
+            request_id = f'{run.run_id}:initial-retrieval'
             try:
-                value = external('locate_video_candidates', {'locator_roles': plan_locator_roles(snapshot, context.allowed_locator_roles)})
+                external('search_video_embeddings', {'request_id': request_id})
+                initial = ports.embedding_facade.result_for(request_id)
+                records.put(run.run_id, 'embedding', request_id, initial)
+                initial_candidates = initial.candidates
+                if ports.plan_candidates is not None:
+                    planned = ports.plan_candidates(initial_candidates, context)
+                    initial_candidates = planned.candidates
+                    gaps.extend(planned.gaps)
+                    records.put(run.run_id, 'ranking', 'initial-retrieval', planned)
             except ContractError as exc:
-                if exc.code not in (ErrorCode.LOCALIZATION_UNAVAILABLE, ErrorCode.PROVIDER_UNAVAILABLE, ErrorCode.CAUSAL_EVIDENCE_INCOMPLETE):
+                if exc.code not in (ErrorCode.PROVIDER_UNAVAILABLE, ErrorCode.OBSERVATION_INVALID,
+                                    ErrorCode.CAUSAL_EVIDENCE_INCOMPLETE):
                     raise
-                gaps.append('localization_unavailable')
-                value = {'localization_observations': (), 'coverage': {'gaps': tuple(gaps)}}
-            candidates = rank_localization(value, context)
+                gaps.append(exc.code.value)
+            if initial_candidates:
+                advance('anchor_confirm')
+                # A weak retrieval must leave room for newly localized evidence,
+                # including general queries that have no refinement hook.
+                verify(initial_candidates, reserve_refinement=True)
+            if not occurrences:
+                advance('localization_fallback')
         else:
-            trace('fresh_cached_anchor', {'requires_verification': True})
-        advance('anchor_rank')
-        records.put(run.run_id, 'ranking', state.state_id, candidates)
-        trace('anchor_rank', {'qualified_count': candidates.qualified_count, 'gap_ranges': candidates.gaps})
-        selected = candidates.candidates
-        if not selected:
-            selected = fallback()
-        else:
-            advance('embedding_decision')
-            proposal = propose('embedding_decision')
-            decision = decide_embedding(snapshot, candidates, proposal.get('requested_policy'), enabled=config.embedding_enabled,
-                available=ports.embedding_facade is not None, forced=config.force_embedding)
-            records.put(run.run_id, 'embedding', state.state_id, decision)
-            if decision.effective_policy.value in ('use_embedding', 'embedding_required'):
-                ports.embedding_facade.register_seeds(candidates.seeds, context)
-                advance('expand_similar_occurrences')
-                request_id = f'{run.run_id}:expand'
-                try:
-                    external('expand_similar_occurrences', {'request_id': request_id, 'retrieval_seed_ids': decision.retrieval_seed_ids})
-                    expansion = ports.embedding_facade.result_for(request_id)
-                    records.put(run.run_id, 'embedding', request_id, expansion)
-                    selected = merge_candidates(selected, expansion.candidates)
-                except ContractError as exc:
-                    gaps.append(exc.code.value)
-        advance('anchor_confirm')
-        verify(selected)
-        if not occurrences and not budget.fallback_used:
-            selected = fallback()
-            advance('anchor_confirm')
-            verify(selected)
+            advance('anchor_localize')
         if not occurrences:
+            candidates = cached_candidates(ports.cached_anchors, context, run.trace_id)
+            if not candidates.candidates:
+                propose('locate_video_candidates')
+                try:
+                    value = external('locate_video_candidates', {'locator_roles': plan_locator_roles(snapshot, context.allowed_locator_roles)})
+                except ContractError as exc:
+                    if exc.code not in (ErrorCode.LOCALIZATION_UNAVAILABLE, ErrorCode.PROVIDER_UNAVAILABLE, ErrorCode.CAUSAL_EVIDENCE_INCOMPLETE):
+                        raise
+                    gaps.append('localization_unavailable')
+                    value = {'localization_observations': (), 'coverage': {'gaps': tuple(gaps)}}
+                candidates = rank_localization(value, context)
+            else:
+                trace('fresh_cached_anchor', {'requires_verification': True})
+            advance('anchor_rank')
+            records.put(run.run_id, 'ranking', state.state_id, candidates)
+            trace('anchor_rank', {'qualified_count': candidates.qualified_count, 'gap_ranges': candidates.gaps})
+            selected = candidates.candidates
+            if ports.plan_candidates is not None:
+                planned = ports.plan_candidates(selected, context)
+                selected = planned.candidates
+                gaps.extend(planned.gaps)
+            if not selected:
+                selected = () if retrieval_first_used else fallback()
+                if retrieval_first_used:
+                    # Empty localization still needs the legal rank -> decision -> confirm path.
+                    advance('embedding_decision')
+            else:
+                advance('embedding_decision')
+                proposal = {'requested_policy': 'skip_embedding'} if retrieval_first_used else propose('embedding_decision')
+                decision = decide_embedding(snapshot, candidates, proposal.get('requested_policy'), enabled=config.embedding_enabled,
+                    available=ports.embedding_facade is not None, forced=config.force_embedding)
+                records.put(run.run_id, 'embedding', state.state_id, decision)
+                if decision.effective_policy.value in ('use_embedding', 'embedding_required'):
+                    ports.embedding_facade.register_seeds(candidates.seeds, context)
+                    advance('expand_similar_occurrences')
+                    request_id = f'{run.run_id}:expand'
+                    try:
+                        external('expand_similar_occurrences', {'request_id': request_id, 'retrieval_seed_ids': decision.retrieval_seed_ids})
+                        expansion = ports.embedding_facade.result_for(request_id)
+                        records.put(run.run_id, 'embedding', request_id, expansion)
+                        selected = merge_candidates(selected, expansion.candidates)
+                    except ContractError as exc:
+                        gaps.append(exc.code.value)
+            advance('anchor_confirm')
+            # Retrieval already held capacity for this newly localized evidence.
+            # Do not reserve it again and let the deferred retrieval tail win.
+            verify(selected, reserve_refinement=ports.refine_candidates is not None and not retrieval_first_used)
+            if not occurrences and not budget.fallback_used and not retrieval_first_used:
+                selected = fallback()
+                advance('anchor_confirm')
+                verify(selected, reserve_refinement=ports.refine_candidates is not None)
+        if not occurrences and ports.refine_candidates is not None:
+            if ports.progress is not None:
+                ports.progress('refining_evidence')
+            try:
+                refined = ports.refine_candidates(tuple(attempted_candidates.values()), context)
+            except ContractError as exc:
+                if exc.code not in (ErrorCode.PROVIDER_UNAVAILABLE, ErrorCode.OBSERVATION_INVALID,
+                                    ErrorCode.CAUSAL_EVIDENCE_INCOMPLETE):
+                    raise
+                refined = QualifiedCandidateSet((), (), 0, (exc.code.value,))
+            if not isinstance(refined, QualifiedCandidateSet):
+                raise ContractError(ErrorCode.CONTRACT_INVALID, 'refinement must return ranked source candidates')
+            gaps.extend(refined.gaps)
+            records.put(run.run_id, 'ranking', 'query-refinement', refined)
+            trace('query_evidence_refinement', {'candidate_count': len(refined.candidates)})
+            verify(refined.candidates)
+            if not occurrences:
+                verify(tuple(attempted_candidates.values()))
+        elif not occurrences and retrieval_first_used:
+            # Empty localization must not strand the reserved original tail.
+            # VerificationBudget prevents a second charge/call for used IDs.
+            verify(tuple(attempted_candidates.values()))
+        if not occurrences:
+            if 'provider_unavailable' in gaps:
+                raise ContractError(ErrorCode.PROVIDER_UNAVAILABLE, 'verification service could not complete')
+            if 'deadline_exceeded' in gaps:
+                raise ContractError(ErrorCode.DEADLINE_EXCEEDED, 'verification deadline exceeded')
+            if 'observation_invalid' in gaps:
+                raise ContractError(ErrorCode.OBSERVATION_INVALID, 'verification responses were invalid')
+            if 'contract_invalid' in gaps:
+                raise ContractError(ErrorCode.OBSERVATION_INVALID, 'localization responses were invalid')
+            if 'timeout' in gaps:
+                raise ContractError(ErrorCode.PROVIDER_UNAVAILABLE, 'localization service timed out')
             raise ContractError(ErrorCode.CANDIDATE_UNVERIFIED, 'no candidate was confirmed')
         gaps[:] = [gap for gap in gaps if gap != 'occurrence_verification_pending']
+        first_row = verified_descriptions.get(occurrences[0].verification_aggregate_id, {}) if occurrences else {}
+        if first_occurrence and 'first_visible_ms' not in first_row:
+            gaps.append('first_occurrence_unverified')
         if config.selected_anchor_candidate_id is not None:
             occurrences[:] = [item for item in occurrences if config.selected_anchor_candidate_id in item.member_observation_ids]
             if not occurrences:
@@ -396,7 +636,6 @@ def _run(engine, context, config, ports, kind, records, run):
                 gaps.append('boundary_refinement_failed')
         anchor = occurrences[0]
         advance('temporal_expand')
-        packet = None
         if not descriptive:
             if ports.evidence_facade is None:
                 raise ContractError(ErrorCode.PROVIDER_UNAVAILABLE, 'directional evidence facade is required')
@@ -458,16 +697,31 @@ def _run(engine, context, config, ports, kind, records, run):
         if not transition.allowed:
             raise ContractError(transition.error_code, transition.reason)
         state = transition.next_state
-        answer = render_answer(controller, state, receipt, audit, tuple(occurrences), kind)
+        generated = generate_answer()
+        answer = render_answer(controller, state, receipt, audit, tuple(occurrences), kind,
+            answer_text=generated['answer_text'] if generated is not None else None,
+            cited_evidence_refs=generated['evidence_refs'] if generated is not None else None,
+            context_claims=verified_packet_claims(packet, occurrences, authority),
+            verified_descriptions=verified_descriptions)
     except ContractError as exc:
         gaps.append(exc.code.value)
+        answer_text = None
+        if exc.code in (ErrorCode.CANDIDATE_UNVERIFIED, ErrorCode.SUFFICIENCY_FAILED,
+                        ErrorCode.CAUSAL_EVIDENCE_INCOMPLETE):
+            try:
+                generated = generate_answer(reason=exc.code.value)
+                answer_text = generated['answer_text'] if generated is not None else None
+            except ContractError as generation_error:
+                exc = generation_error
+                gaps.append(exc.code.value)
         terminal_status = {
             ErrorCode.CANCELLED: ExecutionStatus.CANCELLED,
             ErrorCode.DEADLINE_EXCEEDED: ExecutionStatus.DEADLINE_EXCEEDED,
             ErrorCode.BUDGET_EXHAUSTED: ExecutionStatus.BUDGET_EXHAUSTED,
             ErrorCode.PROVIDER_UNAVAILABLE: ExecutionStatus.PROVIDER_UNAVAILABLE,
         }.get(exc.code, ExecutionStatus.FAILED_TERMINAL)
-        answer = controller.unresolved(state, reason=exc.code.value, gaps=tuple(dict.fromkeys(gaps)), now=engine.clock())
+        answer = controller.unresolved(state, reason=exc.code.value, gaps=tuple(dict.fromkeys(gaps)),
+                                       now=engine.clock(), answer_text=answer_text)
     engine._last_state = controller._states[answer.transition_state_id]
     state = engine._last_state
     records.put(run.run_id, 'answer', answer.answer_envelope_id, answer)

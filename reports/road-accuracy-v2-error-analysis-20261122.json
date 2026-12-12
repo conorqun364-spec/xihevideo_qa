@@ -1,0 +1,102 @@
+{
+  "val_v1": {
+    "size_buckets": {
+      "under16": {
+        "total": 66,
+        "detected": 18,
+        "missed": 48
+      },
+      "16to32": {
+        "total": 97,
+        "detected": 58,
+        "missed": 39
+      },
+      "over32": {
+        "total": 71,
+        "detected": 59,
+        "missed": 12
+      }
+    },
+    "fp_categories": {
+      "no_close_label_match": 31,
+      "partial_person_overlap": 9,
+      "duplicate": 7
+    },
+    "threshold": 0.25
+  },
+  "val_v2": {
+    "size_buckets": {
+      "under16": {
+        "total": 66,
+        "detected": 21,
+        "missed": 45
+      },
+      "16to32": {
+        "total": 97,
+        "detected": 62,
+        "missed": 35
+      },
+      "over32": {
+        "total": 71,
+        "detected": 63,
+        "missed": 8
+      }
+    },
+    "fp_categories": {
+      "no_close_label_match": 47,
+      "partial_person_overlap": 10,
+      "duplicate": 4
+    },
+    "threshold": 0.35
+  },
+  "test_v1": {
+    "size_buckets": {
+      "under16": {
+        "total": 65,
+        "detected": 29,
+        "missed": 36
+      },
+      "16to32": {
+        "total": 80,
+        "detected": 54,
+        "missed": 26
+      },
+      "over32": {
+        "total": 91,
+        "detected": 82,
+        "missed": 9
+      }
+    },
+    "fp_categories": {
+      "no_close_label_match": 46,
+      "duplicate": 8,
+      "partial_person_overlap": 9
+    },
+    "threshold": 0.25
+  },
+  "test_v2": {
+    "size_buckets": {
+      "under16": {
+        "total": 65,
+        "detected": 29,
+        "missed": 36
+      },
+      "16to32": {
+        "total": 80,
+        "detected": 55,
+        "missed": 25
+      },
+      "over32": {
+        "total": 91,
+        "detected": 82,
+        "missed": 9
+      }
+    },
+    "fp_categories": {
+      "no_close_label_match": 58,
+      "partial_person_overlap": 16,
+      "duplicate": 2
+    },
+    "threshold": 0.35
+  }
+}

@@ -9,11 +9,12 @@ from dataclasses import replace
 
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(prog='xihevideo', description='XiheVideo causal QA workspace')
-    root.add_argument('command', choices=('serve', 'check'), nargs='?', default='serve')
+    root.add_argument('command', choices=('serve', 'check', 'reindex-local'), nargs='?', default='serve')
     root.add_argument('--config-file', action='append', default=[], help='Server-side dotenv configuration; repeatable')
     root.add_argument('--host', default=None)
     root.add_argument('--port', type=int, default=None)
     root.add_argument('--data-dir', default=None)
+    root.add_argument('--video-id', default=None, help='Reindex one ready video; defaults to all ready videos')
     return root
 
 
@@ -29,6 +30,9 @@ def main(argv=None) -> int:
         from pathlib import Path
         changes['data_dir'] = Path(changes['data_dir']).resolve()
     settings = replace(settings, **changes)
+    if args.command == 'reindex-local':
+        from xihevideo_causal_qa.app.local_reindex import run_local_reindex
+        return run_local_reindex(settings,args.video_id)
     if settings.host not in ('127.0.0.1', 'localhost', '::1') and not settings.api_token:
         parser().error('external bind requires XIHE_API_TOKEN')
     if args.command == 'check':

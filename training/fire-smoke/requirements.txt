@@ -1,0 +1,8 @@
+# Python 3.11. Install torch==2.5.1 / torchvision==0.20.1 for your CUDA or CPU platform first.
+ultralytics==8.4.0
+numpy==1.26.4
+opencv-python==4.11.0.86
+Pillow==11.3.0
+PyYAML==6.0.2
+onnx==1.17.0
+onnxruntime==1.20.1

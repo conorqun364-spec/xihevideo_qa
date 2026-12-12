@@ -1,0 +1,5 @@
+# Install the project's hardware-appropriate torch/torchvision pair first.
+ultralytics==8.4.0
+av>=13,<17
+lap>=0.5.12,<1
+scipy>=1.10,<2

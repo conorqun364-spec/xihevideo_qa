@@ -21,11 +21,12 @@ def build_index_manifest(generation, store, report):
         schema_version=schema.schema_version, vector_field_name=schema.vector_field,
         filter_fields_digest=schema.filter_fields_digest, model_id=c.model_id,
         model_version=c.model_version, dimension=c.dimension, normalization=c.normalization,
-        similarity_contract_id=c.similarity_contract_id, metric=c.metric, ann_index_type='AUTOINDEX',
+        similarity_contract_id=c.similarity_contract_id, metric=c.metric, ann_index_type=getattr(store,'index_type','AUTOINDEX'),
         ann_params={}, expected_row_count=len(generation.evidence_ids), actual_row_count=report.row_count,
         content_digest=report.content_digest, status=IndexManifestStatus.VALIDATING,
         load_status='loaded' if report.healthy else 'unavailable', publish_status=IndexPublishStatus.STAGED,
-        provenance=('phase3d:manifest', f'encoder_contract:{c.digest()}'), created_at=now, validated_at=now,
+        provenance=('phase3d:manifest', f'encoder_contract:{c.digest()}',
+            getattr(store,'search_provenance','milvus:scoped_ann')), created_at=now, validated_at=now,
     )
 
 
@@ -35,7 +36,7 @@ def validation_snapshot(manifest, report):
         'model_version', 'dimension', 'normalization', 'similarity_contract_id', 'metric', 'ann_index_type', 'ann_params')
     return MilvusGenerationSnapshot(**{k: getattr(manifest, k) for k in fields},
         row_count=report.row_count, content_digest=report.content_digest, queryable=report.healthy,
-        provenance=('phase3d:milvus-readback',))
+        provenance=('phase3d:vector-readback',))
 
 
 def validate_index_manifest(generation, stored, report, store, repository, authority):

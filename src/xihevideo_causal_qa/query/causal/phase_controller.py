@@ -13,7 +13,7 @@ class CausalPhaseController(CausalTransitionController):
             raise ContractError(decision.error_code, decision.reason)
         return decision.next_state
 
-    def unresolved(self, state, *, reason, gaps, now):
+    def unresolved(self, state, *, reason, gaps, now, answer_text=None):
         from xihevideo_causal_qa.query.causal.answer_renderer import unresolved_text
         rejection = self._state_rejection(state, 'unresolved')
         if rejection:
@@ -36,7 +36,7 @@ class CausalPhaseController(CausalTransitionController):
             base_index_revision=snapshot.base_index_revision, index_generations=snapshot.index_generations,
             sufficiency_receipt=receipt, provenance=self._provenance, issued_at=now,
             event_absence_proof=None, gaps=tuple(dict.fromkeys(gaps)),
-            answer_text=unresolved_text(snapshot),
+            answer_text=unresolved_text(snapshot, reason=reason) if answer_text is None else answer_text,
         )
         self._consumed_state_ids.add(terminal.state_id)
         self._answer_envelopes[answer.answer_envelope_id] = answer

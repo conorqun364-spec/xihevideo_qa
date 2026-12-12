@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
 from fractions import Fraction
-from typing import Callable, Iterator
+from typing import Callable, Iterable, Iterator
 
 from xihevideo_causal_qa.contracts import canonical_json, sha256_digest
 from xihevideo_causal_qa.media.ffprobe_timestamps import RawTimestamp
@@ -33,6 +33,7 @@ from xihevideo_causal_qa.storage.artifact_contracts import (
     ArtifactRef,
     ArtifactRetentionSnapshot,
 )
+from xihevideo_causal_qa.storage.mapping_provenance import decode_group, encode_compact
 
 
 def _require_repository_text(name: str, value: object) -> str:
@@ -130,6 +131,7 @@ def _mapping_provenance(
     mapping: OriginalPtsMapping,
     row: PtsMappingRow,
 ) -> str:
+    """Legacy representation, retained for compatibility tools and fixtures."""
     return canonical_json(
         {
             "schema_version": "original_pts_mapping.v1",
@@ -510,7 +512,27 @@ class MediaRepository:
             )
 
         timestamp = committed_at.isoformat()
-        with self._write_transaction():
+        row_payloads = tuple(_mapping_row_payload(row) for row in mapping.rows)
+        mapping_meta = {
+            'source_origin_ms': _fraction_storage(mapping.source_origin_ms),
+            'requested_start_ms': mapping.requested_start_ms,
+            'timestamp_order': mapping.timestamp_order,
+            'mapping_status': mapping.mapping_status,
+            'failure_reasons': mapping.failure_reasons,
+            'timestamps': tuple(_pair_payload(pair) for pair in mapping.timestamps),
+        }
+        provenance = encode_compact({
+            'tenant_id': metadata.tenant_id, 'organization_id': metadata.organization_id,
+            'video_id': revision.video_id, 'original_video_revision_id': revision.revision_id,
+            'source_checksum': revision.source_checksum, 'timeline_version': revision.timeline_version,
+            'timestamp_mapping_version': mapping.timestamp_mapping_version,
+        }, mapping_meta, row_payloads)
+        mapping_ids = tuple('pts-row-' + sha256_digest({
+            'revision_id': revision.revision_id,
+            'timestamp_mapping_version': mapping.timestamp_mapping_version,
+            'row_index': index, 'row': row,
+        }).split(':', 1)[1][:24] for index, row in enumerate(row_payloads))
+        def read_group():
             cursor = self._connection.execute(
                 """
                 SELECT * FROM original_pts_mappings
@@ -527,30 +549,23 @@ class MediaRepository:
                     mapping.timestamp_mapping_version,
                 ),
             )
-            existing_rows = tuple(
-                _named_row(cursor, row) for row in cursor.fetchall()
-            )
-            if existing_rows:
-                existing = self._decode_stored_mapping(
-                    existing_rows,
-                    revision_id=revision.revision_id,
-                    source_checksum=revision.source_checksum,
-                    timeline_version=revision.timeline_version,
-                )
-                existing_identity = tuple(
-                    _mapping_row_identity(row) for row in existing.rows
-                )
-                candidate_identity = tuple(
-                    _mapping_row_identity(row) for row in mapping.rows
-                )
-                if (
-                    existing_identity == candidate_identity
-                    and existing.source_origin_ms == mapping.source_origin_ms
-                    and existing.requested_start_ms == mapping.requested_start_ms
-                    and existing.timestamp_order == mapping.timestamp_order
-                    and existing.mapping_status == mapping.mapping_status
-                ):
-                    return
+            return tuple(dict(_named_row(cursor, row)) for row in cursor.fetchall())
+
+        existing_rows = read_group()
+        if existing_rows:
+            existing = self._decode_stored_mapping(existing_rows, revision_id=revision.revision_id,
+                source_checksum=revision.source_checksum, timeline_version=revision.timeline_version)
+            shared, stored_payloads = None, []
+            for _, shared_meta, row_meta in decode_group(existing_rows):
+                if shared is None:
+                    shared = shared_meta
+                elif shared != shared_meta:
+                    raise ContractError(ErrorCode.MAPPING_INVALID, 'stored mapping shared content differs')
+                stored_payloads.append(row_meta)
+            if (tuple(_mapping_row_identity(row) for row in existing.rows)
+                    != tuple(_mapping_row_identity(row) for row in mapping.rows)
+                    or canonical_json(shared) != canonical_json(mapping_meta)
+                    or canonical_json(stored_payloads) != canonical_json(row_payloads)):
                 raise RevisionMismatchError(
                     ErrorCode.MAPPING_INVALID,
                     "timestamp_mapping_version is already bound to different content",
@@ -559,16 +574,13 @@ class MediaRepository:
                         "timestamp_mapping_version": mapping.timestamp_mapping_version,
                     },
                 )
-
+        with self._write_transaction():
+            if read_group() != existing_rows:
+                raise ContractError(ErrorCode.CAS_CONFLICT, 'stored mapping changed during commit')
+            if existing_rows:
+                return
             for index, row in enumerate(mapping.rows):
-                mapping_id = "pts-row-" + sha256_digest(
-                    {
-                        "revision_id": revision.revision_id,
-                        "timestamp_mapping_version": mapping.timestamp_mapping_version,
-                        "row_index": index,
-                        "row": _mapping_row_payload(row),
-                    }
-                ).split(":", 1)[1][:24]
+                mapping_id = mapping_ids[index]
                 self._connection.execute(
                     """
                     INSERT INTO original_pts_mappings(
@@ -600,7 +612,7 @@ class MediaRepository:
                         _fraction_storage(row.mapping_error_ms),
                         mapping.timestamp_mapping_version,
                         row.mapping_status,
-                        _mapping_provenance(mapping, row),
+                        provenance[index],
                         timestamp,
                     ),
                 )
@@ -691,10 +703,29 @@ class MediaRepository:
             except (TypeError, json.JSONDecodeError):
                 reasons.append(f"artifact_provenance_invalid:{artifact_id}")
             else:
-                if not isinstance(source_refs, list) or not {
-                    revision_id,
-                    revision.source_checksum,
-                }.issubset(set(source_refs)):
+                refs_well_formed = (isinstance(source_refs, list) and bool(source_refs)
+                                   and all(isinstance(ref, str) and ref.strip() for ref in source_refs))
+                source_refs_valid = refs_well_formed and {
+                    revision_id, revision.source_checksum,
+                }.issubset(source_refs)
+                if str(artifact["artifact_kind"]) == ArtifactKind.RUNTIME_OBSERVATION.value:
+                    # Runtime observations reference evidence/tool receipts, not
+                    # necessarily the raw source roots. Their canonical ID binds
+                    # the complete revision scope and immutable metadata. Verify
+                    # that identity so legacy query history stays valid without
+                    # rewriting references or relaxing scope/deletion checks.
+                    source_refs_valid = False
+                    if refs_well_formed:
+                        try:
+                            scope = ScopeContext(metadata.tenant_id, metadata.organization_id,
+                                revision.video_id, revision.source_checksum, revision_id,
+                                revision.timeline_version, revision.provenance)
+                            self._artifact_from_row(artifact, scope)
+                        except (ContractError, KeyError, TypeError, ValueError):
+                            pass
+                        else:
+                            source_refs_valid = True
+                if not source_refs_valid:
                     reasons.append(f"artifact_source_refs_invalid:{artifact_id}")
                 if not isinstance(provenance, (list, dict)):
                     reasons.append(f"artifact_provenance_invalid:{artifact_id}")
@@ -789,16 +820,13 @@ class MediaRepository:
         failure_reasons: tuple[str, ...] = ()
         created_at: datetime | None = None
         version = str(rows[0]["timestamp_mapping_version"])
-        for row in rows:
+        for row, mapping_meta, row_meta in decode_group(rows):
             if str(row["timestamp_mapping_version"]) != version:
                 raise ContractError(
                     ErrorCode.MAPPING_INVALID,
                     "stored mapping version group is inconsistent",
                 )
             try:
-                raw_provenance = json.loads(str(row["provenance_json"]))
-                mapping_meta = raw_provenance["mapping"]
-                row_meta = raw_provenance["row"]
                 source_origin = _fraction_from_storage(
                     mapping_meta["source_origin_ms"]
                 )
@@ -1097,6 +1125,15 @@ class MediaRepository:
                     revision_id,
                 ),
             )
+
+    def save_processing_policy_snapshot(self, policy: ProcessingPolicySnapshot, *, created_at: datetime) -> None:
+        """Register a reprocessing policy without changing the immutable source revision."""
+        if not isinstance(policy, ProcessingPolicySnapshot):
+            raise ContractError(ErrorCode.CONTRACT_INVALID, "a frozen processing policy is required")
+        if not isinstance(created_at, datetime) or created_at.tzinfo is None or created_at.utcoffset() is None:
+            raise ContractError(ErrorCode.CONTRACT_INVALID, "policy creation time must be timezone-aware")
+        with self._write_transaction():
+            self._ensure_policy_snapshot(policy, created_at=created_at.isoformat())
 
     def _ensure_policy_snapshot(
         self,
@@ -1706,43 +1743,78 @@ class MediaRepository:
         owner_id: str,
         created_at: datetime,
     ) -> str:
-        _require_repository_text("artifact_id", artifact_id)
+        return self.add_active_artifact_references(
+            (artifact_id,), reference_type=reference_type, owner_id=owner_id, created_at=created_at,
+        )[0]
+
+    def add_active_artifact_references(
+        self,
+        artifact_ids: Iterable[str],
+        *,
+        reference_type: str,
+        owner_id: str,
+        created_at: datetime,
+    ) -> tuple[str, ...]:
+        """Atomically protect a manifest using one owned write transaction."""
+        if isinstance(artifact_ids, (str, bytes)):
+            raise ContractError(ErrorCode.CONTRACT_INVALID, "artifact ids must be an iterable of ids")
+        try:
+            ids = tuple(artifact_ids)
+        except TypeError as exc:
+            raise ContractError(ErrorCode.CONTRACT_INVALID, "artifact ids must be an iterable of ids") from exc
+        for artifact_id in ids:
+            _require_repository_text("artifact_id", artifact_id)
         _require_repository_text("reference_type", reference_type)
         _require_repository_text("owner_id", owner_id)
         if created_at.tzinfo is None:
             raise ContractError(ErrorCode.CONTRACT_INVALID, "reference time must be timezone-aware")
+        if not ids:
+            return ()
+        with self._write_transaction():
+            return tuple(self._add_active_artifact_reference(
+                artifact_id, reference_type=reference_type, owner_id=owner_id, created_at=created_at,
+            ) for artifact_id in ids)
+
+    def _add_active_artifact_reference(
+        self,
+        artifact_id: str,
+        *,
+        reference_type: str,
+        owner_id: str,
+        created_at: datetime,
+    ) -> str:
+        """Insert a validated reference inside the caller-owned transaction."""
         reference_id = "artifact-ref-" + sha256_digest(
             {"artifact_id": artifact_id, "reference_type": reference_type, "owner_id": owner_id}
         ).split(":", 1)[1][:24]
-        with self._write_transaction():
-            artifact = self._connection.execute(
-                "SELECT tenant_id, organization_id, video_id FROM physical_artifacts WHERE artifact_id = ?",
-                (artifact_id,),
-            ).fetchone()
-            if artifact is None:
-                raise ContractError(ErrorCode.CONTRACT_INVALID, "cannot reference an unknown artifact")
-            existing = self._connection.execute(
-                "SELECT released_at FROM active_artifact_references WHERE reference_id = ?",
-                (reference_id,),
-            ).fetchone()
-            if existing is not None:
-                return reference_id
-            self._connection.execute(
-                """
-                INSERT INTO active_artifact_references(
-                    reference_id, tenant_id, organization_id, video_id,
-                    artifact_id, reference_type, owner_id, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    reference_id, artifact[0], artifact[1], artifact[2], artifact_id,
-                    reference_type, owner_id, created_at.isoformat(),
-                ),
-            )
-            self._connection.execute(
-                "UPDATE physical_artifacts SET ref_count = ref_count + 1 WHERE artifact_id = ?",
-                (artifact_id,),
-            )
+        artifact = self._connection.execute(
+            "SELECT tenant_id, organization_id, video_id FROM physical_artifacts WHERE artifact_id = ?",
+            (artifact_id,),
+        ).fetchone()
+        if artifact is None:
+            raise ContractError(ErrorCode.CONTRACT_INVALID, "cannot reference an unknown artifact")
+        existing = self._connection.execute(
+            "SELECT released_at FROM active_artifact_references WHERE reference_id = ?",
+            (reference_id,),
+        ).fetchone()
+        if existing is not None:
+            return reference_id
+        self._connection.execute(
+            """
+            INSERT INTO active_artifact_references(
+                reference_id, tenant_id, organization_id, video_id,
+                artifact_id, reference_type, owner_id, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                reference_id, artifact[0], artifact[1], artifact[2], artifact_id,
+                reference_type, owner_id, created_at.isoformat(),
+            ),
+        )
+        self._connection.execute(
+            "UPDATE physical_artifacts SET ref_count = ref_count + 1 WHERE artifact_id = ?",
+            (artifact_id,),
+        )
         return reference_id
 
     def release_active_artifact_reference(

@@ -95,7 +95,7 @@ class EncoderRegistry:
             raise ValueError('encoder contract already registered')
         self._providers[contract.digest()] = provider
 
-    def encode(self, value, contract: EncoderContract, *, role: str):
+    def _provider(self, contract: EncoderContract, role: str):
         if role not in ('evidence', 'query', 'seed'):
             raise ValueError('unknown encoder role')
         if role == 'seed' and not contract.allow_seed_encoding:
@@ -103,10 +103,34 @@ class EncoderRegistry:
         provider = self._providers.get(contract.digest())
         if provider is None:
             raise ConnectionError('encoder unavailable')
+        return provider
+
+    def encode(self, value, contract: EncoderContract, *, role: str):
+        provider = self._provider(contract, role)
         for attempt in range(self.max_attempts):
             try:
                 values = provider.encode(value, role=role, contract=contract)
                 return validate_vector(values, contract, normalize=True)
+            except (TimeoutError, ConnectionError):
+                if attempt + 1 == self.max_attempts:
+                    raise
+
+    def encode_many(self, values: Sequence[object], contract: EncoderContract, *,
+                    role: str) -> tuple[tuple[float, ...], ...]:
+        """Return ordered validated vectors; batch support on providers is optional."""
+        provider = self._provider(contract, role)
+        values = tuple(values)
+        if not values:
+            return ()
+        encode_many = getattr(provider, 'encode_many', None)
+        if not callable(encode_many):
+            return tuple(self.encode(value, contract, role=role) for value in values)
+        for attempt in range(self.max_attempts):
+            try:
+                vectors = tuple(encode_many(values, role=role, contract=contract))
+                if len(vectors) != len(values):
+                    raise ValueError('encoder batch cardinality mismatch')
+                return tuple(validate_vector(vector, contract, normalize=True) for vector in vectors)
             except (TimeoutError, ConnectionError):
                 if attempt + 1 == self.max_attempts:
                     raise

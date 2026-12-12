@@ -52,6 +52,7 @@ export class ApiClient {
   status(options) { return this.request('/status', options); }
   checkStatus() { return this.request('/status/check', { method: 'POST', timeout: 60000 }); }
   videos(options) { return this.request('/videos', options); }
+  deleteVideo(id) { return this.request('/videos/' + encodeURIComponent(id), { method: 'DELETE' }); }
   video(id, options) { return this.request(`/videos/${encodeURIComponent(id)}`, options); }
   evidence(id, options) { return this.request(`/videos/${encodeURIComponent(id)}/evidence`, options); }
   jobs(options) { return this.request('/jobs', options); }

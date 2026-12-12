@@ -1,0 +1,25 @@
+# Road accuracy v3: data preparation implementation
+
+Scope: Task 1 of the November 22, 2026 implementation plan. The additions are `src/xihevideo_causal_qa/road_training/refinement_data.py` and `tests/road_training/test_refinement_data.py`. No remote, GPU, or bucket operations were used for this work.
+
+`prepare_visdrone(raw_root, output)` reads the VisDrone2019-DET `train`, `val`, and `test-dev` image/annotation pairs. It maps categories 1/2 to person and 4/5/6/9 to vehicle. Once any annotation is ignored (`score=0`, category 0, or category 11), the whole image is excluded. Categories 3/7/8/10 are retained in source counts but produce no target labels. Coordinates use the source top-left plus width/height, clipped to image edges and normalized for YOLO. A mapped box with no visible area excludes its whole image to avoid manufacturing a false negative. Annotations must have eight fields (one empty trailing separator is tolerated); malformed categories, missing pairs, and nonfinite coordinate results fail before publication. The audit (`exclusions.json`) records the excluded images, split, original paths and hashes, source class counts, and reason counts. Manifest records include original paths, official split, annotation and file hashes, decoded RGB hash, and the number of clipped boxes.
+
+The exact size and shape of the DET frame filename prefix are used to group `NNNNNNN_NNNNN_d_NNNNNNN` names by their shared first two fields. All other names retain their individual image identity; neither the group keys nor the IDs include the split. The validator rejects records with a clip key or decoded pixel hash reused across splits. This is a filename-level check; it does not establish independence across cameras or scenes. If official archives produce a group conflict, inspect actual source paths and split data before making another decision. Do not split-tag group IDs, rename colliding records, or silently change official splits to pass validation. The filtered dataset must retain labels for both classes in each split to satisfy the existing validator; filtered metrics are not official full-dataset benchmark scores.
+
+`prepare_refinement(base, focus, mining, output, ...)` validates its datasets and requires the original MIO and focus holdout manifests to carry identical records in the same order. It copies focus image and label bytes and preserves the focus holdout image lists verbatim. Mining is JSONL with `id` and numeric `score`; anything outside original training or with duplicate IDs fails. It ranks eligible original train images by descending score with seeded SHA-256 ties. Existing focus members, reviewed exclusions, rider categories, and person positives cannot enter added background replay. Vehicle labels remain intact. Supplemental selection reads its train only and requires a person and no more than 100 mapped targets. It rejects pixel collisions across MIO and supplemental datasets whenever either record is a holdout, including supplemental holdouts against MIO train. `refinement.json` records base/focus/external manifest hashes, the mining file hash, the reviewed exclusion IDs, selected backgrounds and their scores, and supplemental selection counts and IDs.
+
+Both helpers reject output overlapping an input and validate the staged dataset before a same-filesystem, atomic no-replace publish. The real datasets and exact holdout hashes are still to be checked in the experiment. The synthetic fixtures verify disk artifacts, split membership, clipping, exclusions, ranking, label preservation, image and group overlap rejection, in-tree destinations, and concurrent output. The inherited MIO warning about unverified scene leakage still applies.
+
+Local verification from the repository root:
+
+- Before implementation, the focused suite failed all 26 cases because the preparation module was absent.
+- `.venv/Scripts/python.exe -m pytest tests/road_training/test_refinement_data.py -q`: **26 passed**.
+- `.venv/Scripts/python.exe -m pytest tests/road_training -q`: **90 passed**.
+
+Source format reference: [VisDrone evaluation results format](https://aiskyeye.com/evaluate/results-format/).
+
+## Reviewed-background correction
+
+Review of the highest-scoring MIO training images found apparent unannotated people and riders. To apply the resulting exclusion list conservatively, `excluded_ids` now filters both background replay and the existing focus training records with no person annotation. Every excluded ID must be present in original MIO or focus and be in the training split. A focus record with an existing person annotation is protected. Non-excluded focus records, all validation/test records, and the source datasets remain intact. `summary.json` and `refinement.json` both report `removed_focus_background_ids` and `removed_focus_background_count`.
+
+The four new cases failed against the previous implementation and then passed. After this adjustment, `.venv/Scripts/python.exe -m pytest tests/road_training/test_refinement_data.py -q` reported **30 passed**. The real counts depend on the supplied exclusion list; they are not inferred from the fixture tests.

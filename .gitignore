@@ -15,4 +15,5 @@ dist/
 build/
 node_modules/
 playwright-results/
+modelstore/
 

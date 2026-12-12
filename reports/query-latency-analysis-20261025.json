@@ -1,0 +1,249 @@
+{
+  "query_id": "ed805848570d49a590398a4cde3fa28b",
+  "run_id": "run-74fe6cd9a67b4ecfa37667460aeb8bc8",
+  "breakdown": {
+    "elapsed_s": 201.88637899999998,
+    "localization_s": 60.310781,
+    "retrieval_s": 1.577484,
+    "verification_s": 127.63165700000002,
+    "answer_s": 8.719,
+    "vlm_percent": 92.9200874913904,
+    "other_s": 3.6474569999999744
+  },
+  "metrics": {
+    "stage": "completed",
+    "elapsed_ms": 201886.379,
+    "stages": [
+      {
+        "name": "db.execute",
+        "total_ms": 247.0,
+        "count": 11990
+      },
+      {
+        "name": "db.commit",
+        "total_ms": 2172.0,
+        "count": 1074
+      },
+      {
+        "name": "query.total",
+        "total_ms": 201766.0,
+        "count": 1
+      },
+      {
+        "name": "objects.read",
+        "total_ms": 894.0,
+        "count": 1890
+      },
+      {
+        "name": "query.evidence",
+        "total_ms": 453.0,
+        "count": 1
+      },
+      {
+        "name": "query.manifest",
+        "total_ms": 2468.0,
+        "count": 2
+      },
+      {
+        "name": "query.refinement",
+        "total_ms": 0.0,
+        "count": 1
+      },
+      {
+        "name": "query.workflow",
+        "total_ms": 198672.0,
+        "count": 1
+      },
+      {
+        "name": "model.vlm",
+        "total_ms": 187593.0,
+        "count": 12
+      },
+      {
+        "name": "objects.write",
+        "total_ms": 92.0,
+        "count": 10
+      },
+      {
+        "name": "query.index",
+        "total_ms": 718.0,
+        "count": 1
+      },
+      {
+        "name": "model.embedding",
+        "total_ms": 93.0,
+        "count": 1
+      },
+      {
+        "name": "query.answer_generation",
+        "total_ms": 8719.0,
+        "count": 1
+      },
+      {
+        "name": "model.agent",
+        "total_ms": 8719.0,
+        "count": 1
+      }
+    ],
+    "complete": true
+  },
+  "tool_calls": [
+    {
+      "tool_name": "locate_video_candidates",
+      "status": "provider_unavailable",
+      "started_at": "2026-10-25T06:11:38.908595+00:00",
+      "finished_at": "2026-10-25T06:12:39.219376+00:00",
+      "retry_count": 0,
+      "elapsed_s": 60.310781
+    },
+    {
+      "tool_name": "search_video_embeddings",
+      "status": "failed_terminal",
+      "started_at": "2026-10-25T06:12:39.261708+00:00",
+      "finished_at": "2026-10-25T06:12:40.839192+00:00",
+      "retry_count": 0,
+      "elapsed_s": 1.577484
+    },
+    {
+      "tool_name": "verify_video_candidate",
+      "status": "failed_terminal",
+      "started_at": "2026-10-25T06:12:40.879649+00:00",
+      "finished_at": "2026-10-25T06:13:30.505132+00:00",
+      "retry_count": 0,
+      "elapsed_s": 49.625483
+    },
+    {
+      "tool_name": "verify_video_candidate",
+      "status": "succeeded",
+      "started_at": "2026-10-25T06:13:30.546622+00:00",
+      "finished_at": "2026-10-25T06:13:42.502970+00:00",
+      "retry_count": 0,
+      "elapsed_s": 11.956348
+    },
+    {
+      "tool_name": "verify_video_candidate",
+      "status": "succeeded",
+      "started_at": "2026-10-25T06:13:42.530733+00:00",
+      "finished_at": "2026-10-25T06:13:48.071706+00:00",
+      "retry_count": 0,
+      "elapsed_s": 5.540973
+    },
+    {
+      "tool_name": "verify_video_candidate",
+      "status": "succeeded",
+      "started_at": "2026-10-25T06:13:48.104886+00:00",
+      "finished_at": "2026-10-25T06:13:53.389004+00:00",
+      "retry_count": 0,
+      "elapsed_s": 5.284118
+    },
+    {
+      "tool_name": "verify_video_candidate",
+      "status": "succeeded",
+      "started_at": "2026-10-25T06:13:53.420402+00:00",
+      "finished_at": "2026-10-25T06:14:09.349486+00:00",
+      "retry_count": 0,
+      "elapsed_s": 15.929084
+    },
+    {
+      "tool_name": "verify_video_candidate",
+      "status": "succeeded",
+      "started_at": "2026-10-25T06:14:09.381749+00:00",
+      "finished_at": "2026-10-25T06:14:25.047003+00:00",
+      "retry_count": 0,
+      "elapsed_s": 15.665254
+    },
+    {
+      "tool_name": "verify_video_candidate",
+      "status": "succeeded",
+      "started_at": "2026-10-25T06:14:25.080488+00:00",
+      "finished_at": "2026-10-25T06:14:37.972589+00:00",
+      "retry_count": 0,
+      "elapsed_s": 12.892101
+    },
+    {
+      "tool_name": "verify_video_candidate",
+      "status": "succeeded",
+      "started_at": "2026-10-25T06:14:38.001872+00:00",
+      "finished_at": "2026-10-25T06:14:48.740168+00:00",
+      "retry_count": 0,
+      "elapsed_s": 10.738296
+    }
+  ],
+  "comparison": {
+    "id": "a55bbd34641441c69016470bed1e11f0",
+    "status": "failed",
+    "diagnostics": {
+      "elapsed_ms": 200819.203,
+      "stage": "failed",
+      "complete": true,
+      "stages": [
+        {
+          "name": "db.execute",
+          "total_ms": 481.0,
+          "count": 11985
+        },
+        {
+          "name": "db.commit",
+          "total_ms": 2095.0,
+          "count": 1073
+        },
+        {
+          "name": "query.total",
+          "total_ms": 200672.0,
+          "count": 1
+        },
+        {
+          "name": "objects.read",
+          "total_ms": 2362.0,
+          "count": 1890
+        },
+        {
+          "name": "query.evidence",
+          "total_ms": 2093.0,
+          "count": 1
+        },
+        {
+          "name": "query.manifest",
+          "total_ms": 2813.0,
+          "count": 2
+        },
+        {
+          "name": "query.workflow",
+          "total_ms": 195531.0,
+          "count": 1
+        },
+        {
+          "name": "model.vlm",
+          "total_ms": 178454.0,
+          "count": 11
+        },
+        {
+          "name": "objects.write",
+          "total_ms": 46.0,
+          "count": 10
+        },
+        {
+          "name": "query.index",
+          "total_ms": 891.0,
+          "count": 1
+        },
+        {
+          "name": "model.embedding",
+          "total_ms": 125.0,
+          "count": 1
+        },
+        {
+          "name": "query.answer_generation",
+          "total_ms": 14547.0,
+          "count": 1
+        },
+        {
+          "name": "model.agent",
+          "total_ms": 14547.0,
+          "count": 1
+        }
+      ]
+    },
+    "error": "provider_unavailable"
+  }
+}

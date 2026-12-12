@@ -146,6 +146,41 @@ def test_same_checksum_is_idempotent_and_does_not_duplicate_revision(
     ).fetchone() == (1,)
 
 
+def test_reused_source_registers_new_policy_without_changing_source_identity(tmp_path: Path) -> None:
+    connection = sqlite3.connect(":memory:")
+    storage_paths: dict[str, Path] = {}
+    service, runner, _ = make_service(connection, storage_paths)
+    source_path, storage_key, key = write_source(tmp_path, storage_paths, "source-a", b"source")
+    first = service.create_or_get_source_revision(key, str(source_path), storage_key)
+    policy = ProcessingPolicySnapshot.freeze({**dict(make_policy().settings),
+                                             "frame_sampling_method": "curvestream"})
+    second_service = RevisionService(MediaRepository(connection, storage_checksum_reader=lambda name:
+        compute_source_checksum(str(storage_paths[name]))), policy_snapshot=policy,
+        probe_runner=runner, clock=lambda: CREATED_AT)
+    second = second_service.create_or_get_source_revision(key, str(source_path), storage_key)
+    assert second == first
+    assert len(runner.calls) == 1
+    assert connection.execute("SELECT config_hash FROM processing_policy_snapshots WHERE policy_snapshot_id=?",
+                              (policy.policy_snapshot_id,)).fetchone() == (policy.config_hash,)
+    assert connection.execute("SELECT COUNT(*) FROM original_video_revisions").fetchone() == (1,)
+
+
+def test_reused_source_rejects_conflicting_policy_identity_and_releases_transaction(tmp_path: Path) -> None:
+    connection = sqlite3.connect(":memory:")
+    storage_paths: dict[str, Path] = {}
+    service, runner, _ = make_service(connection, storage_paths)
+    source_path, storage_key, key = write_source(tmp_path, storage_paths, "source-a", b"source")
+    service.create_or_get_source_revision(key, str(source_path), storage_key)
+    policy = ProcessingPolicySnapshot.freeze({**dict(make_policy().settings), "max_frames": 20},
+                                             policy_snapshot_id=make_policy().policy_snapshot_id)
+    second_service = RevisionService(MediaRepository(connection, storage_checksum_reader=lambda name:
+        compute_source_checksum(str(storage_paths[name]))), policy_snapshot=policy,
+        probe_runner=runner, clock=lambda: CREATED_AT)
+    with pytest.raises(RevisionMismatchError, match="policy_snapshot_id"):
+        second_service.create_or_get_source_revision(key, str(source_path), storage_key)
+    assert not connection.in_transaction
+
+
 def test_changed_content_creates_new_revision_without_overwriting_old_row(
     tmp_path: Path,
 ) -> None:

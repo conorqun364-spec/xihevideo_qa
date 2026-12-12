@@ -60,7 +60,7 @@ def decoded_frames() -> tuple[DecodedFrame, ...]:
     )
 
 
-def test_curvestream_queue_size_changes_decision_stream() -> None:
+def test_curvestream_history_capacity_does_not_delete_accepted_frames() -> None:
     small = CurveStreamStrategy(SyntheticFrameDecoder(decoded_frames())).extract(
         make_window(),
         policy(curvestream_queue_size=2),
@@ -72,9 +72,9 @@ def test_curvestream_queue_size_changes_decision_stream() -> None:
         make_manifest(),
     )
 
-    assert [item.timestamp_ms for item in small.selections] == [4_000, 5_000]
-    assert [item.timestamp_ms for item in large.selections] == [2_000, 3_000, 4_000, 5_000]
-    assert {item.reason for item in small.discarded} >= {"queue_evicted"}
+    assert [item.timestamp_ms for item in small.selections] == list(range(0, 6_000, 1_000))
+    assert [item.timestamp_ms for item in large.selections] == list(range(0, 6_000, 1_000))
+    assert not small.discarded
     assert small.strategy_profile_hash != large.strategy_profile_hash
 
 
@@ -86,8 +86,43 @@ def test_curvestream_max_frames_is_hard_cap() -> None:
     )
 
     assert len(batch.selections) == 3
-    assert [item.timestamp_ms for item in batch.selections] == [3_000, 4_000, 5_000]
+    assert [item.timestamp_ms for item in batch.selections] == [0, 2_000, 5_000]
     assert {item.reason for item in batch.discarded} >= {"max_frames"}
+
+
+def test_curvestream_budget_spans_irregular_timestamps() -> None:
+    from xihevideo_causal_qa.providers.curvestream_sampler import CurveStreamProfile, CurveStreamSampler
+
+    timestamps = (0, 100, 200, 300, 400, 3_000, 5_900)
+    frames = tuple(frame(t, motion=1.0, curvature=0.0) for t in timestamps)
+    profile = CurveStreamProfile.from_snapshot(policy(curvestream_max_frames=3))
+    decisions = CurveStreamSampler().sample(frames, profile)
+    assert [d.frame.timestamp_ms for d in decisions if d.retained] == [0, 3_000, 5_900]
+
+
+def test_curvestream_spacing_applies_before_temporal_budget() -> None:
+    from xihevideo_causal_qa.providers.curvestream_sampler import CurveStreamProfile, CurveStreamSampler
+
+    profile = CurveStreamProfile.from_snapshot(policy(curvestream_queue_size=1, min_interval_ms=1_500))
+    decisions = CurveStreamSampler().sample(decoded_frames(), profile)
+    assert [d.frame.timestamp_ms for d in decisions if d.retained] == [0, 2_000, 4_000]
+    assert {d.discard_reason for d in decisions if not d.retained} == {"min_interval"}
+
+
+def test_curvestream_single_frame_budget_keeps_opening() -> None:
+    from xihevideo_causal_qa.providers.curvestream_sampler import CurveStreamProfile, CurveStreamSampler
+
+    profile = CurveStreamProfile.from_snapshot(policy(curvestream_max_frames=1))
+    decisions = CurveStreamSampler().sample(decoded_frames(), profile)
+    assert [d.frame.timestamp_ms for d in decisions if d.retained] == [0]
+
+
+def test_curvestream_new_profile_invalidates_legacy_selection_identity() -> None:
+    from dataclasses import replace
+    from xihevideo_causal_qa.providers.curvestream_sampler import CurveStreamProfile
+
+    profile = CurveStreamProfile.from_snapshot(policy())
+    assert profile.digest() != replace(profile, version="curvestream-profile-v1").digest()
 
 
 def test_curvestream_scores_and_states_are_persisted() -> None:

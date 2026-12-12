@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from xihevideo_causal_qa.contracts import sha256_digest
 from xihevideo_causal_qa.retrieval.contracts import CandidateSpan
 from xihevideo_causal_qa.runtime.errors import ContractError, ErrorCode
+from xihevideo_causal_qa.query.intent_router import asks_first_occurrence
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,9 +33,11 @@ def rank_localization(payload, context, *, floor=.6, ratio=.85):
         if seed is not None and seed.qualified and receipt.coverage_complete:
             qualified.append((row, seed))
     best = max((row['normalized_score'] for row, _ in qualified), default=0)
-    threshold = max(floor, best * ratio)
+    first = asks_first_occurrence(snapshot)
+    threshold = floor if first else max(floor, best * ratio)
     ordered = sorted(((row, seed) for row, seed in qualified if row['normalized_score'] >= threshold),
-        key=lambda pair: (-pair[0]['normalized_score'], pair[1].span.start_ms, pair[1].source_observation_id))
+        key=lambda pair: ((pair[1].span.start_ms, -pair[0]['normalized_score'], pair[1].source_observation_id)
+            if first else (-pair[0]['normalized_score'], pair[1].span.start_ms, pair[1].source_observation_id)))
     kept = []
     for row, seed in ordered:
         if any(row['subject'] == other['subject'] and row.get('object_ref') == other.get('object_ref') and

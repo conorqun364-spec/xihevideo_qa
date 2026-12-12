@@ -2,17 +2,22 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 import subprocess
 import tempfile
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
 
 from PIL import Image
 
+from xihevideo_causal_qa.app.media import DEFAULT_FRAME_FPS
+from xihevideo_causal_qa.app.telemetry import CURRENT_TELEMETRY
 from xihevideo_causal_qa.frames.contracts import DecodedFrame
+from xihevideo_causal_qa.frames.curvestream_strategy import CurveStreamStrategy
 from xihevideo_causal_qa.frames.fps_change_strategy import FpsChangeStrategy
 from xihevideo_causal_qa.frames.strategy_registry import FrameStrategyRegistry
 from xihevideo_causal_qa.media.ffprobe_timestamps import FfprobeResult, iter_packet_timestamps
@@ -36,6 +41,12 @@ def check_cancel(event):
 
 
 def run_process(command, *, timeout, cancel_event):
+    telemetry = CURRENT_TELEMETRY.get()
+    with telemetry.measure('media.process') if telemetry is not None else nullcontext():
+        return _run_process(command, timeout=timeout, cancel_event=cancel_event)
+
+
+def _run_process(command, *, timeout, cancel_event):
     check_cancel(cancel_event)
     with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
         process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
@@ -46,7 +57,8 @@ def run_process(command, *, timeout, cancel_event):
                 check_cancel(cancel_event)
                 if time.monotonic() - started > timeout:
                     raise TimeoutError("media_process_timeout")
-                if stdout.tell() > 64 * 1024 * 1024 or stderr.tell() > 2 * 1024 * 1024:
+                # Do not disturb file offsets shared with the writing child.
+                if os.fstat(stdout.fileno()).st_size > 64 * 1024 * 1024 or os.fstat(stderr.fileno()).st_size > 2 * 1024 * 1024:
                     raise ValueError("media_process_output_limit")
                 if process.poll() is not None:
                     stdout.seek(0)
@@ -114,14 +126,17 @@ class PreprocessingAdapter:
 
     def extract(self):
         self.directory.mkdir(parents=True, exist_ok=True)
-        interval = max(2.0, self.duration_ms / 1000 / 120)
-        # select preserves source PTS; fps would synthesize a new time grid.
-        filters = (f"select=isnan(prev_selected_t)+gte(t-prev_selected_t\\,{interval:.9f}),"
+        frame_limit = max(1, math.ceil(Fraction(self.duration_ms * DEFAULT_FRAME_FPS, 1000)))
+        # Select one actual source frame per 1/3-second bucket. Anchoring buckets
+        # to the first PTS avoids cumulative drift on VFR or non-divisible FPS.
+        bucket = f"floor((t-start_t)*{DEFAULT_FRAME_FPS}+0.0000001)"
+        previous_bucket = f"floor((prev_selected_t-start_t)*{DEFAULT_FRAME_FPS}+0.0000001)"
+        filters = (f"select=if(isnan(prev_selected_t)\\,1\\,gt({bucket}\\,{previous_bucket})),"
                    "scale=w='min(640,iw)':h='min(640,ih)':force_original_aspect_ratio=decrease,showinfo")
         result = run_process([
             self.settings.ffmpeg, "-hide_banner", "-loglevel", "info", "-nostdin", "-threads", "1",
             "-filter_threads", "1", "-protocol_whitelist", "file,pipe", "-copyts", "-i", str(self.path),
-            "-map", "0:v:0", "-vf", filters, "-vsync", "0", "-frames:v", "120",
+            "-map", "0:v:0", "-vf", filters, "-vsync", "0", "-frames:v", str(frame_limit),
             "-q:v", "3", "-y", str(self.directory / "frame-%04d.jpg"),
         ], timeout=max(60, self.settings.timeout), cancel_event=self.cancel_event)
         if result.returncode:
@@ -130,7 +145,7 @@ class PreprocessingAdapter:
                               result.stderr.decode("utf-8", "replace"))
         packets = {item.pts: item for item in self.packets}
         files = sorted(self.directory.glob("frame-*.jpg"))
-        if not files or len(observed) < len(files) or len(files) > 120:
+        if not files or len(observed) < len(files) or len(files) > frame_limit:
             raise ValueError("frame_pts_count_mismatch")
         frames = []
         for index, path in enumerate(files):
@@ -185,8 +200,11 @@ class PreprocessingAdapter:
             scanner=lambda revision, snapshot: scan_revision(revision, snapshot, self),
             segment_planner=plan_segments, shard_planner=materialize_shards,
             window_builder=build_analysis_windows,
-            strategy_registry=FrameStrategyRegistry({"fps_change": FpsChangeStrategy(self)}),
-            curvestream_available=False,
+            strategy_registry=FrameStrategyRegistry({
+                "fps_change": FpsChangeStrategy(self),
+                "curvestream": CurveStreamStrategy(self),
+            }),
+            curvestream_available=True,
         )
         result = pipeline.run_preprocessing(pipeline.prepare_video_revision(
             record.revision.revision_id, policy.policy_snapshot_id))
